@@ -19,7 +19,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(gcal_link, "TOKEN", tmp_path / "token.json")
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.setattr(notify, "_senders", {})
-    monkeypatch.setattr(calendar_alerts, "_last_run", 0.0)
+    monkeypatch.setattr(calendar_alerts, "_last_run", None)
 
 
 def at(h, m=0, s=0, day=TODAY):
@@ -204,7 +204,6 @@ def test_key_same_instant_in_other_timezone():
         e = Event("e1", "primary", "S", s, s + timedelta(hours=1), False, "")
         calendar_alerts.tick(at(9, 47), events=overlapping([e]), send=send)
         keys.append(send.calls[0][2] if send.calls else None)
-        assistant_tools._kv("notified:" + keys[0], "") if False else None
     assert keys[0] is not None
     assert keys[1] is None  # same instant, same key: blocked as already sent
 
@@ -333,6 +332,16 @@ def test_maybe_tick_throttled_off_thread_no_overlap(monkeypatch):
     assert th2 is not None
     th2.join(5)
     assert len(ran) == 2 and ran[0] is not threading.main_thread()
+
+
+def test_first_tick_runs_right_after_pc_boot(monkeypatch):
+    # su Windows monotonic() riparte da zero all'accensione del PC
+    ran = []
+    monkeypatch.setattr(calendar_alerts, "tick", ran.append)
+    th = calendar_alerts.maybe_tick(at(9), clock=lambda: 40.0)
+    assert th is not None
+    th.join(5)
+    assert ran == [at(9)]
 
 
 def test_maybe_tick_survives_tick_error(monkeypatch):

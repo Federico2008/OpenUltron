@@ -22,7 +22,7 @@ SUMMARY_FROM_HOUR = 21
 INTERVAL_S = 300
 
 _run_lock = threading.Lock()
-_last_run = 0.0
+_last_run: float | None = None  # None: mai eseguito
 
 
 def _summary_text(events: list[gcal_link.Event]) -> str:
@@ -122,7 +122,9 @@ def maybe_tick(
     """Ogni 5 minuti lancia ``tick`` in un thread, mai due insieme."""
     global _last_run
     t = clock()
-    if t - _last_run < INTERVAL_S or not _run_lock.acquire(blocking=False):
+    if _last_run is not None and t - _last_run < INTERVAL_S:
+        return None
+    if not _run_lock.acquire(blocking=False):
         return None
     _last_run = t
     when = now or datetime.now()
