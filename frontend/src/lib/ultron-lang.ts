@@ -71,6 +71,17 @@ export function localName(callMe: string, userName = ''): string {
   return n && n.toLowerCase() !== 'sir' ? n : (userName || '').trim();
 }
 
+/** Defense in depth for text going to the cloud: swap each known name (whole word,
+ * any case) for the placeholder, so older history that holds the name never leaks it. */
+export function maskNames(text: string, names: string[]): string {
+  let out = text;
+  for (const n of names.map((x) => (x || '').trim()).filter((x) => x && x.toLowerCase() !== 'sir')) {
+    const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${esc}(?![\\p{L}\\p{N}_])`, 'giu'), () => PLACEHOLDER);
+  }
+  return out;
+}
+
 const UI: Record<string, { en: string; it: string }> = {
   wake: { en: 'Yes?', it: 'Sì?' },
   fresh: { en: 'Fresh start.', it: 'Ricominciamo da capo.' },

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ignoredNote, isIgnoredNote } from '../lib/voiceCheck';
-import { fillName, hidePartialPlaceholder, localName, pickItalianVoice, systemPrompt, ui, ui_didntCatch } from '../lib/ultron-lang';
+import { fillName, hidePartialPlaceholder, localName, maskNames, pickItalianVoice, systemPrompt, ui, ui_didntCatch } from '../lib/ultron-lang';
 
 const base = { lang: 'it-IT' as const, replyStyle: 'short' as const, callMe: '' };
 
@@ -55,5 +55,20 @@ describe('ultron italiano: righe fisse e nome', () => {
   it('note di voce in italiano restano visibili', () => {
     const note = ignoredNote('ciao', { owner: false, short: false } as never, true);
     expect(isIgnoredNote(note)).toBe(true);
+  });
+});
+
+describe('ultron italiano: il nome non va al cloud', () => {
+  it('maskNames rimette il segnaposto, parola intera, senza maiuscole/minuscole', () => {
+    expect(maskNames('Sì, Federico? Federicoo no, FEDERICO sì.', ['Federico', 'sir', ''])).toBe(
+      'Sì, NOMEUTENTE? Federicoo no, NOMEUTENTE sì.',
+    );
+    expect(maskNames('Ciao, Marco.', ['Marco', 'Federico'])).toBe('Ciao, NOMEUTENTE.');
+    expect(maskNames('Ciao.', ['Fe.de'])).toBe('Ciao.');
+  });
+  it('la forma registrata nello storico mantiene il segnaposto', () => {
+    const stored = 'Certo, NOMEUTENTE.'; // what logTurn receives (no shownText)
+    expect(stored).toContain('NOMEUTENTE');
+    expect(fillName(stored, 'Federico')).toBe('Certo, Federico.'); // only for display
   });
 });

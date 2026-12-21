@@ -7,6 +7,7 @@ import {
   fillName,
   hidePartialPlaceholder,
   localName,
+  maskNames,
   pickItalianVoice,
   PLACEHOLDER,
   systemPrompt,
@@ -147,6 +148,10 @@ function loadSettings(): Settings {
 }
 
 /** Italian: put the user's name in for NOMEUTENTE, on this PC only (never in history sent to the cloud). */
+/** History text bound for the cloud: known names back to the placeholder (Italian only). */
+function cloudSafe(text: string, s: Settings): string {
+  return s.lang === 'it-IT' ? maskNames(text, [s.callMe, serverUserName]) : text;
+}
 let serverUserName = ''; // ULTRON_CREATOR from /v1/speech/health; used only on this PC
 function shownText(text: string, s: Settings): string {
   return s.lang === 'it-IT' ? fillName(text, localName(s.callMe, serverUserName)) : text;
@@ -337,10 +342,10 @@ export function UltronPage() {
     if (onPhone()) setLinkState(ok ? 'synced' : 'standalone');
     // Shared chat: show where you left off (on the PC or the phone), and remember it.
     const past = await fetchHistory();
-    setLog((l) => (l.length ? l : past.map((e) => ({ role: e.role, text: e.text, meta: e.from === 'phone' ? 'phone' : undefined }))));
+    setLog((l) => (l.length ? l : past.map((e) => ({ role: e.role, text: shownText(e.text, settingsRef.current), meta: e.from === 'phone' ? 'phone' : undefined }))));
     const fresh = Number(localStorage.getItem(FRESH_KEY) || 0); // "new conversation"
     if (!historyRef.current.length)
-      historyRef.current = past.filter((e) => e.ts > fresh).slice(-10).map((e) => ({ role: e.role === 'ultron' ? 'assistant' : 'user', content: e.text }));
+      historyRef.current = past.filter((e) => e.ts > fresh).slice(-10).map((e) => ({ role: e.role === 'ultron' ? 'assistant' : 'user', content: cloudSafe(e.text, settingsRef.current) }));
   }, []);
   useEffect(() => {
     void relink();
@@ -994,7 +999,7 @@ export function UltronPage() {
       orbRef.current.effort = 'easy';
       // History goes back to the cloud, so store it without the creator's name.
       historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
-      if (full) void logTurn(text, shownText(cleanForSpeech(full, s.creator), s)); // PC and phone share it
+      if (full) void logTurn(text, cleanForSpeech(full, s.creator)); // placeholder form: the name never goes into shared history // PC and phone share it
       awakeRef.current = Date.now() + FOLLOW_UP_MS;
       markSpoke();
       setAwakeUntil(awakeRef.current);
