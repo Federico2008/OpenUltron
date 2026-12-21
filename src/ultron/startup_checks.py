@@ -12,7 +12,7 @@ import subprocess
 import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -121,6 +121,20 @@ def check_keys(path: Path) -> CheckResult:
             return r
     r.status = "ok"
     return r
+
+
+def _provider_title(env: dict[str, str]) -> str:
+    """Row title check_provider will use for this env (same label logic)."""
+    name = env.get("ULTRON_PROVIDER", "").strip().lower()
+    try:
+        known = name in _providers()
+    except Exception:
+        return "Chiave del provider valida"
+    if known:
+        return f"Chiave {_DISPLAY.get(name, name.capitalize())} valida"
+    if env.get("OMNIROUTE_URL", "").strip() or env.get("OMNIROUTE_API_KEY", "").strip():
+        return "Chiave OmniRoute valida"
+    return "Chiave del provider valida"
 
 
 def check_provider(env: dict[str, str], http: Any = httpx) -> CheckResult:
@@ -436,26 +450,46 @@ class Context:
     pick: Callable[[str], int | None] | None = None
 
 
+Title = str | Callable[["Context"], str]
+
+
+def check(key: str, title: Title):
+    """Declare the row key/title of a check, so running and final rows match."""
+
+    def deco(fn):
+        fn.check_key = key
+        fn.check_title = title
+        return fn
+
+    return deco
+
+
+@check("python", "Python e dipendenze")
 def _check_python(ctx: Context) -> CheckResult:
     return check_python()
 
 
+@check("keys", "File delle chiavi")
 def _check_keys(ctx: Context) -> CheckResult:
     return check_keys(ctx.keys_path)
 
 
+@check("provider", lambda ctx: _provider_title(ctx.env))
 def _check_provider(ctx: Context) -> CheckResult:
     return check_provider(ctx.env, ctx.http)
 
 
+@check("ollama", "Ollama e modello locale")
 def _check_ollama(ctx: Context) -> CheckResult:
     return check_ollama(ctx.env)
 
 
+@check("stale", "Copia di Ultron in esecuzione")
 def _check_stale(ctx: Context) -> CheckResult:
     return check_stale()
 
 
+@check("mic", "Microfono")
 def _check_mic(ctx: Context) -> CheckResult:
     pick = ctx.pick
     if pick is None:
@@ -483,16 +517,22 @@ PRE_CHECKS: list[Callable[[Context], CheckResult]] = [
     _check_mic,
 ]
 
-_TITLES = {
-    "python": "Python e dipendenze",
-    "keys": "File delle chiavi",
-    "provider": "Chiave del provider valida",
-    "ollama": "Ollama e modello locale",
-    "stale": "Copia di Ultron in esecuzione",
-    "server": "Server di Ultron",
-    "hud": "Interfaccia (HUD)",
-    "mic": "Microfono",
-}
+
+def _identity(fn, index: int, ctx: Context) -> tuple[str, str]:
+    key = getattr(fn, "check_key", None)
+    if key is None:
+        name = getattr(fn, "__name__", "")
+        if not name or name == "<lambda>":
+            key = f"extra{index}"
+        else:
+            key = name.removeprefix("_check_").removeprefix("check_")
+    title = getattr(fn, "check_title", None) or "Controllo"
+    if callable(title):
+        try:
+            title = title(ctx)
+        except Exception:
+            title = "Controllo"
+    return key, title
 
 
 def run_checks(
@@ -501,13 +541,13 @@ def run_checks(
     extra: Sequence[Callable[[Context], CheckResult]] = (),
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
-    for check in [*PRE_CHECKS, *extra]:
-        name = getattr(check, "__name__", "check")
-        key = name.removeprefix("_check_") if name.startswith("_check_") else name
-        title = _TITLES.get(key, "Controllo")
+    for index, fn in enumerate([*PRE_CHECKS, *extra]):
+        key, title = _identity(fn, index, ctx)
         on_update(CheckResult(key, title, "running"))
         try:
-            result = check(ctx)
+            result = fn(ctx)
+            if result.key != key:
+                result = replace(result, key=key)
         except Exception:
             result = CheckResult(
                 key,
@@ -520,6 +560,13 @@ def run_checks(
         on_update(result)
         results.append(result)
     return results
+
+
+def _safe_tail(log_tail: Callable[[], str]) -> str:
+    try:
+        return log_tail()
+    except Exception as e:
+        return f"Impossibile leggere il log: {type(e).__name__}"
 
 
 def wait_service(
@@ -549,10 +596,10 @@ def wait_service(
                 "fail",
                 why=f"Non ha risposto entro {timeout_s:g} s",
                 todo="Premi Apri log per vedere cosa è successo, poi Riprova",
-                detail=log_tail(),
+                detail=_safe_tail(log_tail),
             )
             break
-        sleep(1)
+        sleep(min(1, max(0, deadline - now())))
     on_update(result)
     return result
 

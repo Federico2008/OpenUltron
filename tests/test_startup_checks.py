@@ -16,6 +16,7 @@ from ultron.startup_checks import (
     PRE_CHECKS,
     CheckResult,
     Context,
+    check,
     check_keys,
     check_mic,
     check_ollama,
@@ -473,6 +474,90 @@ def test_crashing_check_becomes_fail_not_exception(tmp_path, monkeypatch):
     assert out[-1].status == "fail" and "kaputt" in out[-1].detail
     assert out[-1].key == "boom" and out[-1].title == "Controllo"
     assert seen[-2].status == "running" and seen[-2].key == "boom"
+    assert seen[-2].title == out[-1].title
+
+
+def test_decorated_extra_keeps_key_and_title(tmp_path, monkeypatch):
+    @check("whatsapp", "WhatsApp")
+    def check_whatsapp(ctx):
+        return CheckResult("wa", "altro", "ok")
+
+    seen = []
+    out = run_checks(
+        ctx_with_fakes(tmp_path, monkeypatch), seen.append, extra=[check_whatsapp]
+    )
+    assert [(r.key, r.status) for r in seen[-2:]] == [
+        ("whatsapp", "running"),
+        ("whatsapp", "ok"),
+    ]
+    assert out[-1].key == "whatsapp"
+
+
+def test_undecorated_extras_get_distinct_keys(tmp_path, monkeypatch):
+    def check_foo(ctx):
+        return CheckResult("foo", "Foo", "ok")
+
+    seen = []
+    run_checks(
+        ctx_with_fakes(tmp_path, monkeypatch),
+        seen.append,
+        extra=[check_foo, lambda ctx: CheckResult("x", "X", "ok")],
+    )
+    keys = [r.key for r in seen[-4:]]
+    assert keys == ["foo", "foo", "extra7", "extra7"]
+
+
+def test_every_pre_check_running_and_final_share_key(tmp_path, monkeypatch):
+    ctx = ctx_with_fakes(tmp_path, monkeypatch)
+    seen = []
+    run_checks(ctx, seen.append)
+    pairs = list(zip(seen[::2], seen[1::2]))
+    assert len(pairs) == 6
+    assert all(a.status == "running" and a.key == b.key for a, b in pairs)
+
+
+def test_provider_running_title_matches_final(tmp_path, monkeypatch):
+    keys = tmp_path / "k.env"
+    keys.write_text("x=1", encoding="utf-8")
+    env = {"ULTRON_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "k"}
+    ctx = Context(keys, env, FakeHttp())
+    monkeypatch.setattr(sc, "PRE_CHECKS", [sc._check_provider])
+    seen = []
+    run_checks(ctx, seen.append)
+    assert seen[0].title == seen[1].title == "Chiave OpenRouter valida"
+
+
+def test_wait_service_log_tail_error_is_guarded():
+    def bad():
+        raise OSError("no")
+
+    r = wait_service(
+        "server",
+        "S",
+        lambda: False,
+        1,
+        lambda r: None,
+        bad,
+        sleep=lambda _: None,
+        now=iter([0, 5, 6]).__next__,
+    )
+    assert r.status == "fail" and "OSError" in r.detail
+
+
+def test_wait_service_sleep_clamped_to_remaining():
+    slept = []
+    clock = iter([0, 0.2, 0.4, 0.6, 5])
+    wait_service(
+        "server",
+        "S",
+        lambda: False,
+        0.5,
+        lambda r: None,
+        lambda: "",
+        sleep=slept.append,
+        now=lambda: next(clock),
+    )
+    assert slept and max(slept) <= 0.5
 
 
 def test_mic_import_error_is_warning_not_exception(monkeypatch):
@@ -528,8 +613,8 @@ def test_tail(tmp_path):
     f = tmp_path / "a.log"
     f.write_bytes(b"\n".join(b"l%d" % i for i in range(30)) + b"\xff")
     out = tail(f, 3)
-    assert out.splitlines()[:2] == ["l28", "l29"] or "l29" in out
-    assert len(out.splitlines()) == 3
+    lines = out.splitlines()
+    assert lines[:2] == ["l27", "l28"] and lines[2].startswith("l29")
     assert tail(tmp_path / "missing.log") == ""
 
 
