@@ -17,6 +17,7 @@
 import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
+  normalizeMessageContent,
   useMultiFileAuthState,
   WASocket,
 } from "@whiskeysockets/baileys";
@@ -25,12 +26,21 @@ import * as qrcodeTerminal from "qrcode-terminal";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { isSelfChat, normalizeJid } from "./filter";
+import { isSelfChat, normalizeJid, recipientAllowed } from "./filter";
 
 // Self-chat mode (opt-in): only the user's own chat is read, and Ultron only
 // ever writes to the user's own ids (or ULTRON_TARGET_JID).
 const SELF_CHAT = process.env.ULTRON_SELF_CHAT === "1";
 const TARGET_JID = process.env.ULTRON_TARGET_JID || "";
+const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+let audioDir: string | null = null;
+
+function getAudioDir(): string {
+  if (!audioDir) {
+    audioDir = fs.mkdtempSync(path.join(os.tmpdir(), "ultron-wa-"));
+  }
+  return audioDir;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -43,12 +53,6 @@ function emit(event: Record<string, unknown>): void {
 function currentSelfIds(sock: WASocket | null): string[] {
   const u: any = sock?.user;
   return [u?.id, u?.lid].filter((x): x is string => !!x);
-}
-
-function recipientAllowed(jid: string, selfIds: string[]): boolean {
-  if (!SELF_CHAT) return true;
-  if (TARGET_JID && normalizeJid(jid) === normalizeJid(TARGET_JID)) return true;
-  return isSelfChat(jid, selfIds);
 }
 
 function parseArgs(): { authDir: string } {
@@ -138,19 +142,30 @@ async function main(): Promise<void> {
               ts,
               from_me: !!msg.key.fromMe,
             };
+            // Unwrap ephemeral / view-once wrappers (after the self-chat check).
+            const content = normalizeMessageContent(msg.message);
+            if (!content) continue;
             const text =
-              msg.message.conversation ||
-              msg.message.extendedTextMessage?.text ||
-              "";
+              content.conversation || content.extendedTextMessage?.text || "";
             if (text) {
               emit({ ...base, kind: "text", text });
-            } else if (msg.message.audioMessage) {
+            } else if (content.audioMessage) {
+              const declared = Number(content.audioMessage.fileLength) || 0;
+              if (declared > MAX_AUDIO_BYTES) {
+                emit({ type: "error", message: "Vocale troppo grande, ignorato" });
+                continue;
+              }
               const buf = (await downloadMediaMessage(msg, "buffer", {})) as Buffer;
-              const file = path.join(
-                os.tmpdir(),
-                `ultron-wa-${msg.key.id || Date.now()}.ogg`,
+              if (buf.length > MAX_AUDIO_BYTES) {
+                emit({ type: "error", message: "Vocale troppo grande, ignorato" });
+                continue;
+              }
+              const safeId = (msg.key.id || String(Date.now())).replace(
+                /[^A-Za-z0-9_-]/g,
+                "_",
               );
-              fs.writeFileSync(file, buf);
+              const file = path.join(getAudioDir(), `${safeId}.ogg`);
+              fs.writeFileSync(file, buf, { mode: 0o600 });
               emit({ ...base, kind: "audio", path: file });
             }
           } catch (err: any) {
@@ -194,27 +209,41 @@ async function main(): Promise<void> {
       emit({ type: "error", message: "Invalid JSON on stdin" });
       return;
     }
+    if (!cmd || typeof cmd !== "object") {
+      emit({ type: "error", message: "Invalid command" });
+      return;
+    }
 
     if ((cmd.type === "send" || cmd.type === "send_image") && sock) {
-      const jid = cmd.jid as string;
-      if (!recipientAllowed(jid, currentSelfIds(sock))) {
-        emit({ type: "error", message: "Destinatario non consentito" });
-        return;
-      }
       try {
-        const content =
-          cmd.type === "send"
-            ? { text: cmd.text as string }
-            : {
-                image: fs.readFileSync(cmd.path as string),
-                caption: (cmd.caption as string) || "",
-              };
+        const rawJid = cmd.jid;
+        if (
+          typeof rawJid !== "string" ||
+          !recipientAllowed(SELF_CHAT, TARGET_JID, currentSelfIds(sock), rawJid)
+        ) {
+          emit({ type: "error", message: "Destinatario non consentito" });
+          return;
+        }
+        const jid = SELF_CHAT ? normalizeJid(rawJid) : rawJid;
+        let content: any;
+        if (cmd.type === "send") {
+          content = { text: cmd.text as string };
+        } else {
+          if (!SELF_CHAT) {
+            emit({ type: "error", message: "send_image non disponibile" });
+            return;
+          }
+          content = {
+            image: fs.readFileSync(cmd.path as string),
+            caption: (cmd.caption as string) || "",
+          };
+        }
         const sent = await sock.sendMessage(jid, content);
         if (SELF_CHAT) {
           emit({ type: "sent", message_id: sent?.key?.id || "" });
         }
       } catch (err: any) {
-        emit({ type: "error", message: `Send failed: ${err.message}` });
+        emit({ type: "error", message: `Send failed: ${err?.message}` });
       }
     } else if (cmd.type === "disconnect") {
       if (sock) {
@@ -232,6 +261,10 @@ async function main(): Promise<void> {
     process.exit(0);
   });
 }
+
+process.on("unhandledRejection", (err: any) => {
+  emit({ type: "error", message: `Unhandled: ${err?.message}` });
+});
 
 main().catch((err) => {
   emit({ type: "error", message: `Fatal: ${err.message}` });

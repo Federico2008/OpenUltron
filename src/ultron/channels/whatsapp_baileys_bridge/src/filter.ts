@@ -14,3 +14,19 @@ export function isSelfChat(remoteJid: string, selfIds: string[]): boolean {
   const target = normalizeJid(remoteJid);
   return selfIds.some((id) => id && normalizeJid(id) === target);
 }
+
+/**
+ * Outbound guard. In self-chat mode only the account's own ids (or the
+ * configured target) may receive messages; non-string jids are refused.
+ */
+export function recipientAllowed(
+  selfChat: boolean,
+  target: string,
+  selfIds: string[],
+  jid: unknown,
+): boolean {
+  if (typeof jid !== "string" || !jid) return false;
+  if (!selfChat) return true;
+  if (target && normalizeJid(jid) === normalizeJid(target)) return true;
+  return isSelfChat(jid, selfIds);
+}
