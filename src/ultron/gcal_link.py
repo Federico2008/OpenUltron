@@ -39,11 +39,20 @@ AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 RECONNECT_TEXT = "Ricollega Google Calendar"
 UNREACHABLE_TEXT = "Google Calendar non è raggiungibile ora."
-CONNECT_HINT = "Collega Google Calendar con: uv run python -m ultron.gcal_link connect"
+_CONNECT = "uv run python -m ultron.gcal_link connect"
+CONNECT_HINT = f"Collega Google Calendar con: {_CONNECT}"
+EXPIRED_TEXT = (
+    f"Google Calendar si è scollegato. {RECONNECT_TEXT} dal PC con: {_CONNECT}"
+)
+EXPIRED_NOTICE = (
+    f"📅 Google Calendar si è scollegato. Ricollegalo dal PC con: {_CONNECT}"
+)
 
 
 class GcalError(RuntimeError):
     """Errore con testo italiano pronto per l'utente."""
+
+    status: int | None = None  # risposta HTTP di Google, se è stata lei a rifiutare
 
 
 @dataclass
@@ -88,7 +97,26 @@ def _save_token(data: dict[str, Any]) -> None:
         raise
 
 
-def _disconnect() -> None:
+def _expired_path() -> Path:
+    """Segno accanto al token: Google ha revocato il permesso (non l'utente)."""
+    return Path(TOKEN).with_suffix(".expired")
+
+
+def expired_at() -> str | None:
+    """Quando il permesso è scaduto (identifica la scadenza), o None."""
+    try:
+        return _expired_path().read_text(encoding="utf-8").strip() or "?"
+    except OSError:
+        return None
+
+
+def _mark_expired() -> None:
+    """Ricorda la scadenza fino al prossimo ``connect``, poi cancella il token."""
+    if expired_at() is None:
+        try:
+            _expired_path().write_text(str(time.time_ns()), encoding="utf-8")
+        except OSError as e:
+            logger.warning("Scadenza Google non salvata: %s", type(e).__name__)
     try:
         Path(TOKEN).unlink()
     except OSError:
@@ -97,7 +125,7 @@ def _disconnect() -> None:
 
 def connected() -> bool:
     t = _load_token()
-    return bool(t and t.get("refresh_token"))
+    return bool(t and t.get("refresh_token")) and expired_at() is None
 
 
 def _client() -> dict[str, Any]:
@@ -180,6 +208,7 @@ def exchange_code(
         "refresh_token": body["refresh_token"],
         "expires_at": time.time() + int(body.get("expires_in", 3600)) - 60,
     }
+    _expired_path().unlink(missing_ok=True)
     _save_token(token)
     return token
 
@@ -255,7 +284,7 @@ def connect(
 def _refresh(http: Any) -> str:
     t = _load_token()
     if not t or not t.get("refresh_token"):
-        raise GcalError(RECONNECT_TEXT)
+        raise GcalError(EXPIRED_TEXT)
     c = _client()  # se manca o non è valido, errore suo e il token resta
     data = {
         "grant_type": "refresh_token",
@@ -279,8 +308,8 @@ def _refresh(http: Any) -> str:
         "invalid_grant",
         "invalid_client",
     ):
-        _disconnect()  # Google ha detto che il permesso non vale più
-        raise GcalError(RECONNECT_TEXT)
+        _mark_expired()  # Google ha detto che il permesso non vale più
+        raise GcalError(EXPIRED_TEXT)
     if r.status_code != 200 or not body.get("access_token"):
         logger.warning("Rinnovo token Google: risposta %s", r.status_code)
         raise GcalError(UNREACHABLE_TEXT)
@@ -328,7 +357,9 @@ def _call(
             raise GcalError("Google Calendar ha rifiutato l'accesso. Riprova tra poco.")
         token = _refresh(http)
     if r.status_code >= 400:
-        raise GcalError(f"Google Calendar ha risposto con errore {r.status_code}.")
+        err = GcalError(f"Google Calendar ha risposto con errore {r.status_code}.")
+        err.status = r.status_code
+        raise err
     if r.status_code == 204 or not getattr(r, "content", b"x"):
         return None
     return r.json()
@@ -378,26 +409,48 @@ def _cal_path(calendar_id: str) -> str:
     return f"/calendars/{quote(calendar_id, safe='')}/events"
 
 
+_unreadable: list[int] = []
+
+
+def unreadable() -> list[int]:
+    """Posizioni in ULTRON_CALENDARS (da 1) che l'ultima lettura ha saltato."""
+    return list(_unreadable)
+
+
 def list_events(start: datetime, end: datetime, http: Any = httpx) -> list[Event]:
+    """Eventi di tutti i calendari. Un calendario extra sbagliato o non condiviso
+    (404/403) si salta: gli altri devono continuare a funzionare."""
+    global _unreadable
     out: list[Event] = []
-    for cal in calendars():
-        data = _call(
-            "GET",
-            _cal_path(cal),
-            http,
-            params={
-                "timeMin": _aware(start).isoformat(),
-                "timeMax": _aware(end).isoformat(),
-                "singleEvents": "true",
-                "orderBy": "startTime",
-                "maxResults": 250,
-            },
-        )
+    skipped: list[int] = []
+    for position, cal in enumerate(calendars()):  # 0: primary
+        try:
+            data = _call(
+                "GET",
+                _cal_path(cal),
+                http,
+                params={
+                    "timeMin": _aware(start).isoformat(),
+                    "timeMax": _aware(end).isoformat(),
+                    "singleEvents": "true",
+                    "orderBy": "startTime",
+                    "maxResults": 250,
+                },
+            )
+        except GcalError as e:
+            if position == 0 or e.status not in (403, 404):
+                raise
+            logger.warning(
+                "Calendario extra n. %s non leggibile (errore %s)", position, e.status
+            )
+            skipped.append(position)
+            continue
         for item in (data or {}).get("items", []):
             if item.get("status") == "cancelled":
                 continue
             out.append(_parse(item, cal))
     out.sort(key=lambda ev: ev.start)
+    _unreadable = skipped
     return out
 
 

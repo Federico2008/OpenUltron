@@ -489,13 +489,15 @@ def create_app(
     app.include_router(ultron_router)
     ultron_voice.warm()  # first spoken reply otherwise waits on scipy's import
     app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
-    assistant_tools.start()  # reminders + daily morning brief
+    # Before the scheduler: its first pass sends the reminders that came due while
+    # the PC was off, and WhatsApp must already be there to take them.
     from ultron import whatsapp_link
 
     try:
         whatsapp_link.start()  # only if ULTRON_WHATSAPP=on; never blocks the server
     except Exception:
         logging.getLogger(__name__).warning("WhatsApp link not started")
+    assistant_tools.start()  # reminders + daily morning brief
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -147,11 +148,10 @@ def test_calendar_events_gcal_error_is_italian_text(monkeypatch):
     assert "Ricollega Google Calendar" in str(out)
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="no time.tzset on Windows")
 def test_calendar_end_of_dst_day_is_next_midnight(monkeypatch):
-    import time as _t
-
     monkeypatch.setenv("TZ", "Europe/Rome")
-    _t.tzset()
+    time.tzset()
     seen = {}
     monkeypatch.setattr(g, "connected", lambda: True)
     monkeypatch.setattr(
@@ -162,4 +162,41 @@ def test_calendar_end_of_dst_day_is_next_midnight(monkeypatch):
         assert (seen["e"] - seen["s"]).total_seconds() == 23 * 3600
     finally:
         monkeypatch.undo()
-        _t.tzset()
+        time.tzset()
+
+
+# -- Google scaduto, calendario extra sbagliato ------------------------------------
+
+CONNECT = "uv run python -m ultron.gcal_link connect"
+
+
+def test_expired_says_reconnect_not_ics(monkeypatch):
+    monkeypatch.delenv("GOOGLE_CALENDAR_ICS", raising=False)
+    g._mark_expired()
+    out = at.calendar_events("today")
+    assert "scollegato" in out and CONNECT in out and "ICS" not in out
+    for name, args in (
+        ("add_calendar_event", {"title": "x", "start": "2030-01-02 18:30"}),
+        ("update_calendar_event", {"event_id": "e1"}),
+        ("delete_calendar_event", {"event_id": "e1"}),
+    ):
+        assert at.run(name, args, "") == out
+
+
+def test_expired_with_ics_shows_events_and_says_google_expired(monkeypatch):
+    import icalendar
+
+    monkeypatch.setenv("GOOGLE_CALENDAR_ICS", "https://x.test/a.ics")
+    monkeypatch.setattr(at, "_calendar", lambda: icalendar.Calendar())
+    g._mark_expired()
+    out = at.calendar_events("today")
+    assert len(out) == 1 and CONNECT in out[0]["note"]
+
+
+def test_unreadable_extra_calendar_is_mentioned(monkeypatch):
+    monkeypatch.setattr(g, "connected", lambda: True)
+    monkeypatch.setattr(g, "list_events", lambda s, e, http=None: [ev()])
+    monkeypatch.setattr(g, "unreadable", lambda: [2])
+    out = at.calendar_events("today")
+    assert out[0]["title"] == "Dentista"
+    assert "ULTRON_CALENDARS" in out[-1]["note"] and "2" in out[-1]["note"]

@@ -146,6 +146,7 @@ def test_summary_multiday_dupes_and_earlier_timed():
     assert send.texts == ["📅 Domani: Tutto il giorno: Fiera · 10:00 Storia"]
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="no time.tzset on Windows")
 def test_summary_dst_window(monkeypatch):
     monkeypatch.setenv("TZ", "Europe/Rome")
     time.tzset()
@@ -351,3 +352,47 @@ def test_maybe_tick_survives_tick_error(monkeypatch):
     monkeypatch.setattr(calendar_alerts, "tick", boom)
     th = calendar_alerts.maybe_tick(at(9), clock=lambda: 5000.0)
     th.join(5)
+
+
+# -- Google scaduto --------------------------------------------------------------------
+
+NOTICE = (
+    "📅 Google Calendar si è scollegato. Ricollegalo dal PC con: "
+    "uv run python -m ultron.gcal_link connect"
+)
+
+
+def test_one_notice_per_expiry(monkeypatch):
+    sent = []
+    notify.register("t", lambda text: sent.append(text) or True)
+    gcal_link.TOKEN.write_text('{"refresh_token": "r"}')
+
+    def expires(start, end):
+        gcal_link._mark_expired()
+        raise GcalError("x")
+
+    monkeypatch.setattr(gcal_link, "list_events", expires)
+    calendar_alerts.tick(at(9))  # this very tick finds out
+    calendar_alerts.tick(at(9, 5))
+    assert sent == ["🤖 " + NOTICE]
+    # reconnected, then expired again: a new notice
+    gcal_link._expired_path().unlink()
+    gcal_link.TOKEN.write_text('{"refresh_token": "r2"}')
+    calendar_alerts.tick(at(9, 10))
+    assert sent == ["🤖 " + NOTICE] * 2
+
+
+def test_expiry_found_by_a_chat_is_notified_by_the_next_tick():
+    send = Rec()
+    gcal_link._mark_expired()
+    calendar_alerts.tick(at(9), send=send)
+    assert send.texts == [NOTICE]
+
+
+def test_expiry_notice_waits_for_a_sender():
+    gcal_link._mark_expired()
+    calendar_alerts.tick(at(9))  # nobody can send yet
+    sent = []
+    notify.register("t", lambda text: sent.append(text) or True)
+    calendar_alerts.tick(at(9, 5))
+    assert len(sent) == 1

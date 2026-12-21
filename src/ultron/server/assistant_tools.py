@@ -504,6 +504,7 @@ def _quando(dt: datetime) -> str:
 
 
 def _gcal_events(start: datetime, end: datetime) -> list[dict[str, str]]:
+    """Events, plus a note when an extra calendar can't be read."""
     from ultron import gcal_link
 
     out = []
@@ -516,6 +517,14 @@ def _gcal_events(start: datetime, end: datetime) -> list[dict[str, str]]:
                 "location": ev.location[:80],
                 "id": ev.id,
                 "calendar_id": ev.calendar_id,
+            }
+        )
+    if bad := gcal_link.unreadable():
+        which = ", ".join(map(str, bad))
+        out.append(
+            {
+                "note": f"Non riesco a leggere il calendario extra n. {which} di "
+                "ULTRON_CALENDARS: controlla l'ID in cloud-keys.env."
             }
         )
     return out
@@ -537,6 +546,9 @@ def calendar_events(
             return _gcal_events(start, end)
         except gcal_link.GcalError as e:
             return str(e)  # testo italiano per l'utente, mai l'eccezione
+    expired = gcal_link.expired_at() is not None
+    if expired and not os.environ.get("GOOGLE_CALENDAR_ICS", "").strip():
+        return gcal_link.EXPIRED_TEXT
     import recurring_ical_events
 
     out = []
@@ -553,6 +565,8 @@ def calendar_events(
             }
         )
     out.sort(key=lambda e: e.pop("_sort"))
+    if expired:  # these come from the iCal address: say Google itself is off
+        out.insert(0, {"note": gcal_link.EXPIRED_TEXT})
     return out
 
 
@@ -989,6 +1003,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 def _calendar_write(name: str, args: dict[str, Any]) -> Any:
     from ultron import gcal_link
 
+    if gcal_link.expired_at() is not None:
+        return gcal_link.EXPIRED_TEXT
     if not gcal_link.connected():
         return f"Google Calendar non è collegato. {gcal_link.CONNECT_HINT}"
     try:

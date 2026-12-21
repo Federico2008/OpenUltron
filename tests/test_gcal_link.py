@@ -13,6 +13,9 @@ import pytest
 from ultron import gcal_link as g
 
 TZ = timezone(timedelta(hours=1))
+# time.tzset does not exist on Windows: tests that need Italian time are skipped there.
+HAS_TZSET = hasattr(time, "tzset")
+rome = pytest.mark.skipif(not HAS_TZSET, reason="no time.tzset on Windows")
 
 
 class Resp:
@@ -40,15 +43,17 @@ class Fake:
 def cfg(tmp_path, monkeypatch):
     monkeypatch.setattr(g, "TOKEN", tmp_path / "tok.json")
     monkeypatch.setattr(g, "CLIENT", tmp_path / "client.json")
-    monkeypatch.setenv("TZ", "Europe/Rome")
-    time.tzset()
+    if HAS_TZSET:
+        monkeypatch.setenv("TZ", "Europe/Rome")
+        time.tzset()
     monkeypatch.delenv("ULTRON_CALENDARS", raising=False)
     (tmp_path / "client.json").write_text(
         json.dumps({"installed": {"client_id": "cid", "client_secret": "sec"}})
     )
     yield tmp_path
     monkeypatch.undo()
-    time.tzset()
+    if HAS_TZSET:
+        time.tzset()
 
 
 def token(expired=False):
@@ -109,6 +114,7 @@ def test_not_connected_without_token():
     assert not g.connected()
 
 
+@rome
 def test_list_events_each_calendar_and_all_day(monkeypatch):
     token()
     monkeypatch.setenv("ULTRON_CALENDARS", "work@x.it, primary")
@@ -185,6 +191,7 @@ def test_refresh_failure_disconnects():
     assert not g.connected()
 
 
+@rome
 def test_create_update_delete():
     token()
     created = {
@@ -306,6 +313,7 @@ def test_call_api_error_keeps_token(status):
 # -- I3: ora legale ------------------------------------------------------------------
 
 
+@rome
 def test_create_in_winter_for_july_uses_summer_offset():
     token()
     http = Fake(Resp(200, {"id": "n", "start": {"dateTime": "x"}, "end": {}}))
@@ -318,6 +326,7 @@ def test_create_in_winter_for_july_uses_summer_offset():
     assert js["end"]["dateTime"] == "2027-07-10T10:00:00+02:00"
 
 
+@rome
 def test_parse_july_event_and_all_day_local():
     ev = g._parse(
         {
@@ -342,6 +351,7 @@ def test_parse_july_event_and_all_day_local():
     assert wd.start.utcoffset() == timedelta(hours=1)
 
 
+@rome
 def test_update_across_dst_keeps_real_duration():
     token()
     cur = {
@@ -418,6 +428,7 @@ def test_update_all_day_stays_all_day():
     assert js["end"] == {"date": "2027-01-01", "dateTime": None}
 
 
+@rome
 def test_update_all_day_to_timed_nulls_date():
     token()
     cur = {"id": "n", "start": {"date": "2026-12-22"}, "end": {"date": "2026-12-23"}}
@@ -434,3 +445,82 @@ def test_delete_404_410_ok():
         g.delete_event("n", http=Fake(Resp(st, {})))
     with pytest.raises(g.GcalError):
         g.delete_event("n", http=Fake(Resp(500, {})))
+
+
+# -- permesso scaduto ------------------------------------------------------------------
+
+
+def expire():
+    token(expired=True)
+    with pytest.raises(g.GcalError) as e:
+        g.list_events(*DAY, Fake(Resp(400, {"error": "invalid_grant"})))
+    return str(e.value)
+
+
+def test_expiry_is_remembered_until_the_next_connect(cfg):
+    assert g.expired_at() is None
+    text = expire()
+    assert "uv run python -m ultron.gcal_link connect" in text
+    assert g.expired_at() and not g.connected()
+    first = g.expired_at()
+    g._mark_expired()  # a second thread notices the same expiry
+    assert g.expired_at() == first
+    http = Fake(Resp(200, {"access_token": "a", "refresh_token": "r"}))
+    g.connect(open_browser=lambda u: None, http=http, receiver=lambda *a: "C")
+    assert g.connected() and g.expired_at() is None
+
+
+def test_not_connected_while_expired_even_if_the_token_file_stays(cfg):
+    expire()
+    token()  # e.g. Windows refused to delete it
+    assert not g.connected()
+
+
+def test_a_removed_token_is_not_an_expiry(cfg):
+    token()
+    (cfg / "tok.json").unlink()
+    assert not g.connected() and g.expired_at() is None
+
+
+# -- calendario extra sbagliato --------------------------------------------------------
+
+ONE = {
+    "items": [
+        {"id": "1", "summary": "Dentista", "start": {"date": "2026-12-22"}, "end": {}}
+    ]
+}
+
+
+def by_calendar(status):
+    """Fake Google: a status for each calendar whose id is in the url."""
+
+    def answer(method, url, kw):
+        for name, code in status.items():
+            if name in url:
+                return Resp(code, {"error": "x"})
+        return Resp(200, ONE)
+
+    return Fake(answer)
+
+
+@pytest.mark.parametrize("status", [404, 403])
+def test_bad_extra_calendar_is_skipped(monkeypatch, caplog, status):
+    token()
+    monkeypatch.setenv("ULTRON_CALENDARS", "buono, segreto, altro")
+    with caplog.at_level("DEBUG"):
+        evs = g.list_events(*DAY, by_calendar({"segreto": status}))
+    assert [e.calendar_id for e in evs] == ["primary", "buono", "altro"]
+    assert g.unreadable() == [2]
+    assert "segreto" not in caplog.text and "2" in caplog.text
+    g.list_events(*DAY, by_calendar({}))
+    assert g.unreadable() == []
+
+
+@pytest.mark.parametrize(
+    "status", [{"primary": 404}, {"primary": 403}, {"extra": 500}, {"extra": 429}]
+)
+def test_primary_or_passing_errors_still_raise(monkeypatch, status):
+    token()
+    monkeypatch.setenv("ULTRON_CALENDARS", "extra")
+    with pytest.raises(g.GcalError, match=str(list(status.values())[0])):
+        g.list_events(*DAY, by_calendar(status))

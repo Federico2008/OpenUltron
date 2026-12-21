@@ -92,6 +92,12 @@ def _alerts(now, events, send) -> None:
         send("calendar", text, key=f"event:{e.id}:{start_utc}:15min", due=None)
 
 
+def _expired(now, events, send) -> None:
+    """Un solo avviso per ogni scadenza del permesso di Google."""
+    if (when := gcal_link.expired_at()) is not None:
+        send("calendar", gcal_link.EXPIRED_NOTICE, key=f"gcal_expired:{when}")
+
+
 def tick(
     now: datetime,
     events: Callable[[datetime, datetime], list[gcal_link.Event]] | None = None,
@@ -100,14 +106,13 @@ def tick(
     """Un passaggio. ``now`` è l'ora locale senza fuso."""
     try:
         if events is None:
-            if not gcal_link.connected():
-                return
-            events = gcal_link.list_events
+            events = gcal_link.list_events if gcal_link.connected() else None
         send = send or notify.notify
     except Exception as exc:
         logger.warning("Avvisi calendario: %s", type(exc).__name__)
         return
-    for step in (_summary, _alerts):
+    # Per ultimo: la scadenza può scoprirla proprio una delle letture prima.
+    for step in (_summary, _alerts, _expired) if events else (_expired,):
         try:
             step(now, events, send)
         except Exception as exc:

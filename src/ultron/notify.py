@@ -60,12 +60,14 @@ def notify(
 
         if due is not None and now() > due:
             return False
+        _ensure_telegram()
+        if not _senders:  # nobody to send it to: the key stays free for later
+            return False
         if key is not None:
             with _dedup_lock:
                 if assistant_tools._kv(f"notified:{key}") is not None:
                     return False
                 assistant_tools._kv(f"notified:{key}", str(int(now())))
-        _ensure_telegram()
         body = lang.fill_name(redact(text))
         message = body if body.startswith("🤖") else PREFIX + body
     except Exception as exc:

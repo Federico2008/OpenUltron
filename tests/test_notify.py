@@ -115,3 +115,51 @@ def test_never_raises_on_kv_or_redact_failure(monkeypatch, kv):
     monkeypatch.undo()
     monkeypatch.setattr(ultron_safety, "redact", boom)
     assert notify.notify("event", "x") is False
+
+
+def test_without_a_sender_the_key_is_not_consumed(kv):
+    assert notify.notify("event", "x", key="k2") is False
+    assert assistant_tools._kv("notified:k2") is None
+    sent = []
+    notify.register("t", lambda s: sent.append(s) or True)
+    assert notify.notify("event", "x", key="k2") and len(sent) == 1
+
+
+def test_overdue_reminder_at_startup_reaches_whatsapp(monkeypatch, kv):
+    """The scheduler's first pass must find WhatsApp already registered."""
+    from unittest.mock import MagicMock
+
+    from ultron import whatsapp_link
+    from ultron.server import app_tracker
+    from ultron.server.app import create_app
+
+    order = []
+    monkeypatch.setattr(whatsapp_link, "start", lambda: order.append("whatsapp"))
+    monkeypatch.setattr(assistant_tools, "start", lambda: order.append("scheduler"))
+    monkeypatch.setattr(app_tracker, "start", lambda: None)
+    monkeypatch.setattr("ultron.ultron_voice.warm", lambda: None)
+    engine = MagicMock()
+    engine.engine_id = "mock"
+    engine.health.return_value = True
+    engine.list_models.return_value = ["m"]
+    create_app(engine, "m")
+    assert order == ["whatsapp", "scheduler"]
+
+
+def test_whatsapp_failure_does_not_stop_the_scheduler(monkeypatch, kv):
+    from unittest.mock import MagicMock
+
+    from ultron import whatsapp_link
+    from ultron.server import app_tracker
+    from ultron.server.app import create_app
+
+    order = []
+    monkeypatch.setattr(whatsapp_link, "start", lambda: 1 / 0)
+    monkeypatch.setattr(assistant_tools, "start", lambda: order.append("scheduler"))
+    monkeypatch.setattr(app_tracker, "start", lambda: None)
+    monkeypatch.setattr("ultron.ultron_voice.warm", lambda: None)
+    engine = MagicMock()
+    engine.engine_id = "mock"
+    engine.list_models.return_value = ["m"]
+    create_app(engine, "m")
+    assert order == ["scheduler"]
