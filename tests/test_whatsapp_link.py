@@ -50,7 +50,12 @@ class Env:
             self.handled.append(text)
             return "fatto"
 
-        handler = handler or default_handler
+        plain = handler or default_handler
+        self.calls: list[tuple] = []  # (text, ts, cancelled) as the link passes them
+
+        def handler(text, ts, cancelled):
+            self.calls.append((text, ts, cancelled))
+            return plain(text)
 
         self.link = whatsapp_link.Link(
             factory,
@@ -223,7 +228,7 @@ def test_start_registers_notify_and_stops_on_off(monkeypatch, tmp_path):
 def test_handler_error_does_not_raise(tmp_path):
     e = Env(tmp_path)
 
-    def boom(text):
+    def boom(*a):
         raise RuntimeError("x")
 
     e.link._handler = boom
@@ -327,7 +332,7 @@ def test_factory_raises_state_error(tmp_path):
         raise RuntimeError("no node")
 
     lk = whatsapp_link.Link(
-        boom, lambda t: "", lambda p: "", home=tmp_path, threaded=False
+        boom, lambda *a: "", lambda p: "", home=tmp_path, threaded=False
     )
     lk.start()
     assert lk.status()["state"] == "error"
@@ -341,7 +346,7 @@ def test_connect_sets_error_status(tmp_path):
             return ChannelStatus.ERROR
 
     lk = whatsapp_link.Link(
-        Bad, lambda t: "", lambda p: "", home=tmp_path, threaded=False
+        Bad, lambda *a: "", lambda p: "", home=tmp_path, threaded=False
     )
     lk.start()
     assert lk.status()["state"] == "error"
@@ -354,7 +359,7 @@ def test_start_does_not_block(tmp_path):
         def connect(self):
             gate.wait(5)
 
-    lk = whatsapp_link.Link(Slow, lambda t: "", lambda p: "", home=tmp_path)
+    lk = whatsapp_link.Link(Slow, lambda *a: "", lambda p: "", home=tmp_path)
     t0 = time.time()
     lk.start()
     assert time.time() - t0 < 1 and lk.status()["state"] == "connecting"
@@ -512,7 +517,7 @@ class _Counting:
 def _relink_env(tmp_path, threaded=False):
     f = _Counting()
     lk = whatsapp_link.Link(
-        f, lambda t: "", lambda p: "", home=tmp_path, threaded=threaded, target="self"
+        f, lambda *a: "", lambda p: "", home=tmp_path, threaded=threaded, target="self"
     )
     lk.start()
     assert _wait(lambda: len(f.made) == 1 and f.made[0].connect_calls == 1)
@@ -632,7 +637,7 @@ def test_relink_new_bridge_failure_ends_in_error(tmp_path):
 
 def test_relink_when_never_started_is_off(tmp_path):
     lk = whatsapp_link.Link(
-        _Counting(), lambda t: "", lambda p: "", home=tmp_path, threaded=False
+        _Counting(), lambda *a: "", lambda p: "", home=tmp_path, threaded=False
     )
     assert lk.relink() == "off"
 
@@ -832,3 +837,211 @@ def test_qr_main_exit_code_only_zero_when_connected(monkeypatch):
     monkeypatch.setattr(q, "_run_window", lambda session: "error")
     assert q.main(["--port", "8001"]) == 1
     assert q.main(["--port", "abc"]) == 1
+
+
+# -- final fix wave --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "message", ["Send failed: Connection Closed", "Unhandled: Connection Failure"]
+)
+def test_connection_error_is_not_fatal(link_env, message):
+    """The bridge reconnects by itself: only a logout or its end is an error."""
+    link_env.bridge_says({"type": "error", "message": message})
+    assert link_env.link.status()["state"] == "connected"
+    link_env.disconnect()
+    link_env.bridge_says({"type": "error", "message": message})
+    assert (
+        link_env.link.status()["state"] == "connecting"
+    )  # true for as long as it takes
+    link_env.link.send("🤖 dopo")
+    link_env.connect()
+    assert link_env.sent[-1] == "🤖 dopo"
+
+
+def test_a_closed_connection_forgets_its_qr(link_env):
+    link_env.disconnect()
+    link_env.bridge_says({"type": "qr", "data": "OLD"})
+    link_env.disconnect()
+    assert link_env.link.status() == {"state": "connecting", "qr": None}
+
+
+def test_installing_state(link_env):
+    link_env.disconnect()
+    link_env.bridge_says({"type": "status", "status": "installing"})
+    assert link_env.link.status()["state"] == "installing"
+    assert link_env.link.relink() == "installing"  # nothing to restart
+    link_env.bridge_says({"type": "status", "status": "connecting"})
+    assert link_env.link.status()["state"] == "connecting"
+
+
+def test_failed_install_ends_in_error(tmp_path):
+    from ultron.channels._stubs import ChannelStatus
+
+    class Bad(FakeChannel):
+        def connect(self):
+            self.hook({"type": "status", "status": "installing"})
+            self.status_value = ChannelStatus.ERROR
+
+    lk = whatsapp_link.Link(
+        Bad, lambda *a: "", lambda p: "", home=tmp_path, threaded=False
+    )
+    lk.start()
+    assert lk.status()["state"] == "error"
+
+
+def test_stop_drops_what_was_queued_before_it(tmp_path):
+    running, release, seen = threading.Event(), threading.Event(), []
+
+    def handler(text):
+        seen.append(text)
+        if text == "lento":
+            running.set()
+            release.wait(5)
+        return ""
+
+    e = Env(tmp_path, threaded=True, handler=handler)
+    e.event(text="lento")
+    assert running.wait(3)
+    e.event(text="apri chrome")
+    e.event(text="sì")
+    e.event(text="STOP")
+    assert _wait(lambda: "STOP" in seen)
+    assert e.calls[0][2]() is True  # the running task can see it was stopped
+    e.event(text="che ore sono")
+    release.set()
+    assert _wait(lambda: "che ore sono" in seen)
+    assert seen == ["lento", "STOP", "che ore sono"]
+    assert e.calls[-1][2]() is False
+
+
+def test_spoken_stop_drops_only_what_came_before(tmp_path):
+    release, listen, seen = threading.Event(), threading.Event(), []
+    f = tmp_path / "v.ogg"
+    f.write_bytes(b"x")
+
+    def handler(text):
+        seen.append(text)
+        if text == "lento":
+            release.wait(5)
+        return ""
+
+    e = Env(tmp_path, threaded=True, handler=handler)
+    e.link._transcribe = lambda path: listen.wait(5) and "Fermati."
+    e.event(text="lento")
+    assert _wait(lambda: seen == ["lento"])
+    e.event(text="prima")
+    e.event(kind="audio", path=str(f))
+    e.event(text="dopo")  # written before the voice note was understood
+    listen.set()
+    assert _wait(lambda: "Fermati." in seen)
+    release.set()
+    assert _wait(lambda: "dopo" in seen)
+    assert "prima" not in seen
+
+
+def test_handler_gets_the_time_the_message_was_written(link_env, tmp_path):
+    f = tmp_path / "v.ogg"
+    f.write_bytes(b"x")
+    link_env.event(text="ciao", ts=link_env.now - 40)
+    link_env.event(kind="audio", path=str(f), ts=link_env.now - 90)
+    assert [c[1] for c in link_env.calls] == [link_env.now - 40, link_env.now - 90]
+
+
+@pytest.mark.parametrize("jid", [SELF, "39999@s.whatsapp.net"])
+def test_voice_note_folder_is_removed(link_env, tmp_path, jid):
+    folder = tmp_path / "ultron-wa-abc"
+    folder.mkdir()
+    (folder / "v.ogg").write_bytes(b"x")
+    link_env.event(jid=jid, kind="audio", path=str(folder / "v.ogg"))
+    assert not folder.exists() and tmp_path.exists()
+
+
+def test_qr_route_without_qrcode_names_the_command(monkeypatch, link_env):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "qrcode", None)  # import raises ImportError
+    monkeypatch.setattr(whatsapp_link, "_link", link_env.link)
+    link_env.disconnect()
+    link_env.bridge_says({"type": "qr", "data": "QRDATA"})
+    r = _client().get("/v1/whatsapp/qr", headers={"host": "localhost"})
+    assert r.status_code == 503
+    assert "uv sync --extra desktop" in r.json()["detail"]
+    assert "Internal" not in r.json()["detail"]
+
+
+def test_decide_installing_waits_without_the_60s_error():
+    from ultron import whatsapp_qr as q
+
+    v = q.decide({"state": "installing", "has_qr": False}, 100, False)
+    assert v.kind == "wait" and "alcuni minuti" in v.text
+    assert q.decide({"state": "installing"}, 301, False).kind == "wait"
+
+
+def test_session_counts_time_only_after_the_install():
+    from ultron import whatsapp_qr as q
+
+    t = [0.0]
+    http = _QrHttp([{"state": "installing"}, {"state": "connecting"}])
+    s = q.Session("http://x", http, now=lambda: t[0])
+    t[0] = 200
+    assert s.step()[0].kind == "wait"
+    t[0] = 230  # connecting for 30 s
+    assert s.step()[0].kind == "wait"
+    t[0] = 262
+    assert s.step()[0].kind == "error"
+
+
+def test_session_install_that_never_ends_gives_up():
+    from ultron import whatsapp_qr as q
+
+    t = [0.0]
+    s = q.Session("http://x", _QrHttp([{"state": "installing"}]), now=lambda: t[0])
+    t[0] = q.INSTALL_MAX_S - 1
+    assert s.step()[0].kind == "wait"
+    t[0] = q.INSTALL_MAX_S
+    assert s.step()[0].kind == "giveup"
+
+
+def test_session_without_an_image_names_the_command():
+    from ultron import whatsapp_qr as q
+
+    class NoImage(_QrHttp):
+        def get(self, url, timeout=None):
+            if url.endswith("/qr"):
+                return _R(503, {"detail": "x"})
+            return super().get(url, timeout)
+
+    s = q.Session("http://x", NoImage([{"state": "qr", "has_qr": True}]), now=lambda: 0)
+    for _ in range(q.QR_TRIES - 1):
+        view, png = s.step()
+        assert view.kind == "wait" and png is None and "Scansiona" not in view.text
+    view, _ = s.step()
+    assert view.kind == "error" and q.SYNC_COMMAND in view.text
+
+
+def test_session_one_missed_image_is_no_error():
+    from ultron import whatsapp_qr as q
+
+    class Flaky(_QrHttp):
+        n = 0
+
+        def get(self, url, timeout=None):
+            if url.endswith("/qr"):
+                self.n += 1
+                if self.n % 2 == 0:
+                    raise RuntimeError("timeout")
+            return super().get(url, timeout)
+
+    s = q.Session("http://x", Flaky([{"state": "qr", "has_qr": True}]), now=lambda: 0)
+    for _ in range(12):
+        assert s.step()[0].kind == "qr"  # the last code stays on screen
+
+
+def test_sync_command_matches_the_guide():
+    from pathlib import Path
+
+    from ultron import whatsapp_qr as q
+
+    guide = Path(__file__).parents[1] / "docs" / "user-guide" / "whatsapp-it.md"
+    assert q.SYNC_COMMAND in guide.read_text(encoding="utf-8")

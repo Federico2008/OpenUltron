@@ -229,6 +229,8 @@ def _forget_later(path: Any) -> None:
     def _rm() -> None:
         try:
             Path(path).unlink(missing_ok=True)
+            if Path(path).parent.name.startswith("ultron-pilot-"):
+                Path(path).parent.rmdir()  # its own temp folder, now empty
         except OSError:
             pass
 
@@ -253,9 +255,8 @@ def send_remote_shot(conv: str, caption: str) -> bool:
         path = _take_shot()
         if not path:
             return False
-        sent = bool(wa.send_image(path, caption))
         _forget_later(path)
-        return sent
+        return bool(wa.send_image(path, caption))
     except Exception as exc:  # noqa: BLE001
         logger.warning("Pilot screenshot to WhatsApp failed: %s", type(exc).__name__)
         return False
@@ -440,7 +441,8 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
     if not _RUN.acquire(blocking=False):
         yield lang.localize("I'm already driving. Press Esc twice to stop me first.")
         return
-    _REQ["why"] = ""  # an old STOP must not kill this run
+    if not remote_guard.cancelled(conv):  # else the STOP was for this very task
+        _REQ["why"] = ""  # an old STOP must not kill this run
     stop = _Stop()
     STATE.update(step=0, since=time.time(), took=0.0)
     desktop_control.GLIDE = True  # the pointer flies to each target, so you see it move
@@ -579,7 +581,10 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             "done",
         )
     except Exception as exc:
-        logger.warning("Pilot run failed: %s", exc)
+        logger.warning(
+            "Pilot run failed: %s",
+            type(exc).__name__ if remote_guard.is_remote(conv) else exc,
+        )
         _cursor(state="error")
         yield finish(
             "Pilot mode hit a problem talking to my brain. Try again in a moment.",

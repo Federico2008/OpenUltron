@@ -806,7 +806,7 @@ ON = {"ULTRON_WHATSAPP": "on"}
 def test_whatsapp_off_is_ok_without_any_http_call(env):
     http = WaHttp([{"state": "connected"}])
     r, _ = run_wa(env, http, tcp=lambda h, p: pytest.fail("no tcp"))
-    assert (r.key, r.title, r.status, r.why) == ("whatsapp", "WhatsApp", "ok", "Spento")
+    assert (r.key, r.title, r.status) == ("whatsapp", "WhatsApp (spento)", "ok")
     assert http.calls == []
 
 
@@ -817,7 +817,7 @@ def test_whatsapp_connected_is_ok():
 
 def test_whatsapp_value_is_case_insensitive():
     r, _ = run_wa({"ULTRON_WHATSAPP": " ON "}, WaHttp([{"state": "connected"}]))
-    assert r.status == "ok" and r.why != "Spento"
+    assert r.status == "ok" and "spento" not in r.title
 
 
 @pytest.mark.parametrize("state", ["qr", "error"])
@@ -845,6 +845,13 @@ def test_whatsapp_qr_after_connecting_stops_polling_early():
     http = WaHttp([{"state": "connecting"}, {"state": "qr"}])
     r, clock = run_wa(ON, http)
     assert r.fix == "relink_whatsapp" and clock.t < 5
+
+
+def test_whatsapp_installing_says_wait_without_a_button():
+    r, clock = run_wa(ON, WaHttp([{"state": "connecting"}, {"state": "installing"}]))
+    assert (r.status, r.fix) == ("warn", None) and clock.t < 5
+    assert r.why == "Preparo WhatsApp: la prima volta servono alcuni minuti"
+    assert r.todo == "Premi Riprova tra qualche minuto"
 
 
 def test_whatsapp_server_says_off_while_env_says_on():
@@ -875,7 +882,7 @@ def test_run_checks_can_run_only_the_extras(tmp_path, monkeypatch):
     seen = []
     out = run_checks(ctx, seen.append, extra=[sc.check_whatsapp], pre=())
     assert [r.key for r in out] == ["whatsapp"]
-    assert out[0].title == "WhatsApp"
+    assert out[0].title == "WhatsApp (spento)"
     assert [(r.key, r.status) for r in seen][0] == ("whatsapp", "running")
 
 

@@ -130,28 +130,31 @@ def patterns(b: ModuleType) -> list[Rule]:
             rf"{off_verb}\s+{from_art}(?:modalit[aà]\s+)?(?:del\s+)?pilota",
             lambda m: b._pilot(False),
         ),
-        rule(rf"(?:{on_verb}\s+)?{mode}pilota", lambda m: b._pilot(True)),
+        rule(
+            rf"(?:{on_verb}\s+)?{mode}pilota",
+            lambda m: b._Local("pilot_on", lambda: b._pilot(True)),
+        ),
         rule(
             rf"{off_verb}\s+{from_art}modalit[aà]\s+(?:visione|telecamera|video|fotocamera)",
             lambda m: b._vision(False),
         ),
         rule(
             rf"(?:{on_verb}\s+)?{mode}(?:visione|telecamera|video|fotocamera)",
-            lambda m: b._vision(True),
+            lambda m: b._Local("vision_on", lambda: b._vision(True)),
         ),
         rule(
             r"(?:dimentica|cancella|resetta|elimina|azzera)\s+(?:la\s+)?mia\s+voce",
-            lambda m: b._forget_voice(),
+            lambda m: b._Local("forget_voice", lambda: b._forget_voice()),
         ),
         rule(
             r"(?:impara|memorizza|registra|ricorda|allena|configura|imposta)\s+"
             r"(?:a\s+riconoscere\s+)?(?:la\s+)?mia\s+voce",
-            lambda m: b._voice_setup(),
+            lambda m: b._Local("voice_setup", lambda: b._voice_setup()),
         ),
         rule(
             r"riavviati|riavvia\s+(?:ultron|te\s+stess[oa])|ricaricati"
             r"|ricarica\s+te\s+stess[oa]",
-            lambda m: b._restart(),
+            lambda m: b._Local("restart", lambda: b._restart()),
         ),
         rule(  # "quali test eseguiresti su te stesso?": describe them, don't start them
             r"(?!.*\b(avanzamento|progress\w*|stato|risultat\w*|rapporto|report|percentuale)\b)"

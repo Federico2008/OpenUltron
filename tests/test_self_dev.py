@@ -60,7 +60,8 @@ def test_voice_phrases_reach_self_dev_and_restart():
     assert _route("Yes, do it.") is None and _route("go ahead") is None
     self_dev._job.clear()
     before = ultron_brain._RESTART["at"]
-    assert "Restarting" in _route("restart yourself")
+    restart = _route("restart yourself")  # only WhatsApp asks for a yes first
+    assert restart.name == "restart" and "Restarting" in restart.run()
     assert ultron_brain._RESTART["at"] > before
 
 

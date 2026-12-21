@@ -315,6 +315,8 @@ def action_id(patterns, said):
         out = act(m)
         if out is None:
             continue
+        if isinstance(out, ultron_brain._Local):
+            out = out.run()
         if isinstance(out, tuple):
             name, args = out
             return i, (
@@ -349,6 +351,24 @@ def test_every_english_pattern_has_an_italian_twin(it, stubs):
     assert {i for i, _ in it_ids} == set(range(len(rules))), set(range(len(rules))) - {
         i for i, _ in it_ids
     }
+
+
+def test_plain_text_rules_change_nothing_on_the_pc(it, stubs):
+    """A rule that answers with bare text skips the WhatsApp yes: it may only tell the
+    time or the date, or turn something off. Anything else must be a tool or _Local."""
+    free = {"helper:_pilot(False)", "helper:_vision(False)"}
+    clock = ("It's", "Today is", "Sono le", "È ", "Oggi è")
+    for rules, samples in (
+        (ultron_brain._INSTANT, EN_SAMPLES),
+        (instant_it.patterns(ultron_brain), [s for s, _ in TABLE]),
+    ):
+        for said in samples:
+            for pat, act in rules:
+                if m := pat.fullmatch(said):
+                    out = act(m)
+                    if isinstance(out, str):
+                        assert out in free or out.startswith(clock), said
+                    break
 
 
 # -- replies of the tools instant commands call ------------------------------------

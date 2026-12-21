@@ -53,10 +53,29 @@ def is_stop(text: str) -> bool:
     return text.strip().rstrip(".!?,;: ").strip().lower() in _STOP_WORDS
 
 
-class _Item:
-    """One queued command; a voice note is filled in by the transcriber thread."""
+def _remove_audio(path: str) -> None:
+    """Delete a voice note and the temp folder the bridge made for it."""
+    try:
+        file = Path(path)
+        file.unlink(missing_ok=True)
+        if file.parent.name.startswith("ultron-wa-"):
+            file.parent.rmdir()
+    except OSError:
+        pass
 
-    def __init__(self, text: str | None = None, path: str | None = None) -> None:
+
+class _Item:
+    """One queued command; a voice note is filled in by the transcriber thread.
+
+    ``ts``: when it was written. ``seq``: its place among the commands, so a STOP
+    drops only what came before it.
+    """
+
+    def __init__(
+        self, ts: float, seq: int, text: str | None = None, path: str | None = None
+    ) -> None:
+        self.ts = ts
+        self.seq = seq
         self.text = text
         self.path = path
         self.ready = threading.Event()
@@ -68,7 +87,7 @@ class Link:
     def __init__(
         self,
         channel_factory: Callable[..., Any],
-        handler: Callable[[str], str],
+        handler: Callable[[str, float, Callable[[], bool]], str],
         transcribe: Callable[[str], str],
         now: Callable[[], float] = time.time,
         home: Path | None = None,
@@ -91,6 +110,8 @@ class Link:
         self._flush_lock = threading.Lock()  # keeps queue writes in order
         self._commands: queue.Queue[_Item] = queue.Queue()  # FIFO, one worker
         self._voice: queue.Queue[_Item] = queue.Queue()  # one transcriber
+        self._seq = 0  # last command received
+        self._stop_seq = 0  # commands up to here were stopped
         self._workers_started = False
         self._channel: Any = None
         self._state = "off"
@@ -314,19 +335,22 @@ class Link:
                 with self._lock:
                     self._connected = False
                     if self._state != "error":
-                        self._state = "connecting"
+                        self._state, self._qr = "connecting", None
+            elif event.get("status") in ("installing", "connecting"):
+                with self._lock:  # ours, around the npm install of the first start
+                    if not self._connected:
+                        self._state = event["status"]
         elif kind == "qr":
             with self._lock:
                 self._qr = str(event.get("data") or "") or None
                 self._state = "qr"
         elif kind == "error":
             msg = str(event.get("message") or "").lower()
-            # Only a logout or a connection failure is fatal; a too-big voice
-            # note or one failed send is not.
-            if "logged out" in msg or "connection" in msg:
-                if "logged out" in msg:
-                    with self._lock:
-                        self._logged_out = True
+            # Only a logout is fatal. The bridge gets over a lost connection by
+            # itself (state "connecting" until then); its end is "bridge_exit".
+            if "logged out" in msg:
+                with self._lock:
+                    self._logged_out = True
                 self._fail()
                 logger.warning("WhatsApp bridge error (fatal)")
             else:
@@ -357,42 +381,42 @@ class Link:
                 return
             if path is not None:
                 handed_off = True
-                self._submit_voice(_Item(path=path))
+                self._submit_voice(self._item(ts, path=path))
             elif isinstance(text, str) and text.strip():
-                self._submit_text(text)
+                self._submit_text(self._item(ts, text=text))
         finally:
             if path is not None and not handed_off:
-                self._unlink(path)
+                _remove_audio(path)
 
-    @staticmethod
-    def _unlink(path: str) -> None:
-        try:
-            Path(path).unlink(missing_ok=True)
-        except OSError:
-            pass
+    def _item(self, ts: float, **kw: Any) -> _Item:
+        with self._lock:
+            self._seq += 1
+            return _Item(ts, self._seq, **kw)
 
-    def _submit_text(self, text: str, item: _Item | None = None) -> None:
-        if is_stop(text):
-            # Priority path: handled now, outside the worker, so it can
-            # interrupt a task that is still running.
-            if self._threaded:
-                threading.Thread(target=self._run, args=(text,), daemon=True).start()
-            else:
-                self._run(text)
-            return
-        if item is None:
-            item = _Item(text=text)
+    def _stop(self, item: _Item) -> None:
+        """Priority path: handled now, outside the worker, so it interrupts a task
+        that is still running. What was queued before it is dropped."""
+        with self._lock:
+            self._stop_seq = max(self._stop_seq, item.seq)
         if self._threaded:
+            threading.Thread(target=self._run, args=(item, True), daemon=True).start()
+        else:
+            self._run(item, True)
+
+    def _submit_text(self, item: _Item) -> None:
+        if is_stop(item.text or ""):
+            self._stop(item)
+        elif self._threaded:
             self._start_workers()
             self._commands.put(item)
         else:
-            self._run(text)
+            self._run(item)
 
     def _submit_voice(self, item: _Item) -> None:
         if not self._threaded:
             self._transcribe_item(item)
             if item.text:
-                self._submit_text(item.text)
+                self._submit_text(item)
             return
         self._start_workers()
         self._commands.put(item)  # keeps its place in the order
@@ -406,7 +430,7 @@ class Link:
             logger.warning("WhatsApp transcription failed: %s", type(exc).__name__)
         finally:
             if item.path:
-                self._unlink(item.path)
+                _remove_audio(item.path)
         if text.lstrip().startswith(PREFIX):
             text = ""
         item.text = text.strip() or None
@@ -417,10 +441,9 @@ class Link:
             try:
                 self._transcribe_item(item)
                 if item.text and is_stop(item.text):
-                    text, item.text = item.text, None
-                    threading.Thread(
-                        target=self._run, args=(text,), daemon=True
-                    ).start()
+                    stop = _Item(item.ts, item.seq, text=item.text)
+                    item.text = None
+                    self._stop(stop)
             finally:
                 item.ready.set()
 
@@ -429,15 +452,20 @@ class Link:
             item = self._commands.get()
             item.ready.wait()
             if item.text:
-                self._run(item.text)
+                self._run(item)
 
-    def _run(self, text: str) -> None:
+    def _run(self, item: _Item, stop: bool = False) -> None:
         from ultron import lang
         from ultron.server.ultron_safety import redact
 
+        def cancelled() -> bool:
+            return not stop and item.seq <= self._stop_seq
+
+        if cancelled():
+            return
         try:
-            reply = self._handler(text)
-            if reply:
+            reply = self._handler(item.text or "", item.ts, cancelled)
+            if reply and not cancelled():
                 self.send(lang.fill_name(redact(reply)))
         except Exception as exc:
             logger.warning("WhatsApp command failed: %s", type(exc).__name__)
@@ -517,18 +545,13 @@ def _transcribe(path: str) -> str:
         logger.warning("Voice transcription failed: %s", type(exc).__name__)
         return ""
     finally:
-        try:
-            Path(path).unlink(missing_ok=True)
-        except OSError:
-            pass
+        _remove_audio(path)
 
 
-def _default_handler(text: str) -> str:
-    try:
-        from ultron import remote
-    except ImportError:  # Task 4 not there yet: stay silent
-        return ""
-    return remote.handle(text)
+def _default_handler(text: str, ts: float, cancelled: Callable[[], bool]) -> str:
+    from ultron import remote
+
+    return remote.handle(text, ts, cancelled)
 
 
 def start() -> None:

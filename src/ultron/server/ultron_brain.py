@@ -18,6 +18,9 @@ import re
 import smtplib
 import sys
 import time
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from email.header import decode_header, make_header
 from email.message import EmailMessage
@@ -755,19 +758,45 @@ def _run_tool(conv: str, name: str, args: dict[str, Any], said: str = "") -> str
     result = _run_tool_raw(conv, name, args, said)
     result = redact(result)
     try:
-        log_action(conv, name, args, result)
+        _log(conv, name, args, result)
     except Exception:
         logger.warning("Action log write failed", exc_info=True)
     return result
 
 
+def _outcome(result: Any) -> str:
+    """How a tool ended, with none of its content."""
+    text = str(result)
+    if remote_guard.is_held(text):
+        return "held"
+    if text.startswith("Prepared but NOT done"):
+        return "waiting for a yes"
+    if text.startswith(("Tool failed", "That didn't work")):
+        return "failed"
+    return "stopped" if text == remote_guard.STOPPED_TEXT else "done"
+
+
+def _log(conv: str, tool: str, args: dict[str, Any], result: Any) -> None:
+    """The action log. From WhatsApp only the tool and how it ended: no arguments,
+    results or event titles."""
+    if remote_guard.is_remote(conv):
+        args, result = {}, _outcome(result)
+    log_action(conv, tool, args, result)
+
+
+def _loggable(conv: str, exc: Exception) -> Any:
+    return type(exc).__name__ if remote_guard.is_remote(conv) else exc
+
+
 _TEXT_ARGS = ("text", "body", "message", "subject", "content")
+_EVENT_ARGS = ("title", "location")  # only for the tools that write an event
 
 
-def _fill_arg(key: str, value: Any) -> Any:
+def _fill_arg(key: str, value: Any, tool: str = "") -> Any:
     if not isinstance(value, str):
         return value
-    if key in _TEXT_ARGS:
+    writes_event = tool in ("add_calendar_event", "update_calendar_event")
+    if key in _TEXT_ARGS or (writes_event and key in _EVENT_ARGS):
         return lang.fill_name(value)
     if key == "query":  # searches never get the name, nor the placeholder
         return lang.strip_name(lang.mask_name(value))
@@ -784,7 +813,7 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
 
     # The model writes NOMEUTENTE for the user's name: put it back before the text
     # leaves this PC (typed, sent or searched).
-    args = {k: _fill_arg(k, v) for k, v in args.items()}
+    args = {k: _fill_arg(k, v, name) for k, v in args.items()}
     if (
         name == "self_dev"
     ):  # its fallback is what the user said, which goes to the cloud
@@ -887,7 +916,7 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
             )
         return f"Unknown tool {name}"
     except Exception as exc:
-        logger.warning("Ultron tool %s failed: %s", name, exc)
+        logger.warning("Ultron tool %s failed: %s", name, _loggable(conv, exc))
         return f"Tool failed: {exc}"
 
 
@@ -983,6 +1012,8 @@ def _announce(d: dict[str, Any]) -> str:
 
 def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
     """Handle a pending draft/action. Returns the reply, or None to continue normally."""
+    # "sí" (acute, easy to type on a phone) or a decomposed accent is a yes too.
+    last = unicodedata.normalize("NFC", last).replace("í", "ì").replace("Í", "Ì")
     if draft.get("kind") == "pc":
         if (
             _YES.match(last)
@@ -990,22 +1021,25 @@ def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
             or _restates(last, draft.get("say_en", ""))
         ):
             mod_name = draft.get("mod", "ultron.server.pc_control")
-            mod = next((m for m in _modules() if m.__name__ == mod_name), None)
+            mods = (*_modules(), sys.modules[__name__])
+            mod = next((m for m in mods if m.__name__ == mod_name), None)
             if mod is None:
                 return lang.t("action_disabled")
             try:
                 result = mod.execute(draft["action"], draft["args"])
             except Exception as exc:
-                logger.warning("PC action %s failed: %s", draft["action"], exc)
+                logger.warning(
+                    "PC action %s failed: %s", draft["action"], _loggable(conv, exc)
+                )
                 result = f"That didn't work: {exc}"
-            log_action(conv, f"approved:{draft['action']}", draft["args"], result)
+            _log(conv, f"approved:{draft['action']}", draft["args"], result)
             return lang.localize(result) if isinstance(result, str) else result
         if _NO.match(last):
             return lang.t("cancelled")
     elif _YES.match(last):
         try:
             send_email(draft["to"], draft["subject"], draft["body"])
-            log_action(
+            _log(
                 conv,
                 "approved:send_email",
                 {"to": draft["to"], "subject": draft["subject"]},
@@ -1015,7 +1049,7 @@ def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
                 return f"Fatto. La tua email a {_who(draft['to'])} è stata inviata."
             return f"Done. Your email to {_who(draft['to'])} has been sent."
         except Exception as exc:
-            logger.warning("Sending email failed: %s", exc)
+            logger.warning("Sending email failed: %s", _loggable(conv, exc))
             if lang.current() == "it":
                 return f"Non sono riuscito a inviare l'email: {exc}"
             return f"I couldn't send that email: {exc}"
@@ -1159,6 +1193,48 @@ def _pilot(on: bool) -> str:
     return pilot_mode.set_on(on)
 
 
+@dataclass(frozen=True)
+class _Local:
+    """An instant command that is no tool but changes something on this PC: from
+    WhatsApp it needs a yes. Its name is in remote_guard.RISKY."""
+
+    name: str
+    run: Callable[[], str]
+
+
+def _run_local(conv: str, cmd: _Local, said: str) -> str:
+    if remote_guard.is_remote(conv):
+        if cmd.name == "forget_voice":  # definitive: its own yes, whatever the permit
+            if remote_guard.cancelled(conv):
+                return remote_guard.STOPPED_TEXT
+            say = (
+                "Sto per dimenticare la tua voce: per riconoscerti di nuovo dovrai "
+                "ripetere la registrazione dal PC."
+            )
+            _DRAFTS[conv] = {
+                "ts": time.time(),
+                "kind": "pc",
+                "mod": __name__,
+                "say": say,
+                "action": cmd.name,
+                "args": {},
+            }
+            remote_guard.ask(conv)
+            return say
+        if (held := remote_guard.gate(conv, cmd.name, {})) is not None:
+            return _plan(said) if remote_guard.is_held(held) else held
+    return cmd.run()
+
+
+def _plan(said: str) -> str:
+    return f"Farò questo: {said.strip()}."
+
+
+def execute(action: str, args: dict[str, Any]) -> str:
+    """Run an approved draft of this module (see _run_local)."""
+    return _forget_voice() if action == "forget_voice" else f"Unknown action {action}"
+
+
 _INSTANT: list[tuple[re.Pattern[str], Any]] = [
     (
         re.compile(
@@ -1174,7 +1250,7 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
             r"pilot mode( on)?( please)?[.!]?",
             re.I,
         ),
-        lambda m: _pilot(True),
+        lambda m: _Local("pilot_on", lambda: _pilot(True)),
     ),
     (
         re.compile(
@@ -1190,24 +1266,24 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
             r"(vision|camera|video) mode( on)?( please)?[.!]?",
             re.I,
         ),
-        lambda m: _vision(True),
+        lambda m: _Local("vision_on", lambda: _vision(True)),
     ),
     (
         re.compile(r"(please )?(forget|delete|reset) my voice( please)?[.!]?", re.I),
-        lambda m: _forget_voice(),
+        lambda m: _Local("forget_voice", lambda: _forget_voice()),
     ),
     (
         re.compile(
             r"(please )?(learn|train on|record|set up|remember) my voice( please)?[.!]?",
             re.I,
         ),
-        lambda m: _voice_setup(),
+        lambda m: _Local("voice_setup", lambda: _voice_setup()),
     ),
     (
         re.compile(
             r"(please )?(restart|reboot|reload) (yourself|ultron)( please)?", re.I
         ),
-        lambda m: _restart(),
+        lambda m: _Local("restart", lambda: _restart()),
     ),
     (
         # "what tests would you run on yourself?": describe them, don't start them
@@ -1445,6 +1521,8 @@ def _instant_raw(conv: str, said: str) -> str | None:
             continue
         if isinstance(out, str):
             return out
+        if isinstance(out, _Local):
+            return _run_local(conv, out, said)
         name, args = out
         if name == "open_app":
             from ultron.server import pc_control
@@ -1458,7 +1536,7 @@ def _instant_raw(conv: str, said: str) -> str | None:
                 return None
         result = _run_tool(conv, name, args, said)
         if remote_guard.is_held(result):  # WhatsApp: say the plan in Italian
-            return f"Farò questo: {said.strip()}."
+            return _plan(said)
         if name == "desktop_keys" and result.startswith("Pressed"):
             return "Done."  # not the whole window title, out loud
         return _FINAL.pop(conv, result)  # read_screen's private answer
@@ -1652,7 +1730,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     ]
     from ultron.server import assistant_tools
 
-    if assistant_tools.is_own_echo(last):  # the mic caught Ultron (either app)
+    remote = remote_guard.is_remote(conv)
+    # The mic caught Ultron (either app). Text from WhatsApp never went by a mic.
+    if not remote and assistant_tools.is_own_echo(last):
         logger.info("Ignored Ultron's own voice: %s", last[:80])
         return
     draft = _DRAFTS.pop(conv, None)
@@ -1729,12 +1809,15 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     yield {"type": "effort", "level": "easy", "round": 0}
     try:
         live = _prefetch(conv, heard, " ".join(said_before[-3:]))
-    except Exception:  # live data is a bonus; never block the answer
-        logger.exception("ultron prefetch failed")
+    except Exception as exc:  # live data is a bonus; never block the answer
+        logger.error(
+            "ultron prefetch failed: %s", type(exc).__name__, exc_info=not remote
+        )
         live = None
     if live and not re.search(r'Tool failed|"error"|:\n\[\]$', live):
         yield {"type": "effort", "level": "normal", "round": 0}
-        logger.warning("ultron prefetch -> %s", live[:160].replace("\n", " "))
+        if not remote:
+            logger.warning("ultron prefetch -> %s", live[:160].replace("\n", " "))
         convo.append(
             {
                 "role": "system",
@@ -1775,6 +1858,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     for _ in range(
         12
     ):  # bounded tool rounds (the model often does one click per round)
+        if remote_guard.cancelled(conv):  # STOP from WhatsApp
+            return
         gen = _chat_stream(
             convo, own_browser, effort="low" if page_task and rounds == 0 else None
         )
@@ -1915,8 +2000,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             logger.warning(
                 "ultron tool %s %s -> %s",
                 fn.get("name"),
-                json.dumps(args)[:200],
-                result[:160].replace("\n", " "),
+                "" if remote else json.dumps(args)[:200],
+                _outcome(result) if remote else result[:160].replace("\n", " "),
             )
             convo.append(
                 {"role": "tool", "tool_call_id": call.get("id", ""), "content": result}
@@ -2449,9 +2534,12 @@ def whatsapp_qr(request: Request) -> Response:
     _local_only(request)
     import io
 
-    import qrcode
+    from ultron import whatsapp_link, whatsapp_qr
 
-    from ultron import whatsapp_link
+    try:
+        import qrcode
+    except ImportError:  # dependencies not updated yet (it is a new one)
+        raise HTTPException(status_code=503, detail=whatsapp_qr.NO_IMAGE) from None
 
     lk = whatsapp_link.link()
     data = lk.status()["qr"] if lk else None

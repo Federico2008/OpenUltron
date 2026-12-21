@@ -588,7 +588,7 @@ PRE_CHECKS: list[Callable[[Context], CheckResult]] = [
 
 
 WA_POLL_S = 20  # how long a "connecting" bridge gets before the row warns
-WA_QR_WAIT_S = 330  # the QR window gives up after 5 minutes by itself
+WA_QR_WAIT_S = 930  # the QR window gives up by itself: 10 + 5 minutes at most
 
 
 def _wa_row(status: Status, why: str = "", todo: str = "", **kw) -> CheckResult:
@@ -614,7 +614,7 @@ def check_whatsapp(
 ) -> CheckResult:
     """WhatsApp state from the local server (it must be up already). Never blocking."""
     if ctx.env.get("ULTRON_WHATSAPP", "").strip().lower() != "on":
-        return _wa_row("ok", "Spento")
+        return CheckResult("whatsapp", "WhatsApp (spento)", "ok")
     port = _ultron_port(ctx.http, tcp or _tcp_open)
     if port is None:
         return _wa_row(
@@ -644,6 +644,12 @@ def check_whatsapp(
         if state == "error":
             return _wa_relink_row(
                 "Il collegamento di WhatsApp è caduto o la sessione è scaduta"
+            )
+        if state == "installing":  # npm is downloading: nothing to press yet
+            return _wa_row(
+                "warn",
+                "Preparo WhatsApp: la prima volta servono alcuni minuti",
+                "Premi Riprova tra qualche minuto",
             )
         if state == "off":
             return _wa_row(

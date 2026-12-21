@@ -19,9 +19,19 @@ REFRESH_MS = 2000
 CLOSE_MS = 1500
 NO_QR_S = 60  # no code at all by then: say so
 GIVE_UP_S = 300  # 5 minutes
+INSTALL_MAX_S = 600  # the first start also downloads packages: counted apart
+QR_TRIES = 3  # codes in a row without an image: something is missing
 TARGET_PX = 320  # small codes are enlarged by an integer zoom up to about this
 
 HOW_TO = "Apri WhatsApp > Dispositivi collegati > Collega un dispositivo"
+SYNC_COMMAND = (
+    "uv sync --extra desktop --extra voice --extra ultron-desktop --extra browser"
+)
+NO_IMAGE = (
+    "Non riesco a mostrare il codice QR: forse manca un componente di Ultron. "
+    f"Chiudi Ultron e nella sua cartella esegui:\n{SYNC_COMMAND}\nPoi riavvialo."
+)
+INSTALLING = "Preparo WhatsApp: la prima volta servono alcuni minuti."
 
 
 @dataclass(frozen=True)
@@ -42,6 +52,8 @@ def decide(status: dict | None, elapsed: float, seen_qr: bool) -> View:
             "Il collegamento a WhatsApp non è riuscito. "
             "Chiudi questa finestra e premi di nuovo Ricollega (QR).",
         )
+    if state == "installing":
+        return View("wait", INSTALLING)
     if elapsed >= GIVE_UP_S:
         return View(
             "giveup",
@@ -80,8 +92,10 @@ class Session:
         self.base = base.rstrip("/")
         self.http = http
         self._now = now
-        self._t0 = now()
+        self._opened = self._t0 = now()
         self.seen_qr = False
+        self._image = False  # a code is on screen
+        self._misses = 0  # images not received, in a row
 
     def prepare(self) -> View | None:
         """Ask the server for a new pairing. None if it went well."""
@@ -106,9 +120,20 @@ class Session:
             status = r.json() if r.status_code == 200 else None
         except Exception:
             status = None
-        view = decide(status, self._now() - self._t0, self.seen_qr)
+        now = self._now()
+        if (status or {}).get("state") == "installing":
+            if now - self._opened >= INSTALL_MAX_S:
+                return View(
+                    "giveup",
+                    "La preparazione di WhatsApp dura più del previsto. Chiudi questa "
+                    "finestra e riprova tra qualche minuto.",
+                ), None
+            self._t0 = now  # the wait for the code starts after the install
+        view = decide(status, now - self._t0, self.seen_qr)
         png = None
-        if view.fetch_qr:
+        if not view.fetch_qr:
+            self._image, self._misses = False, 0
+        else:
             self.seen_qr = True
             try:
                 r = self.http.get(f"{self.base}/v1/whatsapp/qr", timeout=3)
@@ -116,6 +141,12 @@ class Session:
                     png = r.content
             except Exception:
                 png = None
+            self._image = self._image or png is not None
+            self._misses = 0 if png is not None else self._misses + 1
+            if self._misses >= QR_TRIES:
+                return View("error", NO_IMAGE), None
+            if not self._image:  # never "scan the code" with no code to scan
+                view = View("wait", "Preparo il codice QR…")
         return view, png
 
 
