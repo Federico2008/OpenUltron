@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """Spoken-language support: current language, fixed phrases, local user name, dates.
 
 The language is read from ``ULTRON_LANGUAGE`` on every call (``load_env()`` may
@@ -195,7 +196,117 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
             "È nel perimetro autorizzato. Dimmi sì per eseguirla, oppure annulla."
         ),
     ),
+    # -- results of instant commands (and the tools they call) ----------------------
+    (
+        re.compile(r"It's (?P<h>\d{1,2}):(?P<m>\d\d) (?P<ap>AM|PM)\."),
+        lambda m: clock_text(
+            int(m["h"]) % 12 + (12 if m["ap"] == "PM" else 0), int(m["m"])
+        ),
+    ),
+    (
+        re.compile(r"Today is (?P<d>\w+), (?P<n>\d{1,2}) (?P<mo>\w+) (?P<y>\d{4})\."),
+        lambda m: (
+            f"Oggi è {_EN_DAYS.get(m['d'], m['d'])} {int(m['n'])} "
+            f"{_EN_MONTHS.get(m['mo'], m['mo'])} {m['y']}."
+        ),
+    ),
+    (
+        re.compile(r"Volume set to about (?P<n>\d+)%\."),
+        lambda m: f"Volume impostato a circa il {m['n']}%.",
+    ),
+    (
+        re.compile(r"Volume (?P<d>up|down) 10%\."),
+        lambda m: f"Volume {'alzato' if m['d'] == 'up' else 'abbassato'} del 10%.",
+    ),
+    (
+        re.compile(r"Done: (?P<a>.+)\."),
+        lambda m: f"Fatto: {_MEDIA_IT.get(m['a'], m['a'])}.",
+    ),
+    (
+        re.compile(r"Unknown media action (?P<a>.+)\."),
+        lambda m: f"Azione multimediale sconosciuta: {m['a']}.",
+    ),
+    (
+        re.compile(r"Brightness set to (?P<n>\d+)%\."),
+        lambda m: f"Luminosità impostata al {m['n']}%.",
+    ),
+    (
+        re.compile(r"I can't see a window for (?P<a>.+)\. Is it open\?"),
+        lambda m: f"Non vedo nessuna finestra per {m['a']}. È aperta?",
+    ),
+    (
+        re.compile(r"(?P<a>.+) was already open; I brought it to the front\."),
+        lambda m: f"{_app_it(m['a'])} era già aperto: l'ho portato in primo piano.",
+    ),
+    (
+        re.compile(r"Opened (?P<a>.+)\."),
+        lambda m: f"Ho aperto {_app_it(m['a'])}.",
+    ),
+    (
+        re.compile(r"I couldn't find an app called (?P<a>.+) on this PC\."),
+        lambda m: f"Non trovo nessuna app chiamata {m['a']} su questo PC.",
+    ),
 ]
+
+_EN_DAYS = dict(
+    zip(
+        "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split(),
+        _DAYS,
+        strict=True,
+    )
+)
+_EN_MONTHS = dict(
+    zip(
+        "January February March April May June July August September October "
+        "November December".split(),
+        _MONTHS,
+        strict=True,
+    )
+)
+_MEDIA_IT = {
+    "mute": "muto",
+    "play pause": "riproduzione o pausa",
+    "next": "brano successivo",
+    "previous": "brano precedente",
+    "stop": "stop",
+}
+# open_app aliases (what pc_control opens) -> how to say them in Italian.
+_APP_IT = {
+    "calc": "la calcolatrice",
+    "notepad": "il blocco note",
+    "explorer": "Esplora file",
+    "settings": "le Impostazioni",
+    "task manager": "Gestione attività",
+    "terminal": "il terminale",
+    "cmd": "il prompt dei comandi",
+    "control panel": "il pannello di controllo",
+    "paint": "Paint",
+}
+
+
+def _app_it(name: str) -> str:
+    return _APP_IT.get(name.lower(), name)
+
+
+# Fixed one-liners of the tools instant commands reach (exact text -> Italian).
+_FIXED_IT = {
+    "PC locked.": "PC bloccato.",
+    "This screen doesn't allow brightness control.": "Questo schermo non permette di regolare la luminosità.",
+    "I couldn't make out the screen.": "Non sono riuscito a leggere lo schermo.",
+    "Switching to my humanoid form.": "Passo alla mia forma umanoide.",
+    "Back to the orb.": "Torno alla sfera.",
+    "Pilot mode on. Tell me what to do on your PC. Press Esc twice to stop me.": "Modalità pilota attiva. Dimmi cosa fare sul tuo PC. Premi due volte Esc per fermarmi.",
+    "Pilot mode off.": "Modalità pilota disattivata.",
+    "Pilot mode needs desktop control, which is off or not on Windows here.": "La modalità pilota richiede il controllo del desktop, che qui è disattivato o non è su Windows.",
+    "Vision mode on. Show me anything and ask.": "Modalità visione attiva. Mostrami qualcosa e fammi una domanda.",
+    "Vision mode off.": "Modalità visione disattivata.",
+    "Done. I'll answer any voice again.": "Fatto. Risponderò di nuovo a qualsiasi voce.",
+    "I haven't learned your voice yet, so there's nothing to forget.": "Non ho ancora imparato la tua voce, quindi non c'è nulla da dimenticare.",
+    "Opening the voice setup. Read each sentence on screen when you're ready.": "Apro la configurazione della voce. Leggi ogni frase sullo schermo quando sei pronto.",
+    "Restarting now. I'll be back in about thirty seconds.": "Mi riavvio ora. Torno tra circa trenta secondi.",
+    "Owner lock is on: only you can restart me. Turn it off in Settings to allow this.": "Il blocco proprietario è attivo: solo tu puoi riavviarmi. Disattivalo nelle Impostazioni per permetterlo.",
+    "Owner lock is on: only you can change me. Turn it off in Settings to allow this.": "Il blocco proprietario è attivo: solo tu puoi modificarmi. Disattivalo nelle Impostazioni per permetterlo.",
+}
 
 
 def current() -> Literal["it", "en"]:
@@ -243,9 +354,27 @@ def now_text(dt: datetime) -> str:
     return f"{dt:%A %d %B %Y, %I:%M %p}"
 
 
+def clock_text(hour: int, minute: int) -> str:
+    """Spoken Italian time: "Sono le 15 e 5.", "È l'una.", "È mezzogiorno." """
+    if hour == 12 and minute == 0:
+        return "È mezzogiorno."
+    if hour == 0 and minute == 0:
+        return "È mezzanotte."
+    lead = {0: "È mezzanotte", 1: "È l'una", 12: "È mezzogiorno"}.get(
+        hour, f"Sono le {hour}"
+    )
+    return f"{lead}." if minute == 0 else f"{lead} e {minute}."
+
+
+def date_text(dt: datetime) -> str:
+    return f"Oggi è {_DAYS[dt.weekday()]} {dt.day} {_MONTHS[dt.month - 1]} {dt.year}."
+
+
 def localize(text: str) -> str:
     if current() != "it":
         return text
+    if text in _FIXED_IT:
+        return _FIXED_IT[text]
     for pattern, repl in _LOCALIZE:
         if pattern.fullmatch(text):
             return pattern.sub(repl, text)

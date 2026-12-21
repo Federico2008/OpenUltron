@@ -981,7 +981,9 @@ _TEXT_CALL_START = re.compile(r"<(tool_call|function=)")
 # word on a GTX 1650), so plain pattern matching is the fast path. Patterns are
 # anchored to the whole sentence: anything longer or compound goes to the cloud.
 _FILLER = re.compile(
-    r"^\W*((hey|ok|okay)\s+)?(ultron\W+)?(please\s+|can you\s+|could you\s+)?|\W*(please|ultron|sir)?\W*$",
+    r"^\W*((hey|ok|okay|ehm|allora|ultron)\W+)*"
+    r"((please|can you|could you|per favore|per piacere)\W+)?"
+    r"|(\W*(please|per favore|per piacere|grazie|ultron|sir))*\W*$",
     re.I,
 )
 _N = r"(\d{1,3})\s*(%|percent)?"
@@ -1371,8 +1373,19 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
 
 
 def _instant(conv: str, said: str) -> str | None:
+    """A one-step command answered without the model; the reply is localized."""
+    out = _instant_raw(conv, said)
+    return None if out is None else lang.localize(out)
+
+
+def _instant_raw(conv: str, said: str) -> str | None:
     text = _FILLER.sub("", said.strip())
-    for pat, act in _INSTANT:
+    rules = _INSTANT
+    if lang.current() == "it":  # the English patterns stay active
+        from ultron.server import instant_it
+
+        rules = instant_it.patterns(sys.modules[__name__]) + _INSTANT
+    for pat, act in rules:
         m = pat.fullmatch(text)
         if not m:
             continue
@@ -2555,4 +2568,25 @@ if __name__ == "__main__":  # quick self-check of the confirmation rules
         "go back to the issues",
     ):
         assert _instant("t", cloud) is None, cloud
+    # Italian instant commands (the English ones above stay active too).
+    os.environ["ULTRON_LANGUAGE"] = "it"
+    for said, want in {
+        "ehm, alza il volume per favore": 'media_control {"action": "volume_up"}',
+        "Ultron, metti in pausa": 'media_control {"action": "play_pause"}',
+        "luminosità al 50 per cento": 'set_brightness {"level": 50}',
+        "scorri giù": 'desktop_keys {"app": "Edge", "keys": "pagedown"}',
+        "apri la calcolatrice": 'open_app {"name": "calc"}',
+        "blocca il PC": "lock_pc {}",
+        "che ore sono": "Sono le",
+        "volume up": 'media_control {"action": "volume_up"}',
+    }.items():
+        got = _instant("t", said)
+        assert got and got.startswith(want), (said, got)
+    for cloud in (
+        "alza il volume e poi dimmi che tempo fa a Roma",
+        "apri YouTube e metti lo-fi",
+        "scorri giù fino ai commenti",
+    ):
+        assert _instant("t", cloud) is None, cloud
+    del os.environ["ULTRON_LANGUAGE"]
     print("confirmation rules ok, instant commands ok")

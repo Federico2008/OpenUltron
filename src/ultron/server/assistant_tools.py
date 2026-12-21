@@ -37,6 +37,7 @@ from urllib.parse import quote
 import httpx
 import tomllib
 
+from ultron import lang
 from ultron.core.paths import get_config_dir
 from ultron.core.utils import open_path
 from ultron.server.ultron_safety import _lock, db, looks_secret
@@ -462,7 +463,11 @@ def read_screen(question: str) -> str:
                 {
                     "role": "user",
                     "content": (question or "Describe what is on this screen.")
-                    + " Answer briefly in plain English.",
+                    + (
+                        " Rispondi brevemente in italiano semplice."
+                        if lang.current() == "it"
+                        else " Answer briefly in plain English."
+                    ),
                     "images": [base64.b64encode(buf.getvalue()).decode()],
                 }
             ],
