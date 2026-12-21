@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -169,61 +170,24 @@ class TestTelemetryStore:
         assert meta["nested"] == [1, 2, 3]
         store.close()
 
-    def test_recent_row_has_mining_session_id_column(self, tmp_path: Path) -> None:
-        store = TelemetryStore(tmp_path / "test.db")
-        rec = TelemetryRecord(
-            timestamp=time.time(),
-            model_id="test-model",
-            engine="test-engine",
-            prompt_tokens=10,
-            completion_tokens=5,
-            latency_seconds=0.1,
-        )
-        store.record(rec)
+    def test_opens_db_created_with_mining_tables(self, tmp_path: Path) -> None:
+        db = tmp_path / "telemetry.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE mining_stats (id INTEGER)")
+        con.close()
 
-        rows = store.list_recent(limit=1)
-
-        assert rows[0]["mining_session_id"] is None
-        store.close()
-
-    def test_recent_row_can_be_tagged_with_mining_session_id(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        store = TelemetryStore(tmp_path / "test.db")
-        rec = TelemetryRecord(
-            timestamp=time.time(),
-            model_id="test-model",
-            engine="vllm-pearl-mining",
-            prompt_tokens=10,
-            completion_tokens=5,
-            latency_seconds=0.1,
-            mining_session_id="abc123",
-        )
-        store.record(rec)
-
-        rows = store.list_recent(limit=1)
-
-        assert rows[0]["mining_session_id"] == "abc123"
-        store.close()
-
-    def test_record_mining_stats_persists(self, tmp_path: Path) -> None:
-        from ultron.mining._stubs import MiningStats
-
-        store = TelemetryStore(tmp_path / "test.db")
-        store.record_mining_stats(
-            MiningStats(
-                provider_id="vllm-pearl",
-                shares_submitted=42,
-                shares_accepted=40,
+        store = TelemetryStore(db)
+        store.record(
+            TelemetryRecord(
+                timestamp=time.time(),
+                model_id="test-model",
+                engine="test-engine",
+                prompt_tokens=10,
+                completion_tokens=5,
+                latency_seconds=0.1,
             )
         )
-
-        snapshots = store.list_recent_mining_stats(limit=1)
-
-        assert snapshots[0]["provider_id"] == "vllm-pearl"
-        assert snapshots[0]["shares_submitted"] == 42
-        assert snapshots[0]["shares_accepted"] == 40
+        assert len(store.list_recent(limit=1)) == 1
         store.close()
 
 

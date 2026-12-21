@@ -118,11 +118,9 @@ if not _DATA_BOUNDARY_BOOTSTRAP:
     from ultron.cli.host_cmd import host
     from ultron.cli.init_cmd import init
     from ultron.cli.memory_cmd import memory
-    from ultron.cli.mine_cmd import mine
     from ultron.cli.model import model
     from ultron.cli.operators_cmd import operators
     from ultron.cli.optimize_cmd import optimize_group
-    from ultron.cli.pearl_cmd import pearl
     from ultron.cli.quickstart_cmd import quickstart
     from ultron.cli.registry_cmd import registry
     from ultron.cli.scheduler_cmd import scheduler
@@ -140,8 +138,6 @@ if not _DATA_BOUNDARY_BOOTSTRAP:
     cli.add_command(serve, "serve")
     cli.add_command(model, "model")
     cli.add_command(memory, "memory")
-    cli.add_command(mine, "mine")
-    cli.add_command(pearl, "pearl")
     cli.add_command(telemetry, "telemetry")
     cli.add_command(bench, "bench")
     cli.add_command(channel, "channel")
