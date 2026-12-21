@@ -314,6 +314,8 @@ ULTRON_CREATOR=Federico
 - **Commands:** instant commands work in Italian ("alza il volume", "metti in pausa", "che ore sono?") and the English ones keep working. Spoken confirmations: "sì", "va bene", "procedi" / "no", "lascia perdere".
 - **HUD:** Settings → language → *Italiano (Ultron risponde in italiano)*. It switches to Italian by itself when the server runs with `ULTRON_LANGUAGE=it`.
 - **Benchmark:** `uv run python scripts/bench_stt_it.py` (needs internet; it synthesises clips and never plays them) prints WER, instant-command hit rate and latency.
+- **WhatsApp:** reminders, alerts and commands in your own "message yourself" chat, off by default. Guide in Italian: [docs/user-guide/whatsapp-it.md](docs/user-guide/whatsapp-it.md).
+- **Google Calendar:** read, add, move and delete events, with access to events only. Guide in Italian: [docs/user-guide/google-calendar-it.md](docs/user-guide/google-calendar-it.md).
 
 `ULTRON_LANGUAGE=en` (the default) keeps everything as before.
 

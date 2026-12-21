@@ -196,4 +196,6 @@ nav:
       - Security: user-guide/security.md
       - Data Boundary Scan: user-guide/data-boundary-scan.md
       - LLM-guided spec search: user-guide/llm-guided-spec-search.md
+      - WhatsApp (italiano): user-guide/whatsapp-it.md
+      - Google Calendar (italiano): user-guide/google-calendar-it.md
   - Roadmap: development/roadmap.md
