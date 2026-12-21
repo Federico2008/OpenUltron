@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 from ultron import lang
 from ultron.engine.openai_compat_engines import normalize_openai_base_url
+from ultron.server import remote_guard
 from ultron.server.ultron_safety import log_action, recent_actions, redact
 
 logger = logging.getLogger(__name__)
@@ -748,6 +749,9 @@ def _fill_arg(key: str, value: Any) -> Any:
 
 def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") -> str:
     from ultron import owner_lock
+
+    if (held := remote_guard.gate(conv, name, args)) is not None:
+        return held  # a WhatsApp request: the plan needs a yes first
 
     # The model writes NOMEUTENTE for the user's name: put it back before the text
     # leaves this PC (typed, sent or searched).
@@ -1637,6 +1641,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     from ultron.server import pilot_mode
 
     if pilot_mode.active() and desktop_control_enabled():
+        if remote_guard.gate(conv, "pilot", {}) is not None:
+            yield f"Userò Pilot per usare il PC: {last}"
+            return
         yield from pilot_mode.run(conv, last)
         return
 
@@ -1902,6 +1909,10 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
 
 def reply(conv: str, messages: list[dict[str, Any]]) -> tuple[str, bool]:
     """Answer the conversation. Returns (text, draft_pending)."""
+    if remote_guard.is_remote(conv):  # WhatsApp: STOP, one yes per task
+        direct, messages = remote_guard.prepare(conv, messages)
+        if direct is not None:
+            return direct, False
     text = "".join(reply_stream(conv, messages)).strip()
     return text, conv in _DRAFTS
 

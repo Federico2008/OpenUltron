@@ -131,11 +131,27 @@ def parse(line: str) -> tuple[str, dict[str, Any]] | None:
 # -- stop switches (Windows) ---------------------------------------------------------
 
 
+_REQ: dict[str, str] = {"why": ""}  # a stop asked from outside (WhatsApp STOP)
+
+
+def request_stop(reason: str) -> None:
+    """Ask the running Pilot loop to stop; a run that starts later ignores it."""
+    _REQ["why"] = reason or "Stopped."
+
+
 class _Stop:
-    """Esc twice within a second, or the user moving the mouse, stops a run."""
+    """Esc twice within a second, the user moving the mouse, or request_stop()."""
+
+    @property
+    def why(self) -> str:
+        return self._why or _REQ["why"]
+
+    @why.setter
+    def why(self, value: str) -> None:
+        self._why = value
 
     def __init__(self) -> None:
-        self.why = ""
+        self._why = ""
         self.quiet_until = 0.0  # our own Esc presses don't count
         self.cursor: tuple[int, int] | None = None
         self._done = threading.Event()
@@ -191,6 +207,38 @@ def active() -> bool:
     if STATE["on"] and not _RUN.locked() and time.time() - STATE["at"] > IDLE_S:
         set_on(False)
     return STATE["on"]
+
+
+def _password_on_screen() -> bool:
+    from ultron.server import desktop_control
+
+    return desktop_control.password_on_screen()
+
+
+def _take_shot():  # noqa: ANN202 - a Path, or None
+    from ultron.server import desktop_control
+
+    return desktop_control.window_shot()
+
+
+def send_remote_shot(conv: str, caption: str) -> bool:
+    """Remote run: send the active window to the user's WhatsApp, unless a password
+    field is on screen. Never raises; does nothing when WhatsApp isn't linked."""
+    from ultron.server import remote_guard
+
+    if not remote_guard.is_remote(conv):
+        return False
+    try:
+        from ultron import whatsapp_link
+
+        wa = whatsapp_link.link()
+        if wa is None or _password_on_screen():
+            return False
+        path = _take_shot()
+        return bool(path) and bool(wa.send_image(path, caption))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Pilot screenshot to WhatsApp failed: %s", type(exc).__name__)
+        return False
 
 
 def _status(text: str) -> None:
@@ -353,6 +401,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
     if not _RUN.acquire(blocking=False):
         yield lang.localize("I'm already driving. Press Esc twice to stop me first.")
         return
+    _REQ["why"] = ""  # an old STOP must not kill this run
     stop = _Stop()
     STATE.update(step=0, since=time.time(), took=0.0)
     desktop_control.GLIDE = True  # the pointer flies to each target, so you see it move
@@ -378,6 +427,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
 
     def finish(text: str, state: str) -> str:
         text = lang.localize(text)
+        send_remote_shot(conv, "Ecco la finestra attiva.")
         _status(state)
         _cursor(
             state=state if state != "waiting for your yes" else "confirm",
@@ -483,7 +533,10 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 )
                 return
         yield finish(
-            "I stopped after several steps; tell me if there's more to do.", "done"
+            "Ho fatto molti passaggi e non ho ancora finito. Continuo?"
+            if conv == "whatsapp"
+            else "I stopped after several steps; tell me if there's more to do.",
+            "done",
         )
     except Exception as exc:
         logger.warning("Pilot run failed: %s", exc)
