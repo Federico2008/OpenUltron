@@ -492,7 +492,10 @@ def create_app(
     assistant_tools.start()  # reminders + daily morning brief
     from ultron import whatsapp_link
 
-    whatsapp_link.start()  # only if ULTRON_WHATSAPP=on
+    try:
+        whatsapp_link.start()  # only if ULTRON_WHATSAPP=on; never blocks the server
+    except Exception:
+        logging.getLogger(__name__).warning("WhatsApp link not started")
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup

@@ -174,7 +174,7 @@ class WhatsAppBaileysChannel(BaseChannel):
                 ["node", str(bridge_js), "--auth-dir", auth],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,  # never fill a pipe nobody drains
                 text=True,
                 bufsize=1,
                 **(
@@ -299,6 +299,14 @@ class WhatsAppBaileysChannel(BaseChannel):
             if not self._stop_event.is_set():
                 logger.debug("Reader loop error", exc_info=True)
                 self._status = ChannelStatus.ERROR
+        finally:
+            if not self._stop_event.is_set() and self._event_hook is not None:
+                # The bridge process ended on its own.
+                self._status = ChannelStatus.ERROR
+                try:
+                    self._event_hook({"type": "bridge_exit"})
+                except Exception:
+                    logger.debug("WhatsApp event hook failed", exc_info=True)
 
     def _handle_bridge_event(self, event: Dict[str, Any]) -> None:
         """Dispatch a single JSON event from the bridge."""

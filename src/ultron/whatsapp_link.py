@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import threading
 import time
 from collections.abc import Callable
@@ -43,8 +44,23 @@ def _bare(jid: str) -> str:
     return jid[:at].split(":")[0] + jid[at:]
 
 
-def _default_spawn(fn: Callable[[], None]) -> None:
-    threading.Thread(target=fn, daemon=True).start()
+_STOP_WORDS = {"stop", "fermati", "basta"}
+
+
+def is_stop(text: str) -> bool:
+    """STOP / fermati / basta on their own (case-insensitive, trailing punctuation)."""
+    return text.strip().rstrip(".!?,;: ").strip().lower() in _STOP_WORDS
+
+
+class _Item:
+    """One queued command; a voice note is filled in by the transcriber thread."""
+
+    def __init__(self, text: str | None = None, path: str | None = None) -> None:
+        self.text = text
+        self.path = path
+        self.ready = threading.Event()
+        if path is None:
+            self.ready.set()
 
 
 class Link:
@@ -55,7 +71,7 @@ class Link:
         transcribe: Callable[[str], str],
         now: Callable[[], float] = time.time,
         home: Path | None = None,
-        spawn: Callable[[Callable[[], None]], None] = _default_spawn,
+        threaded: bool = True,
         target: str | None = None,
     ) -> None:
         self._factory = channel_factory
@@ -64,14 +80,17 @@ class Link:
         self._now = now
         self._home = Path(home) if home is not None else get_config_dir()
         self._dir = self._home / "whatsapp"
-        self._spawn = spawn
+        self._threaded = threaded
         self._target = (
             target
             if target is not None
             else os.environ.get("ULTRON_WHATSAPP_TARGET", "self")
         ).strip() or "self"
         self._lock = threading.RLock()
-        self._work = threading.Lock()  # one command at a time
+        self._flush_lock = threading.Lock()  # keeps queue writes in order
+        self._commands: queue.Queue[_Item] = queue.Queue()  # FIFO, one worker
+        self._voice: queue.Queue[_Item] = queue.Queue()  # one transcriber
+        self._workers_started = False
         self._channel: Any = None
         self._state = "off"
         self._qr: str | None = None
@@ -81,6 +100,7 @@ class Link:
         self._sent_ids: list[str] = self._load_ids()
         self._backlog: list[float] = []
         self._backlog_last = 0.0
+        self._notice_sent = False  # one "Ero spento" per reconnect
 
     # -- persistence ------------------------------------------------------------
 
@@ -111,23 +131,47 @@ class Link:
     # -- lifecycle --------------------------------------------------------------
 
     def start(self) -> None:
-        env = {"ULTRON_SELF_CHAT": "1"}
-        if self._target != "self":
-            env["ULTRON_TARGET_JID"] = self._target_jid()
-        self._dir.mkdir(parents=True, exist_ok=True)
+        """Never blocks or raises: the bridge starts in a background thread."""
         with self._lock:
             self._state = "connecting"
-            self._channel = self._factory(
+        if not self._threaded:
+            self._start_sync()
+            return
+        self._start_workers()
+        threading.Thread(target=self._start_sync, daemon=True).start()
+
+    def _start_workers(self) -> None:
+        if self._workers_started:
+            return
+        self._workers_started = True
+        threading.Thread(target=self._worker_loop, daemon=True).start()
+        threading.Thread(target=self._voice_loop, daemon=True).start()
+
+    def _fail(self) -> None:
+        with self._lock:
+            self._connected = False
+            self._state = "error"
+
+    def _start_sync(self) -> None:
+        try:
+            env = {"ULTRON_SELF_CHAT": "1"}
+            if self._target != "self":
+                env["ULTRON_TARGET_JID"] = self._target_jid()
+            self._dir.mkdir(parents=True, exist_ok=True)
+            channel = self._factory(
                 auth_dir=str(self._dir / "auth"),
                 extra_env=env,
                 event_hook=self.on_event,
             )
-        try:
-            self._channel.connect()
+            with self._lock:
+                self._channel = channel
+            channel.connect()
+            st = getattr(channel, "status", None)
+            if callable(st) and str(getattr(st(), "value", st())) == "error":
+                self._fail()
         except Exception as exc:
             logger.warning("WhatsApp bridge start failed: %s", type(exc).__name__)
-            with self._lock:
-                self._state = "error"
+            self._fail()
 
     def status(self) -> dict:
         with self._lock:
@@ -170,20 +214,24 @@ class Link:
         return True
 
     def _flush(self) -> None:
-        with self._lock:
-            if not self._connected or self._channel is None:
-                return
-            jid = self._send_jid()
-            if jid is None:
-                return
-            fresh = [(t, c) for t, c in self._queue if self._now() - t <= QUEUE_TTL]
-            self._queue = []
+        with self._flush_lock:
+            with self._lock:
+                if not self._connected or self._channel is None:
+                    return
+                jid = self._send_jid()
+                if jid is None:
+                    return
+                channel = self._channel
+                now = self._now()
+                fresh = [(t, c) for t, c in self._queue if now - t <= QUEUE_TTL]
+                self._queue = []
             for i, (t, cmd) in enumerate(fresh):
                 try:
-                    self._channel.write_command({**cmd, "jid": jid})
+                    channel.write_command({**cmd, "jid": jid})
                 except Exception as exc:
                     logger.warning("WhatsApp write failed: %s", type(exc).__name__)
-                    self._queue = fresh[i:]
+                    with self._lock:
+                        self._queue = (fresh[i:] + self._queue)[-QUEUE_MAX:]
                     return
 
     # -- events from the bridge ---------------------------------------------------
@@ -200,6 +248,7 @@ class Link:
             if event.get("status") == "connected":
                 with self._lock:
                     self._connected = True
+                    self._notice_sent = False
                     self._state = "connected"
                     self._qr = None
                     ids = event.get("self_ids")
@@ -216,22 +265,31 @@ class Link:
                 self._qr = str(event.get("data") or "") or None
                 self._state = "qr"
         elif kind == "error":
-            with self._lock:
-                self._state = "error"
-            logger.warning("WhatsApp bridge error")
+            msg = str(event.get("message") or "").lower()
+            # Only a logout or a connection failure is fatal; a too-big voice
+            # note or one failed send is not.
+            if "logged out" in msg or "connection" in msg:
+                self._fail()
+                logger.warning("WhatsApp bridge error (fatal)")
+            else:
+                logger.warning("WhatsApp bridge error")
+        elif kind == "bridge_exit":
+            self._fail()
         elif kind == "sent":
             self._remember_id(str(event.get("message_id") or ""))
         elif kind == "message":
             self._on_message(event)
 
     def _on_message(self, event: dict) -> None:
-        if not self.is_owner_chat(event.get("jid")):
-            return
         path = event.get("path") if event.get("kind") == "audio" else None
+        path = path if isinstance(path, str) else None
+        handed_off = False
         try:
+            if not self.is_owner_chat(event.get("jid")):
+                return
             if event.get("message_id") in self._sent_ids:
                 return
-            text = event.get("text") if event.get("kind") != "audio" else ""
+            text = event.get("text") if path is None else ""
             if isinstance(text, str) and text.lstrip().startswith(PREFIX):
                 return
             ts = event.get("ts")
@@ -239,50 +297,118 @@ class Link:
             if self._now() - ts > BACKLOG_SECONDS:
                 self._note_backlog(ts)
                 return
-            if path:
-                text = self._transcribe(str(path))
+            if path is not None:
+                handed_off = True
+                self._submit_voice(_Item(path=path))
+            elif isinstance(text, str) and text.strip():
+                self._submit_text(text)
         finally:
-            if path:
-                try:
-                    Path(str(path)).unlink(missing_ok=True)
-                except OSError:
-                    pass
-        if not isinstance(text, str) or not text.strip():
+            if path is not None and not handed_off:
+                self._unlink(path)
+
+    @staticmethod
+    def _unlink(path: str) -> None:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _submit_text(self, text: str, item: _Item | None = None) -> None:
+        if is_stop(text):
+            # Priority path: handled now, outside the worker, so it can
+            # interrupt a task that is still running.
+            if self._threaded:
+                threading.Thread(target=self._run, args=(text,), daemon=True).start()
+            else:
+                self._run(text)
             return
+        if item is None:
+            item = _Item(text=text)
+        if self._threaded:
+            self._start_workers()
+            self._commands.put(item)
+        else:
+            self._run(text)
+
+    def _submit_voice(self, item: _Item) -> None:
+        if not self._threaded:
+            self._transcribe_item(item)
+            if item.text:
+                self._submit_text(item.text)
+            return
+        self._start_workers()
+        self._commands.put(item)  # keeps its place in the order
+        self._voice.put(item)
+
+    def _transcribe_item(self, item: _Item) -> None:
+        text = ""
+        try:
+            text = self._transcribe(str(item.path)) or ""
+        except Exception as exc:
+            logger.warning("WhatsApp transcription failed: %s", type(exc).__name__)
+        finally:
+            if item.path:
+                self._unlink(item.path)
         if text.lstrip().startswith(PREFIX):
-            return
-        self._spawn(lambda: self._run(text))
+            text = ""
+        item.text = text.strip() or None
+
+    def _voice_loop(self) -> None:
+        while True:
+            item = self._voice.get()
+            try:
+                self._transcribe_item(item)
+                if item.text and is_stop(item.text):
+                    text, item.text = item.text, None
+                    threading.Thread(
+                        target=self._run, args=(text,), daemon=True
+                    ).start()
+            finally:
+                item.ready.set()
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._commands.get()
+            item.ready.wait()
+            if item.text:
+                self._run(item.text)
 
     def _run(self, text: str) -> None:
         from ultron import lang
         from ultron.server.ultron_safety import redact
 
-        with self._work:
-            try:
-                reply = self._handler(text)
-            except Exception as exc:
-                logger.warning("WhatsApp command failed: %s", type(exc).__name__)
-                return
+        try:
+            reply = self._handler(text)
             if reply:
                 self.send(lang.fill_name(redact(reply)))
+        except Exception as exc:
+            logger.warning("WhatsApp command failed: %s", type(exc).__name__)
 
     # -- backlog ------------------------------------------------------------------
 
     def _note_backlog(self, ts: float) -> None:
         with self._lock:
+            if self._notice_sent:
+                return
             self._backlog.append(ts)
             self._backlog_last = self._now()
-        timer = threading.Timer(BACKLOG_QUIET + 0.2, self.flush_backlog)
-        timer.daemon = True
-        timer.start()
+        if self._threaded:
+            timer = threading.Timer(BACKLOG_QUIET + 0.2, self.flush_backlog)
+            timer.daemon = True
+            timer.start()
 
     def flush_backlog(self) -> None:
-        """Send the single "Ero spento" notice once the burst has stopped."""
+        """Send the one "Ero spento" notice (per reconnect) once the burst stops."""
         with self._lock:
-            if not self._backlog or self._now() - self._backlog_last < BACKLOG_QUIET:
+            if (
+                self._notice_sent
+                or not self._backlog
+                or self._now() - self._backlog_last < BACKLOG_QUIET
+            ):
                 return
             first, last = min(self._backlog), max(self._backlog)
             self._backlog = []
+            self._notice_sent = True
         a = datetime.fromtimestamp(first).strftime("%H:%M")
         b = datetime.fromtimestamp(last).strftime("%H:%M")
         self.send(
@@ -300,17 +426,43 @@ def link() -> Link | None:
     return _link
 
 
+_model: Any = None
+_model_lock = threading.Lock()
+
+
+def _get_model() -> Any:
+    """The Whisper model, built once."""
+    global _model
+    with _model_lock:
+        if _model is None:
+            from faster_whisper import WhisperModel
+
+            from ultron import stt_fast
+
+            _model = WhisperModel(
+                stt_fast.stt_config().stt_model, device="cpu", compute_type="int8"
+            )
+        return _model
+
+
 def _transcribe(path: str) -> str:
-    from faster_whisper import WhisperModel
+    """Voice note -> text. "" on any failure. The file is always removed."""
+    try:
+        from ultron import stt_fast
 
-    from ultron import stt_fast
-
-    cfg = stt_fast.stt_config()
-    model = WhisperModel(cfg.stt_model, device="cpu", compute_type="int8")
-    segments, _ = model.transcribe(
-        path, language=cfg.language, initial_prompt=cfg.hints, beam_size=1
-    )
-    return " ".join(s.text.strip() for s in segments).strip()
+        cfg = stt_fast.stt_config()
+        segments, _ = _get_model().transcribe(
+            path, language=cfg.language, initial_prompt=cfg.hints, beam_size=1
+        )
+        return " ".join(seg.text.strip() for seg in segments).strip()
+    except Exception as exc:
+        logger.warning("Voice transcription failed: %s", type(exc).__name__)
+        return ""
+    finally:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _default_handler(text: str) -> str:

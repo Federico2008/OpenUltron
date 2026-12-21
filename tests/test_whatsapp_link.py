@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 
 import pytest
 
@@ -10,6 +12,11 @@ SELF = "39111@s.whatsapp.net"
 
 
 class FakeChannel:
+    status_value = None
+
+    def status(self):
+        return self.status_value
+
     def __init__(self, **kw):
         self.kw = kw
         self.hook = kw.get("event_hook")
@@ -27,7 +34,7 @@ class FakeChannel:
 
 
 class Env:
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, threaded=False, handler=None):
         self.home = tmp_path
         self.now = 1_000_000.0
         self.handled: list[str] = []
@@ -38,9 +45,11 @@ class Env:
             self.channel = FakeChannel(**kw)
             return self.channel
 
-        def handler(text):
+        def default_handler(text):
             self.handled.append(text)
             return "fatto"
+
+        handler = handler or default_handler
 
         self.link = whatsapp_link.Link(
             factory,
@@ -48,7 +57,7 @@ class Env:
             lambda path: "<trascritto>",
             now=lambda: self.now,
             home=tmp_path,
-            spawn=lambda fn: fn(),
+            threaded=threaded,
             target="self",
         )
         self.link.start()
@@ -255,3 +264,223 @@ def test_channel_event_hook_consumes_messages():
     ch.on_message(handled.append)
     ch._handle_bridge_event({"type": "message", "jid": "a", "kind": "text"})
     assert len(seen) == 1 and handled == []
+
+
+def _wait(cond, timeout=3.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_stop_handled_while_slow_task_runs(tmp_path):
+    running, release, seen = threading.Event(), threading.Event(), []
+
+    def handler(text):
+        seen.append(text)
+        if text == "lento":
+            running.set()
+            release.wait(5)
+        return ""
+
+    e = Env(tmp_path, threaded=True, handler=handler)
+    e.event(text="lento")
+    assert running.wait(3)
+    e.event(text="STOP!")
+    assert _wait(lambda: "STOP!" in seen)  # handled although "lento" still runs
+    release.set()
+
+
+def test_yes_never_overtakes_request(tmp_path):
+    release, seen = threading.Event(), []
+
+    def handler(text):
+        seen.append(text)
+        if text == "apri chrome":
+            release.wait(5)
+        return ""
+
+    e = Env(tmp_path, threaded=True, handler=handler)
+    e.event(text="apri chrome")
+    e.event(text="sì")
+    time.sleep(0.2)
+    assert seen == ["apri chrome"]
+    release.set()
+    assert _wait(lambda: seen == ["apri chrome", "sì"])
+
+
+def test_voice_keeps_order_in_threaded_mode(tmp_path):
+    seen = []
+    f = tmp_path / "v.ogg"
+    f.write_bytes(b"x")
+    e = Env(tmp_path, threaded=True, handler=lambda t: seen.append(t) or "")
+    e.event(kind="audio", path=str(f))
+    e.event(text="dopo")
+    assert _wait(lambda: seen == ["<trascritto>", "dopo"]) and not f.exists()
+
+
+def test_factory_raises_state_error(tmp_path):
+    def boom(**kw):
+        raise RuntimeError("no node")
+
+    lk = whatsapp_link.Link(
+        boom, lambda t: "", lambda p: "", home=tmp_path, threaded=False
+    )
+    lk.start()
+    assert lk.status()["state"] == "error"
+
+
+def test_connect_sets_error_status(tmp_path):
+    from ultron.channels._stubs import ChannelStatus
+
+    class Bad(FakeChannel):
+        def status(self):
+            return ChannelStatus.ERROR
+
+    lk = whatsapp_link.Link(
+        Bad, lambda t: "", lambda p: "", home=tmp_path, threaded=False
+    )
+    lk.start()
+    assert lk.status()["state"] == "error"
+
+
+def test_start_does_not_block(tmp_path):
+    gate = threading.Event()
+
+    class Slow(FakeChannel):
+        def connect(self):
+            gate.wait(5)
+
+    lk = whatsapp_link.Link(Slow, lambda t: "", lambda p: "", home=tmp_path)
+    t0 = time.time()
+    lk.start()
+    assert time.time() - t0 < 1 and lk.status()["state"] == "connecting"
+    gate.set()
+
+
+def test_audio_removed_on_non_owner_path(link_env, tmp_path):
+    f = tmp_path / "v.ogg"
+    f.write_bytes(b"x")
+    link_env.event(jid="39999@s.whatsapp.net", kind="audio", path=str(f))
+    assert link_env.handled == [] and not f.exists()
+
+
+def test_audio_removed_when_echo(link_env, tmp_path):
+    f = tmp_path / "v.ogg"
+    f.write_bytes(b"x")
+    link_env.bridge_says({"type": "sent", "message_id": "A1"})
+    link_env.event(kind="audio", path=str(f), message_id="A1")
+    assert link_env.handled == [] and not f.exists()
+
+
+def test_benign_bridge_error_not_fatal(link_env):
+    link_env.bridge_says({"type": "error", "message": "Vocale troppo grande, ignorato"})
+    assert link_env.link.status()["state"] == "connected"
+
+
+def test_bridge_exit_queues_notifications(link_env):
+    link_env.bridge_says({"type": "bridge_exit"})
+    assert link_env.link.status()["state"] == "error"
+    n = len(link_env.bridge_writes)
+    link_env.link.send("🤖 x")
+    assert len(link_env.bridge_writes) == n
+
+
+def test_one_notice_per_reconnect(link_env):
+    for _ in range(2):
+        link_env.event(text="a", ts=link_env.now - 3600)
+        link_env.flush_backlog()
+        link_env.event(text="b", ts=link_env.now - 3500)
+        link_env.flush_backlog()
+    assert sum("Ero spento" in s for s in link_env.sent) == 1
+    link_env.connect()  # reconnect
+    link_env.event(text="c", ts=link_env.now - 3600)
+    link_env.flush_backlog()
+    assert sum("Ero spento" in s for s in link_env.sent) == 2
+
+
+def test_write_not_under_lock(link_env):
+    held = []
+    orig = link_env.channel.write_command
+
+    def spy(cmd):
+        got = link_env.link._lock.acquire(blocking=False)
+        held.append(got)
+        if got:
+            link_env.link._lock.release()
+        orig(cmd)
+
+    link_env.channel.write_command = spy
+    link_env.link.send("x")
+    assert held == [True]
+
+
+def test_echo_before_sent_event_ignored_by_prefix(link_env):
+    link_env.link.send("ciao")
+    link_env.event(message_id="UNKNOWN", text=link_env.sent[-1])  # echo first
+    link_env.bridge_says({"type": "sent", "message_id": "UNKNOWN"})
+    assert link_env.handled == []
+
+
+@pytest.mark.parametrize(
+    "h", [{"x-forwarded-for": "100.64.0.7"}, {"tailscale-user-login": "a@b.c"}]
+)
+def test_routes_refused_when_relayed(link_env, monkeypatch, h):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ultron.server import ultron_brain
+
+    app = FastAPI()
+    app.include_router(ultron_brain.ultron_router)
+    c = TestClient(app)
+    monkeypatch.setattr(whatsapp_link, "_link", link_env.link)
+    for path in ("/v1/whatsapp/status", "/v1/whatsapp/qr"):
+        assert c.get(path, headers={"host": "localhost", **h}).status_code == 403
+
+
+class _Seg:
+    def __init__(self, t):
+        self.text = t
+
+
+def test_transcribe_with_fake_model(tmp_path, monkeypatch):
+    f = tmp_path / "v.ogg"
+    f.write_bytes(b"x")
+
+    class M:
+        def transcribe(self, path, **kw):
+            return [_Seg(" ciao "), _Seg("mondo")], None
+
+    monkeypatch.setattr(whatsapp_link, "_get_model", lambda: M())
+    assert whatsapp_link._transcribe(str(f)) == "ciao mondo"
+    assert not f.exists()
+
+
+def test_transcribe_failure_returns_empty(tmp_path, monkeypatch):
+    f = tmp_path / "v.ogg"
+    f.write_bytes(b"x")
+
+    def boom():
+        raise RuntimeError("no model")
+
+    monkeypatch.setattr(whatsapp_link, "_get_model", boom)
+    assert whatsapp_link._transcribe(str(f)) == "" and not f.exists()
+
+
+def test_reader_exit_emits_bridge_exit():
+    import io
+
+    from ultron.channels.whatsapp_baileys import WhatsAppBaileysChannel
+
+    seen = []
+    ch = WhatsAppBaileysChannel(event_hook=seen.append)
+
+    class P:
+        stdout = io.StringIO("")
+
+    ch._process = P()
+    ch._reader_loop()
+    assert {"type": "bridge_exit"} in seen
