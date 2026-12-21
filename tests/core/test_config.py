@@ -576,7 +576,7 @@ def test_old_mining_section_is_ignored(tmp_path):
 
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
-        '[engine]\n'
+        "[engine]\n"
         'default = "vllm"\n'
         "\n"
         "[mining]\n"
