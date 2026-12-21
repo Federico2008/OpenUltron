@@ -15,10 +15,20 @@ import threading
 
 import numpy as np
 
-VOICE = os.environ.get("ULTRON_VOICE", "en-US-ChristopherNeural")
+from ultron import lang
+
+
+def default_voice() -> str:
+    """Read at synthesis time: ULTRON_LANGUAGE may be loaded after import."""
+    if v := os.environ.get("ULTRON_VOICE"):
+        return v
+    return "it-IT-DiegoNeural" if lang.current() == "it" else "en-US-ChristopherNeural"
+
+
 PITCH = os.environ.get("ULTRON_PITCH", "-12Hz")
 RATE = os.environ.get("ULTRON_RATE", "-6%")
-# Hindi (Devanagari) read by an English voice comes out mangled: it gets a Hindi voice.
+# Hindi (Devanagari) read by an English voice comes out mangled: it gets a Hindi voice
+# (English mode only: with Italian, Hindi detection would misfire on Italian words).
 HINDI_VOICE = os.environ.get("ULTRON_HINDI_VOICE", "hi-IN-MadhurNeural")
 # Hindi in Latin letters ("haan sir, koi aur baat") too: the model often writes it that
 # way, and the Hindi voice reads it far better (Whisper check: 0.97 vs 0.78 match).
@@ -89,7 +99,9 @@ def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
         buf = b""
         async for chunk in edge_tts.Communicate(
             text,
-            HINDI_VOICE if is_hindi(text) else voice or VOICE,
+            HINDI_VOICE
+            if lang.current() == "en" and is_hindi(text)
+            else voice or default_voice(),
             rate=RATE,
             pitch=PITCH,
         ).stream():
