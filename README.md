@@ -299,6 +299,24 @@ Then open **http://localhost:5173/ultron**.
 
 > Only one listener runs at a time. While the HUD's mic is on, the floating orb pauses itself so you are not answered twice. Turn the HUD mic off (or close it) and the orb resumes within ~8 seconds.
 
+## Italiano
+
+Add these lines to `~/.openjarvis/cloud-keys.env` and restart Ultron:
+
+```ini
+ULTRON_LANGUAGE=it
+ULTRON_CREATOR=Federico
+```
+
+- **Listening:** wake word on Whisper `tiny`, transcription on `small` with `language="it"` (int8, CPU). Override the transcription model with `ULTRON_DESKTOP_STT`. A short pause starts an early transcription so the answer begins sooner.
+- **Voice:** `it-IT-DiegoNeural` by default (override with `ULTRON_VOICE`); `ULTRON_FX` works as before.
+- **Your name:** the cloud model only ever sees the placeholder `NOMEUTENTE`; the name from `ULTRON_CREATOR` is put in on this PC at the very end ("Sì, Federico?"). Web searches never receive it.
+- **Commands:** instant commands work in Italian ("alza il volume", "metti in pausa", "che ore sono?") and the English ones keep working. Spoken confirmations: "sì", "va bene", "procedi" / "no", "lascia perdere".
+- **HUD:** Settings → language → *Italiano (Ultron risponde in italiano)*. It switches to Italian by itself when the server runs with `ULTRON_LANGUAGE=it`.
+- **Benchmark:** `uv run python scripts/bench_stt_it.py` (needs internet; it synthesises clips and never plays them) prints WER, instant-command hit rate and latency.
+
+`ULTRON_LANGUAGE=en` (the default) keeps everything as before.
+
 ## More about the voice assistant
 
 - **Voice ID.** On first start Ultron asks you to read three short sentences and learns your voice. The voiceprint is a small file in `~/.openjarvis`, made by a local model, and never leaves your PC. Say "learn my voice" to redo it, or "forget my voice" to turn it off (both are also in Settings → Your voice).
