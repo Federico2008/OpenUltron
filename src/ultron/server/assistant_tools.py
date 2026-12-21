@@ -385,6 +385,12 @@ def _scheduler() -> None:
             _scheduler_once(brief_at)
         except Exception:
             logger.warning("Ultron scheduler error", exc_info=True)
+        try:
+            from ultron import calendar_alerts
+
+            calendar_alerts.maybe_tick()  # ogni 5 min, in un thread suo
+        except Exception:
+            logger.warning("Ultron calendar alerts error", exc_info=True)
         time.sleep(15)
 
 
