@@ -6,18 +6,28 @@ appear in ``why``, ``todo`` or ``detail``.
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+import time
 import traceback
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+import psutil
 
 Status = Literal["pending", "running", "ok", "warn", "fail"]
 
 BLOCKING = {"python", "server"}
 
 PROVIDER_TIMEOUT = 5
+OLLAMA = "http://127.0.0.1:11434"
+DEFAULT_LOCAL_MODEL = "qwen3.5:2b"  # same default as ultron_brain.LOCAL_MODEL
+STALE_AFTER = 120  # seconds: younger copies may still be starting up
+KEYS_HEADER = "# Ultron - file delle chiavi"
 
 _DISPLAY = {
     "openai": "OpenAI",
@@ -204,4 +214,212 @@ def check_provider(env: dict[str, str], http: Any = httpx) -> CheckResult:
             f"Il provider ha risposto con un errore ({code}): userò il locale se serve"
         )
         r.todo = "Riprova tra poco"
+    return r
+
+
+def _no_window() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _local_model(env: dict[str, str]) -> str:
+    return env.get("OMNIROUTE_LOCAL_FALLBACK", "").strip() or DEFAULT_LOCAL_MODEL
+
+
+def check_ollama(
+    env: dict[str, str],
+    http: Any = httpx,
+    which=shutil.which,
+    popen=subprocess.Popen,
+    sleep=time.sleep,
+) -> CheckResult:
+    r = CheckResult("ollama", "Ollama e modello locale")
+    model = _local_model(env)
+    tags_url = f"{OLLAMA}/api/tags"
+
+    def probe():
+        try:
+            return http.get(tags_url, timeout=2)
+        except Exception:
+            return None
+
+    resp = probe()
+    if resp is None:
+        if not which("ollama"):
+            r.status = "warn"
+            r.why = (
+                "Ollama non è installato: senza internet Ultron non potrà rispondere"
+            )
+            r.todo = "Installa Ollama da ollama.com se vuoi usare Ultron offline"
+            return r
+        try:
+            popen(["ollama", "serve"], creationflags=_no_window())
+        except Exception as e:
+            r.status = "warn"
+            r.why = "Non riesco ad avviare Ollama"
+            r.todo = "Apri Ollama dal menu Start"
+            r.detail = f"{type(e).__name__} avviando ollama serve"
+            return r
+        for _ in range(10):
+            sleep(1)
+            resp = probe()
+            if resp is not None:
+                break
+    if resp is None:
+        r.status = "warn"
+        r.why = "Ollama non risponde: senza internet Ultron non potrà rispondere"
+        r.todo = "Apri Ollama dal menu Start e premi Riprova"
+        return r
+    try:
+        names = {m.get("name", "") for m in resp.json().get("models", [])}
+    except Exception:
+        names = set()
+    if model in names or f"{model}:latest" in names:
+        r.status = "ok"
+        return r
+    r.status = "warn"
+    r.why = f"Manca il modello locale {model}"
+    r.todo = "Scaricalo una volta sola (serve internet), poi Ultron funziona offline"
+    r.fix, r.fix_label = "pull_model", "Scarica (2,7 GB)"
+    r.detail = f"Modello mancante: {model}"
+    return r
+
+
+def _healthy_ultron(http: Any) -> bool:
+    # Same marker as ultron_desktop._is_ultron (not imported: Windows-only deps).
+    for port in range(8000, 8010):
+        try:
+            if (
+                "available"
+                in http.get(
+                    f"http://127.0.0.1:{port}/v1/speech/health", timeout=2
+                ).json()
+            ):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def check_stale(
+    http: Any = httpx,
+    procs: Callable[[], Iterable[Any]] = psutil.process_iter,
+    now=time.time,
+) -> CheckResult:
+    r = CheckResult("stale", "Copia di Ultron in esecuzione")
+    if _healthy_ultron(http):
+        r.status = "ok"
+        r.why = "Già aperto: mostro la finestra"
+        return r
+    killed = 0
+    try:
+        candidates = list(procs())
+    except Exception:
+        candidates = []
+    for p in candidates:
+        try:
+            if "ultron.ultron_desktop" not in " ".join(p.cmdline()):
+                continue
+            if now() - p.create_time() <= STALE_AFTER:
+                continue  # probably still starting
+            p.kill()
+            killed += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        except Exception:
+            continue
+    r.status = "ok"
+    if killed:
+        r.why = "Ho chiuso una copia di Ultron rimasta bloccata"
+    return r
+
+
+def check_mic(pick: Callable[[str], int | None]) -> CheckResult:
+    r = CheckResult("mic", "Microfono")
+    try:
+        found = pick("")
+    except Exception as e:
+        r.status = "warn"
+        r.why = "Non riesco a leggere il microfono"
+        r.todo = "Controlla che il microfono sia collegato e abilitato in Windows"
+        r.detail = f"{type(e).__name__} cercando il microfono"
+        return r
+    if found is None:
+        r.status = "warn"
+        r.why = "Non trovo un microfono"
+        r.todo = "Collega un microfono: senza, Ultron non può ascoltarti"
+        return r
+    r.status = "ok"
+    return r
+
+
+def repair(
+    fix: str,
+    env: dict[str, str],
+    progress: Callable[[str], None],
+    http: Any = httpx,
+    popen=subprocess.Popen,
+    keys_path: Path | None = None,
+) -> CheckResult:
+    if fix == "pull_model":
+        return _pull_model(env, progress, http)
+    if fix == "open_keys":
+        return _open_keys(popen, keys_path)
+    return CheckResult(
+        fix, "Riparazione", "fail", why="Riparazione sconosciuta", detail=f"fix={fix}"
+    )
+
+
+def _pull_model(env: dict[str, str], progress, http: Any) -> CheckResult:
+    model = _local_model(env)
+    r = CheckResult("ollama", "Ollama e modello locale")
+    progress(f"Scarico {model}…")
+    try:
+        with http.stream(
+            "POST",
+            f"{OLLAMA}/api/pull",
+            json={"model": model, "stream": True},
+            timeout=None,
+        ) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines():
+                if not line:
+                    continue
+                ev = json.loads(line)
+                if ev.get("error"):
+                    r.status = "fail"
+                    r.why = "Il download del modello non è riuscito"
+                    r.todo = "Controlla internet e riprova"
+                    r.detail = f"Ollama: {ev['error']}"
+                    return r
+                total = ev.get("total")
+                if total:
+                    pct = int(100 * ev.get("completed", 0) / total)
+                    progress(f"Scarico {model}… {pct}%")
+    except Exception as e:
+        r.status = "fail"
+        r.why = "Il download del modello non è riuscito"
+        r.todo = "Controlla che Ollama sia acceso e che internet funzioni, poi riprova"
+        r.detail = f"{type(e).__name__} scaricando {model}"
+        return r
+    r.status = "ok"
+    r.why = f"Modello {model} scaricato"
+    return r
+
+
+def _open_keys(popen, keys_path: Path | None) -> CheckResult:
+    r = CheckResult("keys", "File delle chiavi")
+    path = keys_path or Path.home() / ".openjarvis" / "cloud-keys.env"
+    try:
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(KEYS_HEADER + "\n", encoding="utf-8")
+        popen(["notepad.exe", str(path)], creationflags=_no_window())
+    except Exception as e:
+        r.status = "fail"
+        r.why = "Non riesco ad aprire il file delle chiavi"
+        r.todo = f"Aprilo a mano: {path}"
+        r.detail = f"{type(e).__name__} aprendo il file"
+        return r
+    r.status = "ok"
+    r.why = "File delle chiavi aperto"
     return r

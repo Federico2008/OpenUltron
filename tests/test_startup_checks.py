@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import json as _json
 import sys
 import types
 
 import httpx
+import psutil
 import pytest
 
 from ultron.startup_checks import (
     BLOCKING,
     check_keys,
+    check_mic,
+    check_ollama,
     check_provider,
     check_python,
+    check_stale,
     read_keys,
+    repair,
 )
 
 FAKE_PROVIDERS = {
@@ -32,20 +38,95 @@ def fake_brain(monkeypatch):
 
 
 class _Resp:
-    def __init__(self, code):
+    def __init__(self, code, payload=None):
         self.status_code = code
+        self._payload = payload
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no json")
+        return self._payload
+
+
+class _Stream:
+    def __init__(self, lines):
+        self._lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def raise_for_status(self):
+        pass
+
+    def iter_lines(self):
+        return iter(self._lines)
+
+
+def _raise_or_code(item):
+    if isinstance(item, type) and issubclass(item, BaseException):
+        raise item("x")
+    if isinstance(item, BaseException):
+        raise item
+    return item
 
 
 class FakeHttp:
-    def __init__(self, codes=None, default=200, raise_=None):
+    """seq: url -> list of replies (status code, or exception class/instance)."""
+
+    def __init__(
+        self, codes=None, default=200, raise_=None, seq=None, json=None, stream=None
+    ):
         self.codes, self.default, self.raise_ = codes or {}, default, raise_
+        self.seq = {k: list(v) for k, v in (seq or {}).items()}
+        self.json_payload, self.stream_events = json, stream
         self.calls = []
 
     def get(self, url, headers=None, timeout=None):
         self.calls.append({"url": url, "headers": headers or {}, "timeout": timeout})
+        if url in self.seq:
+            code = _raise_or_code(self.seq[url].pop(0) if self.seq[url] else 200)
+        else:
+            if self.raise_:
+                raise self.raise_
+            code = self.codes.get(url, self.default)
+        return _Resp(code, self.json_payload)
+
+    def post(self, url, json=None, timeout=None):
+        self.calls.append({"url": url, "json": json, "timeout": timeout})
         if self.raise_:
             raise self.raise_
-        return _Resp(self.codes.get(url, self.default))
+        return _Resp(self.default, self.json_payload)
+
+    def stream(self, method, url, json=None, timeout=None):
+        self.calls.append(
+            {"method": method, "url": url, "json": json, "timeout": timeout}
+        )
+        if self.raise_:
+            raise self.raise_
+        return _Stream([_json.dumps(e) for e in self.stream_events or []])
+
+
+class FakeProc:
+    """age=N: started N seconds before now() (tests pass now=lambda: ...)."""
+
+    def __init__(self, cmd, age, now=None, raises=None):
+        self._cmd, self._age, self._raises = cmd, age, raises
+        self._now = now
+        self.killed = False
+
+    def cmdline(self):
+        if self._raises:
+            raise self._raises
+        return self._cmd
+
+    def create_time(self):
+        return self._now - self._age
+
+    def kill(self):
+        self.killed = True
 
 
 def test_blocking_set():
@@ -148,3 +229,162 @@ def test_check_python_reports_import_failure(monkeypatch):
 def test_check_python_ok(monkeypatch):
     monkeypatch.setitem(sys.modules, "ultron.ultron_desktop", types.ModuleType("x"))
     assert check_python().status == "ok"
+
+
+# -- Ollama, stale copies, microphone, repairs ---------------------------------------
+
+TAGS = "http://127.0.0.1:11434/api/tags"
+CE = httpx.ConnectError
+
+
+def _down():
+    return FakeHttp(raise_=CE("x"))
+
+
+def test_ollama_down_is_started_automatically():
+    http = FakeHttp(seq={TAGS: [CE, 200]}, json={"models": [{"name": "qwen3.5:2b"}]})
+    started = []
+    r = check_ollama(
+        {"OMNIROUTE_LOCAL_FALLBACK": "qwen3.5:2b"},
+        http,
+        which=lambda _: "C:/ollama.exe",
+        popen=lambda *a, **k: started.append((a, k)),
+        sleep=lambda _: None,
+    )
+    assert started and r.status == "ok" and r.title == "Ollama e modello locale"
+    assert started[0][0][0] == ["ollama", "serve"]
+
+
+def test_ollama_not_installed_warns_without_starting():
+    r = check_ollama({}, _down(), which=lambda _: None, popen=pytest.fail)
+    assert r.status == "warn"
+    assert "Ollama non è installato: senza internet Ultron non potrà rispondere" in (
+        r.why
+    )
+
+
+def test_ollama_installed_but_never_answers_warns():
+    started = []
+    r = check_ollama(
+        {},
+        _down(),
+        which=lambda _: "x",
+        popen=lambda *a, **k: started.append(a),
+        sleep=lambda _: None,
+    )
+    assert started and r.status == "warn"
+
+
+def test_model_missing_offers_download():
+    r = check_ollama(
+        {"OMNIROUTE_LOCAL_FALLBACK": "qwen3.5:2b"},
+        FakeHttp(default=200, json={"models": []}),
+        which=lambda _: "x",
+    )
+    assert r.status == "warn" and r.fix == "pull_model"
+    assert r.fix_label.startswith("Scarica")
+
+
+def test_stale_copy_older_than_120s_is_killed():
+    p = FakeProc(["pythonw", "-m", "ultron.ultron_desktop", "--child"], 300, 1000)
+    r = check_stale(_down(), procs=lambda: [p], now=lambda: 1000)
+    assert p.killed and r.status == "ok" and r.title == "Copia di Ultron in esecuzione"
+
+
+def test_young_copy_is_not_killed():
+    p = FakeProc(["pythonw", "-m", "ultron.ultron_desktop"], 30, 1000)
+    r = check_stale(_down(), procs=lambda: [p], now=lambda: 1000)
+    assert not p.killed and r.status == "ok"
+
+
+def test_healthy_copy_is_left_alone():
+    p = FakeProc(["pythonw", "-m", "ultron.ultron_desktop"], 999, 2000)
+    r = check_stale(
+        FakeHttp(default=200, json={"available": True}),
+        procs=lambda: [p],
+        now=lambda: 2000,
+    )
+    assert not p.killed and "Già aperto: mostro la finestra" in r.why
+
+
+def test_other_python_processes_are_never_killed():
+    p = FakeProc(["python", "-m", "http.server"], 999, 2000)
+    check_stale(_down(), procs=lambda: [p], now=lambda: 2000)
+    assert not p.killed
+
+
+def test_stale_skips_vanished_or_denied_processes():
+    gone = FakeProc([], 999, 2000, raises=psutil.NoSuchProcess(1))
+    denied = FakeProc([], 999, 2000, raises=psutil.AccessDenied(2))
+    r = check_stale(_down(), procs=lambda: [gone, denied], now=lambda: 2000)
+    assert r.status == "ok"
+
+
+def test_no_stale_copy_is_ok_and_silent():
+    r = check_stale(_down(), procs=lambda: [], now=lambda: 2000)
+    assert r.status == "ok" and r.why == ""
+
+
+def test_no_microphone_is_warning():
+    r = check_mic(lambda _: None)
+    assert r.status == "warn" and "microfono" in r.todo.lower()
+    assert r.title == "Microfono"
+
+
+def test_microphone_error_is_warning():
+    def boom(_):
+        raise OSError("no portaudio")
+
+    assert check_mic(boom).status == "warn"
+
+
+def test_microphone_found_is_ok():
+    assert check_mic(lambda _: 3).status == "ok"
+
+
+def test_repair_pull_model_reports_progress():
+    msgs = []
+    http = FakeHttp(
+        stream=[
+            {"status": "pulling", "completed": 1, "total": 2},
+            {"status": "success"},
+        ]
+    )
+    r = repair(
+        "pull_model", {"OMNIROUTE_LOCAL_FALLBACK": "qwen3.5:2b"}, msgs.append, http
+    )
+    assert r.status == "ok" and "Scarico qwen3.5:2b… 50%" in msgs
+    call = http.calls[0]
+    assert call["url"] == "http://127.0.0.1:11434/api/pull"
+    assert call["json"]["model"] == "qwen3.5:2b" and call["timeout"] is None
+
+
+def test_repair_pull_model_failure_is_fail_result():
+    r = repair("pull_model", {}, lambda _: None, _down())
+    assert r.status == "fail"
+
+
+def test_repair_open_keys_creates_file_with_only_comment(tmp_path):
+    keys = tmp_path / "sub" / "cloud-keys.env"
+    launched = []
+    r = repair(
+        "open_keys",
+        {},
+        lambda _: None,
+        popen=lambda *a, **k: launched.append(a),
+        keys_path=keys,
+    )
+    assert r.status == "ok"
+    assert keys.read_text(encoding="utf-8") == "# Ultron - file delle chiavi\n"
+    assert launched[0][0] == ["notepad.exe", str(keys)]
+
+
+def test_repair_open_keys_never_touches_existing_file(tmp_path):
+    keys = tmp_path / "cloud-keys.env"
+    keys.write_text("A=1\n", encoding="utf-8")
+    repair("open_keys", {}, lambda _: None, popen=lambda *a, **k: None, keys_path=keys)
+    assert keys.read_text(encoding="utf-8") == "A=1\n"
+
+
+def test_repair_unknown_fix_is_fail_result():
+    assert repair("nope", {}, lambda _: None).status == "fail"
