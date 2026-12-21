@@ -700,7 +700,7 @@ class Ears:
                 )
 
     @staticmethod
-    def _transcribe(stt, audio: np.ndarray) -> str:
+    def _transcribe(stt, audio: np.ndarray, should_stop=None) -> str:
         # beam 5 + the words Ultron hears most: as fast as greedy here, fewer mishearings
         # ("bug boundary"). For more accuracy set ULTRON_DESKTOP_STT=small (about 4x slower on CPU).
         cfg = stt_fast.stt_config()
@@ -712,49 +712,52 @@ class Ears:
             initial_prompt=cfg.hints,
             hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None,
         )
-        return " ".join(seg.text for seg in segs).strip()
+        parts = []
+        for (
+            seg
+        ) in segs:  # lazy generator: a stale speculation can stop between segments
+            if should_stop is not None and should_stop():
+                break
+            parts.append(seg.text)
+        return " ".join(parts).strip()
 
     def _hear(self, stream, stt, frames, noise, wake_word: bool) -> None:
         s = self.app.s
         start = last_voice = time.time()
         voiced = bool(frames)
         spec = (
-            stt_fast.Speculative(lambda a: self._transcribe(stt, a))
+            stt_fast.Speculative(
+                lambda a: self._transcribe(stt, a),
+                abortable=lambda a, stop: self._transcribe(stt, a, stop),
+            )
             if lang.current() == "it"
             else None
         )
-        spec_audio = None  # audio sent to `spec` at the current pause, if any
         while time.time() - start < 20:
             chunk = stream.read(CHUNK)[0][:, 0]
             frames.append(chunk)
-            if float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) > max(
+            loud = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) > max(
                 noise * 2.5, 400
-            ):
+            )
+            if loud:
                 last_voice, voiced = time.time(), True
-                if spec_audio is not None:
-                    spec.on_voice()
-                    spec_audio = None
             silent = time.time() - last_voice
             if voiced and silent > s["pause_s"]:
                 break
-            if (
-                spec is not None
-                and voiced
-                and spec_audio is None
-                and silent > stt_fast.PAUSE_SPECULATE_S
-            ):
-                spec_audio = np.concatenate(frames).astype(np.float32) / 32768.0
-                spec.on_pause(spec_audio)
+            if spec is not None and voiced:
+                spec.tick(loud, silent, frames)
             if not voiced and time.time() - start > 5:
                 self.app.set_state("idle")
                 if wake_word:
                     self.app.mouth.say(lang.fill_name(lang.t("yes_name")))
                     self.app.conversing = True
                 return
-        # No new speech since the speculation: it covers the phrase (minus trailing silence).
+        # No new speech since the speculation: reuse exactly the audio it covers. The
+        # sub-threshold trailing frames are dropped, same as endpointing would trim them.
+        covered = spec.covered if spec else None
         audio = (
-            spec_audio
-            if spec_audio is not None
+            covered
+            if covered is not None
             else np.concatenate(frames).astype(np.float32) / 32768.0
         )
         self.app.set_state("thinking")

@@ -76,8 +76,12 @@ class Speculative:
         self,
         transcribe: Callable[[np.ndarray], str],
         executor: Executor | None = None,
+        abortable: Callable[[np.ndarray, Callable[[], bool]], str] | None = None,
     ) -> None:
         self._transcribe = transcribe
+        # Like `transcribe` but polls should_stop(); used for speculative runs only.
+        self._abortable = abortable
+        self._gen = 0
         self._executor = executor
         self._lock = threading.Lock()
         self._audio: np.ndarray | None = None
@@ -96,11 +100,37 @@ class Speculative:
     def on_pause(self, audio: np.ndarray) -> None:
         with self._lock:
             self._audio = audio
-            self._future = self._pool().submit(self._transcribe, audio)
+            gen = self._gen
+            if self._abortable is None:
+                job = self._transcribe
+            else:
+                abortable = self._abortable
+
+                def job(a, gen=gen):
+                    return abortable(a, lambda: self._gen != gen)
+
+            self._future = self._pool().submit(job, audio)
 
     def on_voice(self) -> None:
         with self._lock:
+            self._gen += 1  # running speculation sees it is stale and stops early
+            if self._future is not None:
+                self._future.cancel()  # helps when still queued
             self._audio = self._future = None
+
+    @property
+    def covered(self) -> np.ndarray | None:
+        """Audio the current speculation covers (None if none / invalidated)."""
+        with self._lock:
+            return self._audio
+
+    def tick(self, voice_now: bool, silent_s: float, frames: list) -> None:
+        """Per-frame bookkeeping for the listening loop (call once speech started)."""
+        if voice_now:
+            if self.covered is not None:
+                self.on_voice()
+        elif silent_s > PAUSE_SPECULATE_S and self.covered is None:
+            self.on_pause(np.concatenate(frames).astype(np.float32) / 32768.0)
 
     def result(self, audio: np.ndarray) -> str:
         with self._lock:

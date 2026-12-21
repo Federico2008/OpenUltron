@@ -90,3 +90,69 @@ def test_same_length_different_audio_from_scratch():
 def test_default_executor_is_shared():
     s1, s2 = Speculative(lambda a: "a"), Speculative(lambda a: "b")
     assert s1._pool() is s2._pool()
+
+
+def test_on_voice_cancels_queued_future():
+    gate = threading.Event()
+    pool = ThreadPoolExecutor(max_workers=1)
+    s = Speculative(lambda a: gate.wait(5) or "x", executor=pool)
+    s.on_pause(np.zeros(10, np.float32))  # occupies the worker
+    s.on_pause(np.zeros(20, np.float32))  # queued behind it
+    queued = s._future
+    s.on_voice()
+    assert queued.cancelled()
+    gate.set()
+    pool.shutdown()
+
+
+def test_stale_running_speculation_stops_early():
+    started, gate, done = threading.Event(), threading.Event(), []
+
+    def abortable(a, should_stop):
+        started.set()
+        gate.wait(5)
+        for i in range(5):
+            if should_stop():
+                done.append(i)
+                return "partial"
+        done.append(5)
+        return "full"
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    s = Speculative(lambda a: "scratch", executor=pool, abortable=abortable)
+    s.on_pause(np.zeros(10, np.float32))
+    started.wait(5)
+    s.on_voice()
+    gate.set()
+    pool.shutdown(wait=True)
+    assert done == [0]
+
+
+def test_fresh_speculation_not_stopped():
+    s = Speculative(
+        lambda a: "scratch",
+        executor=ImmediateExecutor(),
+        abortable=lambda a, stop: "full" if not stop() else "partial",
+    )
+    a = np.zeros(10, np.float32)
+    s.on_pause(a)
+    assert s.result(a) == "full"
+
+
+def test_tick_wiring():
+    calls = []
+    s = Speculative(lambda a: calls.append(len(a)) or "t", executor=ImmediateExecutor())
+    frames = [np.full(100, 1000, np.int16)]
+    s.tick(True, 0.0, frames)  # speaking
+    s.tick(False, 0.2, frames)  # short silence: nothing
+    assert calls == [] and s.covered is None
+    s.tick(False, 0.4, frames)
+    s.tick(False, 0.6, frames)  # same pause: no resubmit
+    assert calls == [100]
+    covered = s.covered
+    assert s.result(covered) == "t" and calls == [100]
+    s.tick(True, 0.0, frames)  # voice back
+    assert s.covered is None
+    frames.append(np.full(50, 1000, np.int16))
+    s.tick(False, 0.5, frames)
+    assert calls == [100, 150]
