@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 
 LOG = Path.home() / ".openjarvis" / "startup.log"
@@ -112,6 +113,31 @@ def launch_ultron(args: list[str], popen=subprocess.Popen) -> None:
     popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
+def pick_service_log(home: Path) -> Path:
+    """Server and Vite output (desktop-services.log), else server.log."""
+    primary = home / "desktop-services.log"
+    return primary if primary.exists() else home / "server.log"
+
+
+def should_withdraw(worker_alive: bool, launched: bool) -> bool:
+    """Closing the window before Ultron is launched must not kill the worker."""
+    return worker_alive and not launched
+
+
+def read_keys_plain(path: Path) -> dict[str, str]:
+    """Stdlib-only, best effort reader of cloud-keys.env (for scrubbing)."""
+    out: dict[str, str] = {}
+    try:
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip("\"'")
+    except Exception:
+        pass
+    return out
+
+
 def server_probe(desktop):
     return lambda: any(desktop._is_ultron(p) for p in SERVER_PORTS)
 
@@ -182,7 +208,11 @@ def _fatal_window(text: str) -> None:
             fg="#cf222e",
         ).pack(padx=12, pady=(12, 4), anchor="w")
         box = tk.Text(root, width=90, height=18, font=("Consolas", 9))
-        box.insert("1.0", scrub(text, dict(os.environ)))
+        secrets = {
+            **os.environ,
+            **read_keys_plain(Path.home() / ".openjarvis" / "cloud-keys.env"),
+        }
+        box.insert("1.0", scrub(text, secrets))
         box.configure(state="disabled")
         box.pack(padx=12, pady=4)
         bar = tk.Frame(root)
@@ -191,7 +221,7 @@ def _fatal_window(text: str) -> None:
         tk.Button(
             bar,
             text="Copia errore",
-            command=lambda: _copy_to_clipboard(root, scrub(text, dict(os.environ))),
+            command=lambda: _copy_to_clipboard(root, scrub(text, secrets)),
         ).pack(side="left", padx=4)
         root.mainloop()
     except Exception:
@@ -229,7 +259,13 @@ class ChecklistWindow:
         self.started: dict[str, float] = {}
         self.rows: dict[str, dict] = {}
         self.busy = False
+        self.worker_alive = False
+        self.launched = False
+        self.hidden = False
+        self.env: dict[str, str] = dict(os.environ)
         self.root = tk.Tk()
+        self.root.report_callback_exception = self._log_callback_error
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.title("Avvio di Ultron")
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
@@ -271,9 +307,32 @@ class ChecklistWindow:
         self.rows[key] = {"sym": sym, "txt": txt, "fix": fix, "info": info}
         self._render(self.sc.CheckResult(key, _INITIAL_TITLES[key], "pending"))
 
+    @staticmethod
+    def _log_callback_error(exc, val, tb) -> None:
+        logging.error("Errore nella finestra", exc_info=(exc, val, tb))
+
+    def _post(self, fn, *args) -> None:
+        """Schedule fn on the Tk thread; safe if the window is already gone."""
+        try:
+            self.root.after(0, fn, *args)
+        except (self.tk.TclError, RuntimeError):
+            logging.info("Finestra già chiusa: aggiornamento ignorato")
+
+    def _on_close(self) -> None:
+        if should_withdraw(self.worker_alive, self.launched):
+            logging.info("Finestra nascosta: Ultron non è ancora partito")
+            self.hidden = True
+            self.root.withdraw()
+        else:
+            self.root.destroy()
+
+    def _render_all(self) -> None:
+        for r in list(self.results.values()):
+            self._render(r)
+
     # UI updates: always on the Tk thread
     def update_row(self, result) -> None:
-        self.root.after(0, self._on_update, result)
+        self._post(self._on_update, result)
 
     def _on_update(self, result) -> None:
         if result.status == "running":
@@ -314,13 +373,17 @@ class ChecklistWindow:
         self.root.after(1000, self._tick)
 
     def _copy_error(self) -> None:
-        _copy_to_clipboard(self.root, error_report(list(self.results.values())))
+        _copy_to_clipboard(
+            self.root, error_report(list(self.results.values()), env=self.env)
+        )
 
     # worker threads
     def start(self) -> None:
         if self.busy:
             return
         self.busy = True
+        self.worker_alive = True
+        self.launched = False
         self.results.clear()
         self.started.clear()
         for key in ROW_ORDER:
@@ -331,49 +394,59 @@ class ChecklistWindow:
         try:
             settings = self.desktop.load_settings()
             env = build_env(os.environ, self.sc.read_keys(self.keys_path), settings)
+            self.env = env
             ctx = self.sc.Context(self.keys_path, env, pick=self.desktop.pick_mic)
             results = run_sequence(
                 self.sc,
                 ctx,
                 self.update_row,
-                launch=lambda: launch_ultron(self.args),
+                launch=self._launch,
                 server_up=server_probe(self.desktop),
                 hud_up=hud_probe(self.desktop),
-                log_tail=lambda: self.sc.tail(self.desktop.HOME_DIR / "server.log"),
+                log_tail=lambda: self.sc.tail(pick_service_log(self.desktop.HOME_DIR)),
             )
             state = self.sc.overall(results)
             logging.info("Esito checklist: %s", state)
-            self.root.after(0, self._finished, state)
+            self._post(self._finished, state)
         except Exception:
             logging.exception("Checklist interrotta")
             report = traceback.format_exc()
-            self.root.after(0, lambda: self._crashed(report))
+            self._post(self._crashed, report)
+
+    def _launch(self) -> None:
+        launch_ultron(self.args)
+        self.launched = True
 
     def _crashed(self, report: str) -> None:
         self.busy = False
-        _fatal_window(report)
+        self.worker_alive = False
+        _fatal_window(scrub(report, self.env))
+        if self.hidden:
+            self.root.destroy()
 
     def _finished(self, state: str) -> None:
         self.busy = False
-        for r in list(self.results.values()):
-            self._render(r)
-        if state == "ok":
+        self.worker_alive = False
+        self._render_all()
+        if self.hidden:
+            self.root.destroy()
+        elif state == "ok":
             self.root.after(CLOSE_AFTER_MS, self.root.destroy)
 
     def _repair(self, r) -> None:
         row = self.rows[r.key]
-        row["fix"].pack_forget()
         self.busy = True
+        self._render_all()  # hides every Ripara button while a repair runs
 
         def progress(msg: str) -> None:
-            self.root.after(0, lambda: row["info"].configure(text=msg))
-            self.root.after(0, lambda: row["info"].pack(fill="x", padx=(28, 0)))
+            self._post(lambda: row["info"].configure(text=msg))
+            self._post(lambda: row["info"].pack(fill="x", padx=(28, 0)))
 
         def work() -> None:
             try:
                 res = self.sc.repair(
                     r.fix,
-                    build_env(os.environ, self.sc.read_keys(self.keys_path), {}),
+                    self.env,
                     progress,
                     keys_path=self.keys_path,
                 )
@@ -386,15 +459,14 @@ class ChecklistWindow:
                     why="Riparazione fallita",
                     detail=traceback.format_exc(),
                 )
-            from dataclasses import replace
-
-            self.root.after(0, self._repaired, replace(res, key=r.key, title=r.title))
+            self._post(self._repaired, replace(res, key=r.key, title=r.title))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _repaired(self, res) -> None:
         self.busy = False
         self._on_update(res)
+        self._render_all()
 
     def run(self) -> None:
         self.root.after(100, self.start)

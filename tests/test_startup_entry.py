@@ -209,3 +209,38 @@ def test_cmd_file_checks_venv_and_launches_checklist():
         in text
     )
     assert "pythonw.exe" in text and "if not exist" in text
+
+
+def test_error_report_scrubs_values_from_keys_file(tmp_path):
+    keys = tmp_path / "cloud-keys.env"
+    keys.write_text("OPENROUTER_API_KEY=sk-or-fromfile-99\n", encoding="utf-8")
+    from ultron.startup_checks import read_keys
+
+    env = startup_check.build_env({}, read_keys(keys), {})
+    rep = startup_check.error_report(
+        [CheckResult("provider", "P", "fail", detail="url?key=sk-or-fromfile-99")],
+        env=env,
+    )
+    assert "sk-or-fromfile-99" not in rep and "***" in rep
+    plain = startup_check.read_keys_plain(keys)
+    assert plain["OPENROUTER_API_KEY"] == "sk-or-fromfile-99"
+    assert startup_check.read_keys_plain(tmp_path / "missing.env") == {}
+
+
+def test_pick_service_log(tmp_path):
+    assert startup_check.pick_service_log(tmp_path) == tmp_path / "server.log"
+    (tmp_path / "desktop-services.log").write_text("x")
+    assert startup_check.pick_service_log(tmp_path) == tmp_path / "desktop-services.log"
+
+
+def test_should_withdraw():
+    assert startup_check.should_withdraw(True, False) is True
+    assert startup_check.should_withdraw(True, True) is False
+    assert startup_check.should_withdraw(False, False) is False
+
+
+def test_cmd_checks_importability():
+    text = (Path(__file__).parents[1] / "Start Ultron.cmd").read_text(encoding="ascii")
+    assert "import ultron.startup_check" in text
+    assert "startup-import-error.log" in text
+    assert "if errorlevel 1" in text
