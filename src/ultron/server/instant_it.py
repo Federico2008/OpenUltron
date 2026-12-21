@@ -13,6 +13,7 @@ Written to survive what Whisper writes: accents optional ("e"/"è", "piu"/"più"
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Callable
 from datetime import datetime
@@ -105,8 +106,11 @@ def _status(m: re.Match[str]) -> tuple[str, dict[str, Any]] | None:
     return ("self_dev", {"action": "report" if report else "status"})
 
 
+@functools.lru_cache(maxsize=4)
 def patterns(b: ModuleType) -> list[Rule]:
-    """The Italian rules, in priority order; actions look helpers up on ``b`` at call time."""
+    """The Italian rules, in priority order; actions look helpers up on ``b`` at call time.
+
+    Built once per module (cached): do not mutate the returned list."""
     off_verb = (
         r"(?:esci|uscire|chiudi|termina|ferma|finisci|disattiva|spegni|abbandona)"
     )
@@ -196,7 +200,9 @@ def patterns(b: ModuleType) -> list[Rule]:
             lambda m: ("self_dev", {"action": "start", "request": m.group(0)}),
         ),
         rule(
-            r"(?:s[iì],?\s+)?(?:vai|procedi|costruiscilo|(?:inizia|comincia)\s+a\s+programmare)"
+            # not plain "vai"/"procedi": those answer other questions while a plan waits
+            r"(?:s[iì],?\s+)?(?:vai\s+con(?:\s+il)?\s+codice|vai\s+col\s+codice|costruiscilo"
+            r"|(?:inizia|comincia)\s+a\s+programmare)"
             r"(?:\s+pure)?",
             lambda m: b._self_dev_go(m),
         ),

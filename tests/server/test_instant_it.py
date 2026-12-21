@@ -146,7 +146,9 @@ TABLE = [
     ("a che punto siamo?", ("self_dev", {"action": "status"})),
     ("mostrami il rapporto", ("self_dev", {"action": "report"})),
     ("esegui un test su te stesso", ("self_dev", {"action": "test"})),
-    ("sì, vai", ("self_dev", {"action": "go"})),
+    ("sì, vai col codice", ("self_dev", {"action": "go"})),
+    ("costruiscilo", ("self_dev", {"action": "go"})),
+    ("inizia a programmare", ("self_dev", {"action": "go"})),
     ("applicalo", ("self_dev", {"action": "apply"})),
     ("ferma la programmazione", ("self_dev", {"action": "stop"})),
     ("come va la programmazione?", ("self_dev", {"action": "status"})),
@@ -471,3 +473,14 @@ def test_every_fixed_result_of_the_instant_tools_has_a_sample():
         rx for rx in found if not any(re.fullmatch(rx, s) for s in TOOL_RESULT_SAMPLES)
     ]
     assert not missing, missing
+
+
+@pytest.mark.parametrize(
+    "said", ["vai", "sì, vai", "procedi", "sì, procedi", "vai pure"]
+)
+def test_plain_yes_does_not_start_self_dev_coding(it, stubs, said):
+    assert route_of(stubs, said) != ("self_dev", {"action": "go"})
+
+
+def test_italian_patterns_are_built_once():
+    assert instant_it.patterns(ultron_brain) is instant_it.patterns(ultron_brain)

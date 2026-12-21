@@ -739,7 +739,9 @@ def _fill_arg(key: str, value: Any) -> Any:
     if key in _TEXT_ARGS:
         return lang.fill_name(value)
     if key == "query":  # searches never get the name, nor the placeholder
-        return lang.strip_name(value)
+        return lang.strip_name(lang.mask_name(value))
+    if key == "request":  # self-dev's request goes to the cloud: placeholder only
+        return lang.mask_name(value)
     return value
 
 
@@ -749,6 +751,8 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
     # The model writes NOMEUTENTE for the user's name: put it back before the text
     # leaves this PC (typed, sent or searched).
     args = {k: _fill_arg(k, v) for k, v in args.items()}
+    if name == "self_dev":  # its fallback is what the user said, which goes to the cloud
+        said = lang.mask_name(said)
 
     if not owner_lock.allowed(name):
         return "Owner lock is on: only you can change me. Turn it off in Settings to allow this."
@@ -1635,7 +1639,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
 
     from ultron.server import assistant_tools
 
-    heard = last  # local use only (searches); the model sees the masked text
+    heard = last  # tools mask it themselves (_fill_arg); the model sees the masked text
     last = _mask_name(last)
     facts = assistant_tools.memory_facts()
     memory = (
@@ -2020,7 +2024,7 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
                     yield event_frame(
                         {"type": "tool", "name": "look", "phase": "start"}
                     )
-                seen = vision_mode.look(req.image, str(last))
+                seen = vision_mode.look(req.image, lang.mask_name(str(last)))
                 if req.events:
                     yield event_frame({"type": "tool", "name": "look", "phase": "end"})
                 logger.info("Vision mode saw: %s", seen[:160])

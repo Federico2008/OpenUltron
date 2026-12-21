@@ -535,3 +535,78 @@ def test_email_draft_not_approved(it, monkeypatch, said):
     )
     mail = {"to": "a@b.it", "subject": "s", "body": "b"}
     assert ultron_brain._approved("c", mail, said) is None
+
+
+# -- final review: the real name never reaches a search, vision or self-dev -----------
+
+
+def test_prefetch_search_never_gets_name(it, monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    seen = []
+    monkeypatch.setattr(
+        ultron_brain, "web_search", lambda q: seen.append(q) or [{"title": "x"}]
+    )
+    monkeypatch.setattr(ultron_brain, "log_action", lambda *a, **k: None)
+    monkeypatch.setattr(ultron_brain, "_modules", lambda: ())
+    out = ultron_brain._prefetch("c", "dimmi le news su Federico e la sua squadra")
+    assert out is not None and seen, "the news question should be searched"
+    assert "Federico" not in seen[0] and "federico" not in seen[0].lower()
+    assert "NOMEUTENTE" not in seen[0]
+
+
+def test_search_query_masks_name_even_without_prefetch(it, monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    assert ultron_brain._fill_arg("query", "news su Federico") == "news su"
+    assert ultron_brain._fill_arg("query", "news su NOMEUTENTE") == "news su"
+
+
+def test_vision_look_gets_masked_question(it, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ultron.server import vision_mode
+
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    asked = []
+    monkeypatch.setattr(
+        vision_mode, "look", lambda image, q: asked.append(q) or "una scrivania"
+    )
+    monkeypatch.setattr(
+        ultron_brain, "reply_events", lambda conv, messages: iter(["Ok."])
+    )
+    app = FastAPI()
+    app.include_router(ultron_brain.ultron_router)
+    r = TestClient(app, base_url="http://127.0.0.1").post(
+        "/v1/ultron/reply/stream",
+        json={
+            "messages": [{"role": "user", "content": "Federico, cosa vedi qui?"}],
+            "image": "data:image/jpeg;base64,/9j/AAAA",
+        },
+    )
+    assert r.status_code == 200
+    assert asked and "Federico" not in asked[0] and "NOMEUTENTE" in asked[0]
+
+
+def test_self_dev_request_is_masked(it, monkeypatch):
+    from types import SimpleNamespace
+
+    from ultron import owner_lock
+
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    monkeypatch.setenv("ULTRON_SELF_DEV", "1")
+    seen = {}
+    mod = SimpleNamespace(
+        NAMES={"self_dev"},
+        run=lambda n, a, said: seen.update(a=a, said=said) or "ok",
+        TOOLS=[],
+    )
+    monkeypatch.setattr(owner_lock, "allowed", lambda name: True)
+    monkeypatch.setattr(ultron_brain, "_modules", lambda: (mod,))
+    ultron_brain._run_tool_raw(
+        "c",
+        "self_dev",
+        {"action": "start", "request": "aggiungi un saluto per Federico"},
+        "aggiungi un saluto per Federico",
+    )
+    assert "Federico" not in str(seen)
+    assert "NOMEUTENTE" in seen["a"]["request"]
