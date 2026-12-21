@@ -1,0 +1,92 @@
+import threading
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
+
+import numpy as np
+
+from ultron.stt_fast import PAUSE_SPECULATE_S, Speculative
+
+
+class ImmediateExecutor(Executor):
+    def submit(self, fn, /, *args, **kwargs):
+        f = Future()
+        try:
+            f.set_result(fn(*args, **kwargs))
+        except Exception as e:
+            f.set_exception(e)
+        return f
+
+
+def test_constant():
+    assert PAUSE_SPECULATE_S == 0.35
+
+
+def test_reuses_speculation_when_no_more_speech():
+    calls = []
+    s = Speculative(
+        lambda a: calls.append(len(a)) or "ciao", executor=ImmediateExecutor()
+    )
+    a = np.zeros(16000, np.float32)
+    s.on_pause(a)
+    assert s.result(a) == "ciao" and calls == [16000]
+
+
+def test_discards_speculation_after_voice():
+    calls = []
+    s = Speculative(
+        lambda a: calls.append(len(a)) or str(len(a)), executor=ImmediateExecutor()
+    )
+    s.on_pause(np.zeros(8000, np.float32))
+    s.on_voice()
+    assert s.result(np.zeros(16000, np.float32)) == "16000" and calls == [8000, 16000]
+
+
+def test_exception_falls_back_to_scratch():
+    n = []
+
+    def tr(a):
+        n.append(1)
+        if len(n) == 1:
+            raise RuntimeError("boom")
+        return "ok"
+
+    s = Speculative(tr, executor=ImmediateExecutor())
+    a = np.zeros(100, np.float32)
+    s.on_pause(a)
+    assert s.result(a) == "ok" and len(n) == 2
+
+
+def test_waits_for_pending_speculation_and_reuses():
+    gate, calls = threading.Event(), []
+
+    def tr(a):
+        calls.append(1)
+        gate.wait(5)
+        return "lento"
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    s = Speculative(tr, executor=pool)
+    a = np.zeros(100, np.float32)
+    s.on_pause(a)
+    out = []
+    t = threading.Thread(target=lambda: out.append(s.result(a.copy())))
+    t.start()
+    t.join(0.2)
+    assert t.is_alive()  # still waiting on the speculation
+    gate.set()
+    t.join(5)
+    pool.shutdown()
+    assert out == ["lento"] and calls == [1]
+
+
+def test_same_length_different_audio_from_scratch():
+    calls = []
+    s = Speculative(
+        lambda a: calls.append(float(a[0])) or "x", executor=ImmediateExecutor()
+    )
+    s.on_pause(np.zeros(100, np.float32))
+    assert s.result(np.ones(100, np.float32)) == "x" and calls == [0.0, 1.0]
+
+
+def test_default_executor_is_shared():
+    s1, s2 = Speculative(lambda a: "a"), Speculative(lambda a: "b")
+    assert s1._pool() is s2._pool()
