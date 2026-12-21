@@ -138,6 +138,10 @@ class FakeProc:
         self.killed = True
 
 
+def test_check_keys_missing_file_button_says_apri_file(tmp_path):
+    assert check_keys(tmp_path / "nope.env").fix_label == "Apri file"
+
+
 def test_blocking_set():
     assert BLOCKING == {"python", "server"}
 
@@ -224,6 +228,25 @@ def test_check_provider_omniroute_only_no_http():
     assert http.calls == []
 
 
+def test_check_provider_local_omniroute_launcher_is_ok_offline():
+    http = FakeHttp()
+    seen = []
+
+    def exists(p):
+        seen.append(p)
+        return True
+
+    r = check_provider({"APPDATA": "C:/Users/x/AppData/Roaming"}, http, exists=exists)
+    assert r.status == "ok" and r.why == "Userò OmniRoute locale"
+    assert seen[0].name == "omniroute.cmd" and http.calls == []
+    r2 = check_provider({"APPDATA": "C:/a"}, http, exists=lambda p: False)
+    assert r2.status == "warn"
+    r3 = check_provider(
+        {"APPDATA": "C:/a", "ULTRON_PROVIDER": "nope"}, http, exists=lambda p: True
+    )
+    assert r3.status == "warn"
+
+
 def test_check_provider_missing_key_warns():
     r = check_provider({"ULTRON_PROVIDER": "gemini"}, FakeHttp())
     assert r.status == "warn"
@@ -291,19 +314,47 @@ def test_model_missing_offers_download():
         which=lambda _: "x",
     )
     assert r.status == "warn" and r.fix == "pull_model"
-    assert r.fix_label.startswith("Scarica")
+    assert r.fix_label == "Scarica (2,7 GB)"
+    r = check_ollama(
+        {"OMNIROUTE_LOCAL_FALLBACK": "llama3:8b"},
+        FakeHttp(default=200, json={"models": []}),
+        which=lambda _: "x",
+    )
+    assert r.fix_label == "Scarica llama3:8b"
 
 
-def test_stale_copy_older_than_120s_is_killed():
+def _clock():
+    t = [1000.0]
+    return (lambda: t[0]), (lambda dt: t.__setitem__(0, t[0] + dt))
+
+
+UP = lambda h, p: True  # noqa: E731
+DOWN = lambda h, p: False  # noqa: E731
+
+
+def test_stale_copy_older_than_120s_is_killed_after_10s_window():
     p = FakeProc(["pythonw", "-m", "ultron.ultron_desktop", "--child"], 300, 1000)
-    r = check_stale(_down(), procs=lambda: [p], now=lambda: 1000)
+    sleeps = []
+    r = check_stale(
+        _down(), procs=lambda: [p], now=lambda: 1000, sleep=sleeps.append, tcp=UP
+    )
     assert p.killed and r.status == "ok" and r.title == "Copia di Ultron in esecuzione"
+    assert len(sleeps) >= 9  # waited the ~10 s retry window before killing
 
 
 def test_young_copy_is_not_killed():
     p = FakeProc(["pythonw", "-m", "ultron.ultron_desktop"], 30, 1000)
-    r = check_stale(_down(), procs=lambda: [p], now=lambda: 1000)
+    r = check_stale(_down(), procs=lambda: [p], now=lambda: 1000, tcp=UP)
     assert not p.killed and r.status == "ok"
+
+
+def test_young_copy_among_old_ones_protects_all():
+    old = FakeProc(["pythonw", "-m", "ultron.ultron_desktop"], 999, 1000)
+    young = FakeProc(["pythonw", "-m", "ultron.ultron_desktop", "--child"], 5, 1000)
+    check_stale(
+        _down(), procs=lambda: [old, young], now=lambda: 1000, sleep=lambda s: None
+    )
+    assert not old.killed and not young.killed
 
 
 def test_healthy_copy_is_left_alone():
@@ -312,20 +363,66 @@ def test_healthy_copy_is_left_alone():
         FakeHttp(default=200, json={"available": True}),
         procs=lambda: [p],
         now=lambda: 2000,
+        tcp=UP,
     )
     assert not p.killed and "Già aperto: mostro la finestra" in r.why
 
 
+def test_slow_copy_answering_within_window_is_not_killed():
+    p = FakeProc(["pythonw", "-m", "ultron.ultron_desktop"], 999, 2000)
+    answers = iter([False, False, False, True])
+
+    class Http:
+        def get(self, url, timeout=None):
+            if not next(answers, True):
+                raise CE("x")
+            return _Resp(200, {"available": True})
+
+    ports = []
+
+    def tcp(host, port):
+        ports.append(port)
+        return port == 8000
+
+    r = check_stale(
+        Http(), procs=lambda: [p], now=lambda: 2000, sleep=lambda s: None, tcp=tcp
+    )
+    assert not p.killed and "Già aperto" in r.why
+    assert set(ports) == set(range(8000, 8010))
+
+
+def test_closed_ports_are_not_http_probed():
+    p = FakeProc(["pythonw", "-m", "ultron.ultron_desktop"], 999, 2000)
+    http = _down()
+    check_stale(
+        http, procs=lambda: [p], now=lambda: 2000, sleep=lambda s: None, tcp=DOWN
+    )
+    assert http.calls == [] and p.killed
+
+
+def test_no_matching_process_makes_no_calls():
+    http = FakeHttp(default=200, json={"available": True})
+    other = FakeProc(["python", "-m", "http.server"], 999, 2000)
+    r = check_stale(
+        http,
+        procs=lambda: [other],
+        now=lambda: 2000,
+        sleep=pytest.fail,
+        tcp=lambda h, p: pytest.fail("tcp"),
+    )
+    assert r.status == "ok" and r.why == "" and http.calls == [] and not other.killed
+
+
 def test_other_python_processes_are_never_killed():
     p = FakeProc(["python", "-m", "http.server"], 999, 2000)
-    check_stale(_down(), procs=lambda: [p], now=lambda: 2000)
+    check_stale(_down(), procs=lambda: [p], now=lambda: 2000, tcp=UP)
     assert not p.killed
 
 
 def test_stale_skips_vanished_or_denied_processes():
     gone = FakeProc([], 999, 2000, raises=psutil.NoSuchProcess(1))
     denied = FakeProc([], 999, 2000, raises=psutil.AccessDenied(2))
-    r = check_stale(_down(), procs=lambda: [gone, denied], now=lambda: 2000)
+    r = check_stale(_down(), procs=lambda: [gone, denied], now=lambda: 2000, tcp=UP)
     assert r.status == "ok"
 
 
@@ -365,12 +462,19 @@ def test_repair_pull_model_reports_progress():
     assert r.status == "ok" and "Scarico qwen3.5:2b… 50%" in msgs
     call = http.calls[0]
     assert call["url"] == "http://127.0.0.1:11434/api/pull"
-    assert call["json"]["model"] == "qwen3.5:2b" and call["timeout"] is None
+    assert call["json"]["model"] == "qwen3.5:2b"
+    assert call["timeout"] == httpx.Timeout(10, read=120)
 
 
 def test_repair_pull_model_failure_is_fail_result():
     r = repair("pull_model", {}, lambda _: None, _down())
     assert r.status == "fail"
+
+
+def test_repair_pull_model_stall_is_fail_result():
+    http = FakeHttp(raise_=httpx.ReadTimeout("stalled"))
+    r = repair("pull_model", {}, lambda _: None, http)
+    assert r.status == "fail" and "ReadTimeout" in r.detail
 
 
 def test_repair_open_keys_creates_file_with_only_comment(tmp_path):
@@ -383,9 +487,27 @@ def test_repair_open_keys_creates_file_with_only_comment(tmp_path):
         popen=lambda *a, **k: launched.append(a),
         keys_path=keys,
     )
-    assert r.status == "ok"
+    assert r.status != "ok"  # opening the file fixes nothing
     assert keys.read_text(encoding="utf-8") == "# Ultron - file delle chiavi\n"
     assert launched[0][0] == ["notepad.exe", str(keys)]
+
+
+def test_repair_open_keys_keeps_original_status(tmp_path):
+    keys = tmp_path / "cloud-keys.env"
+    for status in ("fail", "warn"):
+        cur = CheckResult(
+            "keys", "File delle chiavi", status, todo="T", fix="open_keys"
+        )
+        r = repair(
+            "open_keys",
+            {},
+            lambda _: None,
+            popen=lambda *a, **k: None,
+            keys_path=keys,
+            current=cur,
+        )
+        assert r.status == status and r.todo == "T"
+        assert r.why == "File aperto: correggi, salva e premi Riprova"
 
 
 def test_repair_open_keys_never_touches_existing_file(tmp_path):
@@ -616,6 +738,9 @@ def test_tail(tmp_path):
     lines = out.splitlines()
     assert lines[:2] == ["l27", "l28"] and lines[2].startswith("l29")
     assert tail(tmp_path / "missing.log") == ""
+    big = tmp_path / "big.log"
+    big.write_bytes(b"x" * 300_000 + b"\nlast1\nlast2")
+    assert tail(big, 2) == "last1\nlast2"
 
 
 def test_overall():

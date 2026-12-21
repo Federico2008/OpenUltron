@@ -109,7 +109,9 @@ def test_launch_ultron_command(monkeypatch):
     monkeypatch.setattr(startup_check, "find_pythonw", lambda e: "PYW")
     startup_check.launch_ultron(["--open"], popen=lambda *a, **k: calls.append((a, k)))
     assert calls[0][0][0] == ["PYW", "-m", "ultron.ultron_desktop", "--open"]
-    assert "creationflags" in calls[0][1]
+    import subprocess
+
+    assert calls[0][1]["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _fake_sc(results):
@@ -150,7 +152,14 @@ def test_sequence_stops_on_python_failure():
 def test_sequence_launches_only_if_server_down():
     launched = []
     ok = [CheckResult("python", "Python e dipendenze", "ok")]
-    for up in (False, True):
+    # first run: always launch (ultron_desktop opens the HUD of a running copy)
+    # retry ("Riprova"): launch only when no server answers
+    for first_run, up, expected in (
+        (True, False, True),
+        (True, True, True),
+        (False, False, True),
+        (False, True, False),
+    ):
         launched.clear()
         results = startup_check.run_sequence(
             _fake_sc(ok),
@@ -160,8 +169,9 @@ def test_sequence_launches_only_if_server_down():
             server_up=lambda up=up: up,
             hud_up=lambda: True,
             log_tail=lambda: "",
+            first_run=first_run,
         )
-        assert bool(launched) is (not up)
+        assert bool(launched) is expected
         assert [r.key for r in results] == ["python", "server", "hud"]
 
 
@@ -193,11 +203,57 @@ def test_probes_use_port_ranges():
             seen.append(p)
             return False
 
-    assert startup_check.server_probe(D)() is True
-    assert seen == [8000, 8001, 8002, 8003]
+    hosts = []
+
+    def tcp(host, port):
+        hosts.append(host)
+        return True
+
+    assert startup_check.server_probe(D, tcp)() is True
+    assert seen == [8000, 8001, 8002, 8003] and set(hosts) == {"127.0.0.1"}
     seen.clear()
-    assert startup_check.hud_probe(D)() is False
-    assert seen == list(range(5173, 5183))
+    hosts.clear()
+    assert startup_check.hud_probe(D, tcp)() is False
+    assert seen == list(range(5173, 5183)) and set(hosts) == {"localhost"}
+
+
+def test_probes_skip_http_on_closed_ports():
+    class D:
+        @staticmethod
+        def _is_ultron(p):
+            raise AssertionError("http probe on a closed port")
+
+        _is_hud = _is_ultron
+
+    closed = lambda h, p: False  # noqa: E731
+    assert startup_check.server_probe(D, closed)() is False
+    assert startup_check.hud_probe(D, closed)() is False
+
+
+def test_finish_action():
+    f = startup_check.finish_action
+    assert f("fail", True) == "show"
+    assert f("warn", True) == "destroy" and f("ok", True) == "destroy"
+    assert f("ok", False) == "close_later"
+    assert f("warn", False) == "keep" and f("fail", False) == "keep"
+
+
+def test_post_repair_row_open_keys_never_green():
+    orig = CheckResult("keys", "K", "fail", fix="open_keys")
+    res = CheckResult("keys", "K", "ok", why="x")
+    assert startup_check.post_repair_row(orig, res).status == "fail"
+    orig_w = CheckResult("provider", "P", "warn", fix="open_keys")
+    assert startup_check.post_repair_row(orig_w, res).status == "warn"
+    pull = CheckResult("ollama", "O", "warn", fix="pull_model")
+    assert startup_check.post_repair_row(pull, res).status == "ok"
+
+
+def test_importing_startup_check_does_not_configure_logging():
+    # logging is set up lazily in main(), so importing never writes the real log
+    import inspect
+
+    src = inspect.getsource(startup_check)
+    assert "\n_setup_logging(LOG)\n" not in src.split("def main")[0]
 
 
 def test_cmd_file_checks_venv_and_launches_checklist():
@@ -243,4 +299,5 @@ def test_cmd_checks_importability():
     text = (Path(__file__).parents[1] / "Start Ultron.cmd").read_text(encoding="ascii")
     assert "import ultron.startup_check" in text
     assert "startup-import-error.log" in text
+    assert "%USERPROFILE%" not in text.split("MessageBox]::Show('Ultron non puo")[1]
     assert "if errorlevel 1" in text

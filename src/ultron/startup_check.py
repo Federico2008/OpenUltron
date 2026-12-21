@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -40,9 +41,6 @@ def _setup_logging(path: Path) -> None:
         )
     except OSError:
         logging.basicConfig(level=logging.INFO, force=True)
-
-
-_setup_logging(LOG)
 
 
 # -- pure helpers ------------------------------------------------------------------
@@ -138,12 +136,44 @@ def read_keys_plain(path: Path) -> dict[str, str]:
     return out
 
 
-def server_probe(desktop):
-    return lambda: any(desktop._is_ultron(p) for p in SERVER_PORTS)
+def _tcp_open(host: str, port: int, timeout: float = 0.25) -> bool:
+    """Fast prefilter so closed ports cost ms, not a 2 s HTTP timeout."""
+    try:
+        socket.create_connection((host, port), timeout).close()
+        return True
+    except OSError:
+        return False
 
 
-def hud_probe(desktop):
-    return lambda: any(desktop._is_hud(p) for p in HUD_PORTS)
+def server_probe(desktop, tcp=_tcp_open):
+    return lambda: any(
+        tcp("127.0.0.1", p) and desktop._is_ultron(p) for p in SERVER_PORTS
+    )
+
+
+def hud_probe(desktop, tcp=_tcp_open):
+    # Vite binds IPv6 localhost only: use "localhost" like ultron_desktop._port_open.
+    return lambda: any(tcp("localhost", p) and desktop._is_hud(p) for p in HUD_PORTS)
+
+
+def finish_action(state: str, hidden: bool) -> str:
+    """What to do with the window when the checks end.
+
+    "show": user closed it during the checks but a blocking check failed: bring
+    it back. "destroy": hidden and fine. "close_later": visible and all ok.
+    "keep": visible with warnings/failures: stay open.
+    """
+    if hidden:
+        return "show" if state == "fail" else "destroy"
+    return "close_later" if state == "ok" else "keep"
+
+
+def post_repair_row(original, res):
+    """Opening the keys file fixes nothing: the row must not turn green."""
+    if original.fix == "open_keys" and res.status == "ok":
+        status = original.status if original.status != "ok" else "warn"
+        return replace(res, status=status)
+    return res
 
 
 def run_sequence(
@@ -156,12 +186,17 @@ def run_sequence(
     log_tail,
     server_timeout: float = SERVER_TIMEOUT,
     hud_timeout: float = HUD_TIMEOUT,
+    first_run: bool = True,
 ):
-    """Checks, launch Ultron (unless a server already answers), wait for it."""
+    """Checks, launch Ultron, wait for it.
+
+    Always launch on a first run: ultron_desktop's mutex and --open branch show the
+    HUD of an already running copy. On "Riprova" (retry) skip it if a server answers.
+    """
     results = sc.run_checks(ctx, on_update)
     if any(r.key == "python" and r.status == "fail" for r in results):
         return results
-    if not server_up():
+    if first_run or not server_up():
         launch()
     server = sc.wait_service(
         "server", "Server di Ultron", server_up, server_timeout, on_update, log_tail
@@ -262,6 +297,7 @@ class ChecklistWindow:
         self.worker_alive = False
         self.launched = False
         self.hidden = False
+        self.first_run = True
         self.env: dict[str, str] = dict(os.environ)
         self.root = tk.Tk()
         self.root.report_callback_exception = self._log_callback_error
@@ -396,6 +432,7 @@ class ChecklistWindow:
             env = build_env(os.environ, self.sc.read_keys(self.keys_path), settings)
             self.env = env
             ctx = self.sc.Context(self.keys_path, env, pick=self.desktop.pick_mic)
+            first_run, self.first_run = self.first_run, False
             results = run_sequence(
                 self.sc,
                 ctx,
@@ -404,6 +441,7 @@ class ChecklistWindow:
                 server_up=server_probe(self.desktop),
                 hud_up=hud_probe(self.desktop),
                 log_tail=lambda: self.sc.tail(pick_service_log(self.desktop.HOME_DIR)),
+                first_run=first_run,
             )
             state = self.sc.overall(results)
             logging.info("Esito checklist: %s", state)
@@ -428,9 +466,18 @@ class ChecklistWindow:
         self.busy = False
         self.worker_alive = False
         self._render_all()
-        if self.hidden:
+        try:
+            self.root.attributes("-topmost", False)
+        except self.tk.TclError:
+            pass
+        action = finish_action(state, self.hidden)
+        if action == "show":
+            self.hidden = False
+            self.root.deiconify()
+            self.root.lift()
+        elif action == "destroy":
             self.root.destroy()
-        elif state == "ok":
+        elif action == "close_later":
             self.root.after(CLOSE_AFTER_MS, self.root.destroy)
 
     def _repair(self, r) -> None:
@@ -449,6 +496,7 @@ class ChecklistWindow:
                     self.env,
                     progress,
                     keys_path=self.keys_path,
+                    current=r,
                 )
             except Exception:
                 logging.exception("Riparazione fallita")
@@ -459,13 +507,13 @@ class ChecklistWindow:
                     why="Riparazione fallita",
                     detail=traceback.format_exc(),
                 )
-            self._post(self._repaired, replace(res, key=r.key, title=r.title))
+            self._post(self._repaired, r, replace(res, key=r.key, title=r.title))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _repaired(self, res) -> None:
+    def _repaired(self, original, res) -> None:
         self.busy = False
-        self._on_update(res)
+        self._on_update(post_repair_row(original, res))
         self._render_all()
 
     def run(self) -> None:
@@ -477,6 +525,7 @@ class ChecklistWindow:
 
 
 def main(argv: list[str]) -> int:
+    _setup_logging(LOG)  # before any heavy import, so import failures get logged
     try:
         sc = importlib.import_module("ultron.startup_checks")
         desktop = importlib.import_module("ultron.ultron_desktop")

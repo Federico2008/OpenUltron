@@ -7,7 +7,9 @@ appear in ``why``, ``todo`` or ``detail``.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import socket
 import subprocess
 import time
 import traceback
@@ -27,6 +29,8 @@ PROVIDER_TIMEOUT = 5
 OLLAMA = "http://127.0.0.1:11434"
 DEFAULT_LOCAL_MODEL = "qwen3.5:2b"  # same default as ultron_brain.LOCAL_MODEL
 STALE_AFTER = 120  # seconds: younger copies may still be starting up
+TAIL_BYTES = 64 * 1024
+HEALTH_WINDOW = 10  # seconds a copy gets to answer before it counts as dead
 KEYS_HEADER = "# Ultron - file delle chiavi"
 
 _DISPLAY = {
@@ -101,7 +105,7 @@ def check_keys(path: Path) -> CheckResult:
         r.status = "fail"
         r.why = "Non trovo il file delle chiavi"
         r.todo = f"Crea il file cloud-keys.env in {path.parent}"
-        r.fix, r.fix_label = "open_keys", "Apri cartella"
+        r.fix, r.fix_label = "open_keys", "Apri file"
         r.detail = f"File mancante: {path}"
         return r
     env = read_keys(path)
@@ -137,7 +141,17 @@ def _provider_title(env: dict[str, str]) -> str:
     return "Chiave del provider valida"
 
 
-def check_provider(env: dict[str, str], http: Any = httpx) -> CheckResult:
+def _omniroute_launcher(env: dict[str, str]) -> Path | None:
+    """Where ultron_desktop looks for the local OmniRoute launcher (npm global)."""
+    appdata = env.get("APPDATA", "").strip() or os.environ.get("APPDATA", "").strip()
+    return Path(appdata) / "npm" / "omniroute.cmd" if appdata else None
+
+
+def check_provider(
+    env: dict[str, str],
+    http: Any = httpx,
+    exists: Callable[[Path], bool] = lambda p: p.exists(),
+) -> CheckResult:
     name = env.get("ULTRON_PROVIDER", "").strip().lower()
     try:
         providers = _providers()
@@ -162,6 +176,17 @@ def check_provider(env: dict[str, str], http: Any = httpx) -> CheckResult:
                 "ok",
                 why="Uso OmniRoute",
                 detail="OmniRoute configurato, nessuna verifica di rete",
+            )
+        launcher = None if name else _omniroute_launcher(env)
+        if launcher is not None and exists(launcher):
+            # ultron_brain defaults to a local OmniRoute (127.0.0.1:20128), which
+            # ultron_desktop starts from this launcher. Offline: no HTTP here.
+            return CheckResult(
+                "provider",
+                "Chiave del provider valida",
+                "ok",
+                why="Userò OmniRoute locale",
+                detail=f"OmniRoute locale trovato: {launcher.name}",
             )
         return CheckResult(
             "provider",
@@ -293,14 +318,28 @@ def check_ollama(
     r.status = "warn"
     r.why = f"Manca il modello locale {model}"
     r.todo = "Scaricalo una volta sola (serve internet), poi Ultron funziona offline"
-    r.fix, r.fix_label = "pull_model", "Scarica (2,7 GB)"
+    r.fix = "pull_model"
+    r.fix_label = (
+        "Scarica (2,7 GB)" if model == DEFAULT_LOCAL_MODEL else f"Scarica {model}"
+    )
     r.detail = f"Modello mancante: {model}"
     return r
 
 
-def _healthy_ultron(http: Any) -> bool:
+def _tcp_open(host: str, port: int, timeout: float = 0.25) -> bool:
+    """Fast prefilter: is anything listening? (skips slow HTTP on dead ports)"""
+    try:
+        socket.create_connection((host, port), timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def _healthy_ultron(http: Any, tcp: Callable[[str, int], bool] = _tcp_open) -> bool:
     # Same marker as ultron_desktop._is_ultron (not imported: Windows-only deps).
     for port in range(8000, 8010):
+        if not tcp("127.0.0.1", port):
+            continue
         try:
             if (
                 "available"
@@ -318,30 +357,43 @@ def check_stale(
     http: Any = httpx,
     procs: Callable[[], Iterable[Any]] = psutil.process_iter,
     now=time.time,
+    sleep=time.sleep,
+    tcp: Callable[[str, int], bool] = _tcp_open,
 ) -> CheckResult:
     r = CheckResult("stale", "Copia di Ultron in esecuzione")
-    if _healthy_ultron(http):
-        r.status = "ok"
-        r.why = "Già aperto: mostro la finestra"
-        return r
-    killed = 0
     try:
         candidates = list(procs())
     except Exception:
         candidates = []
+    mine: list[Any] = []
+    ages: list[float] = []
     for p in candidates:
         try:
             if "ultron.ultron_desktop" not in " ".join(p.cmdline()):
                 continue
-            if now() - p.create_time() <= STALE_AFTER:
-                continue  # probably still starting
-            p.kill()
-            killed += 1
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-        except Exception:
+            ages.append(now() - p.create_time())
+            mine.append(p)
+        except Exception:  # vanished, access denied, ...
             continue
     r.status = "ok"
+    if not mine:
+        return r  # nothing to judge: no network calls at all
+    if min(ages) <= STALE_AFTER:
+        return r  # the watchdog may have just restarted a child: leave it be
+    # Spec: stale = does not answer within 10 s. Healthy at any point counts.
+    for attempt in range(HEALTH_WINDOW):
+        if _healthy_ultron(http, tcp):
+            r.why = "Già aperto: mostro la finestra"
+            return r
+        if attempt < HEALTH_WINDOW - 1:
+            sleep(1)
+    killed = 0
+    for p in mine:
+        try:
+            p.kill()
+            killed += 1
+        except Exception:
+            continue
     if killed:
         r.why = "Ho chiuso una copia di Ultron rimasta bloccata"
     return r
@@ -373,11 +425,12 @@ def repair(
     http: Any = httpx,
     popen=subprocess.Popen,
     keys_path: Path | None = None,
+    current: CheckResult | None = None,
 ) -> CheckResult:
     if fix == "pull_model":
         return _pull_model(env, progress, http)
     if fix == "open_keys":
-        return _open_keys(popen, keys_path)
+        return _open_keys(popen, keys_path, current)
     return CheckResult(
         fix, "Riparazione", "fail", why="Riparazione sconosciuta", detail=f"fix={fix}"
     )
@@ -392,7 +445,7 @@ def _pull_model(env: dict[str, str], progress, http: Any) -> CheckResult:
             "POST",
             f"{OLLAMA}/api/pull",
             json={"model": model, "stream": True},
-            timeout=None,
+            timeout=httpx.Timeout(10, read=120),
         ) as resp:
             resp.raise_for_status()
             for line in resp.iter_lines():
@@ -420,7 +473,9 @@ def _pull_model(env: dict[str, str], progress, http: Any) -> CheckResult:
     return r
 
 
-def _open_keys(popen, keys_path: Path | None) -> CheckResult:
+def _open_keys(
+    popen, keys_path: Path | None, current: CheckResult | None = None
+) -> CheckResult:
     r = CheckResult("keys", "File delle chiavi")
     path = keys_path or Path.home() / ".openjarvis" / "cloud-keys.env"
     try:
@@ -434,8 +489,11 @@ def _open_keys(popen, keys_path: Path | None) -> CheckResult:
         r.todo = f"Aprilo a mano: {path}"
         r.detail = f"{type(e).__name__} aprendo il file"
         return r
-    r.status = "ok"
-    r.why = "File delle chiavi aperto"
+    # Opening the file fixes nothing: the row keeps its problem until Riprova.
+    r.status = current.status if current and current.status != "ok" else "warn"
+    if current is not None:
+        r.title, r.todo, r.detail = current.title, current.todo, current.detail
+    r.why = "File aperto: correggi, salva e premi Riprova"
     return r
 
 
@@ -606,9 +664,14 @@ def wait_service(
 
 def tail(path: Path, lines: int = 15) -> str:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - TAIL_BYTES))
+            data = f.read()
     except OSError:
         return ""
+    text = data.decode("utf-8", errors="replace")
     return "\n".join(text.splitlines()[-lines:])
 
 
