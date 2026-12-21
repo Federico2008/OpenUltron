@@ -60,13 +60,16 @@ ULTRON_CALENDARS=id1@group.calendar.google.com,id2@group.calendar.google.com
 ```
 
 Dopo aver cambiato `ULTRON_CALENDARS` **riavvia Ultron**: la variabile si legge
-solo all'avvio.
+solo all'avvio. Se un ID è sbagliato o non puoi vedere quel calendario, Ultron lo
+salta, continua con gli altri e ti dice quale posizione dell'elenco controllare.
 
 ## Dove sta il token e come scollegare
 
 Il token è nel file `~/.openjarvis/ultron_gcal_token.json` (solo sul tuo PC,
-mai nella repo). Per **scollegare**, cancella quel file. Puoi anche togliere
-l'accesso da <https://myaccount.google.com/permissions>.
+mai nella repo). Per **scollegare**, cancella quel file e, se c'è, anche
+`ultron_gcal_token.expired`. Puoi anche togliere l'accesso da <https://myaccount.google.com/permissions>.
 
-Se Google rifiuta il token (per esempio in modalità test scade dopo 7 giorni),
-Ultron ti dice "Ricollega Google Calendar": rilancia il comando `connect`.
+Se Google revoca il permesso (per esempio in modalità test scade dopo 7 giorni),
+Ultron te lo dice quando chiedi qualcosa sul calendario. Se hai collegato
+[WhatsApp](whatsapp-it.md) o Telegram, ti manda anche un avviso, una volta per ogni
+scadenza. Rilancia il comando `connect`: Ultron può restare acceso.
