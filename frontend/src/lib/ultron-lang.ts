@@ -45,22 +45,22 @@ export function systemPrompt(s: PromptSettings): string {
 /** Replace NOMEUTENTE with the name, locally. Empty name: drop it with its comma
  * ("Sì, NOMEUTENTE?" -> "Sì?"); only a leading one capitalises what follows. */
 export function fillName(text: string, name: string): string {
-  if (name) return text.replace(/\bNOMEUTENTE\b/g, () => name);
+  if (name) return text.replace(/\bNOMEUTENTE\b/gi, () => name);
   const ph = String.raw`NOMEUTENTE\b`;
-  const lead = text.match(new RegExp(String.raw`^${ph}[ \t]*,?[ \t]*`));
+  const lead = text.match(new RegExp(String.raw`^${ph}[ \t]*,?[ \t]*`, 'i'));
   if (lead) {
     const rest = text.slice(lead[0].length);
     return rest.charAt(0).toUpperCase() + rest.slice(1);
   }
   return text
-    .replace(new RegExp(String.raw`(?:[ \t]*,[ \t]+|[ \t]+)${ph}`, 'g'), '')
-    .replace(new RegExp(String.raw`${ph}[ \t]*,?[ \t]*`, 'g'), '');
+    .replace(new RegExp(String.raw`(?:[ \t]*,[ \t]+|[ \t]+)${ph}`, 'gi'), '')
+    .replace(new RegExp(String.raw`${ph}[ \t]*,?[ \t]*`, 'gi'), '');
 }
 
 /** For streamed text: hold back a trailing partial placeholder ("...NOMEU") so it never flashes. */
 export function hidePartialPlaceholder(text: string): string {
-  const m = text.match(/\b[A-Z]{1,9}$/);
-  if (m && PLACEHOLDER.startsWith(m[0]) && m[0] !== PLACEHOLDER) return text.slice(0, -m[0].length);
+  const m = text.match(/\b[A-Za-z]{1,9}$/);
+  if (m && PLACEHOLDER.startsWith(m[0].toUpperCase()) && m[0].toUpperCase() !== PLACEHOLDER) return text.slice(0, -m[0].length);
   return text;
 }
 
@@ -118,3 +118,44 @@ export function pickItalianVoice(voices: { name: string; lang: string }[]) {
   const it = voices.filter((v) => /^it([-_]|$)/i.test(v.lang));
   return it.find((v) => /Diego|Natural/i.test(v.name)) || it[0];
 }
+
+/** History text bound for the cloud: known names back to the placeholder (Italian only). */
+export function cloudSafeText(text: string, lang: HudLang, names: string[]): string {
+  return lang === 'it-IT' ? maskNames(text, names) : text;
+}
+
+/** Every chat message bound for a cloud model (including the /omni fallback and the
+ * phone's direct route): string contents and text parts are masked. */
+export function cloudMessages<M extends { content: unknown }>(messages: M[], lang: HudLang, names: string[]): M[] {
+  if (lang !== 'it-IT') return messages;
+  return messages.map((m) => {
+    const c = m.content;
+    if (typeof c === 'string') return { ...m, content: maskNames(c, names) };
+    if (Array.isArray(c))
+      return {
+        ...m,
+        content: c.map((p) => (p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string' ? { ...p, text: maskNames((p as { text: string }).text, names) } : p)),
+      };
+    return m;
+  });
+}
+
+/** Words that stop Ultron mid-sentence, with no reply. Italian ones only in it-IT. */
+const STOP_EN = /^\s*(ok(ay)?\s+)?((ultron|ultron)\s+)?(stop|wait|hold on|enough|shut up|quiet|ruko|bas|chup)\b[\s.!,]*(ultron|ultron|please)?[\s.!]*$/i;
+const STOP_IT = /^\s*(ok(ay)?\s+)?(ultron\s+)?(basta|fermati|zitto|zitta|silenzio)\b[\s.!,]*(ultron|per favore)?[\s.!]*$/i;
+export function isStopWord(said: string, lang: HudLang): boolean {
+  return STOP_EN.test(said) || (lang === 'it-IT' && STOP_IT.test(said));
+}
+
+/** Whisper's filler on near-silence (Italian: same list as the desktop app's _HALLUCINATION). */
+const NOISE_EN = /^(thank you\.?|you\.?|bye\.?|\.+)$/i;
+const NOISE_IT = /^\W*(sottotitoli (creati|a cura|e revisione)\b.*|grazie per (la visione|aver guardato)|grazie a tutti)\W*$/i;
+export function isHallucination(said: string, lang: HudLang): boolean {
+  return NOISE_EN.test(said) || (lang === 'it-IT' && NOISE_IT.test(said));
+}
+
+/** Kokoro has no Italian voices: in Italian, speak with the Ultron voice instead. */
+export function effectiveEngine<E extends string>(engine: E, lang: HudLang): E | 'ultron' {
+  return lang === 'it-IT' && engine === 'kokoro' ? 'ultron' : engine;
+}
+export const KOKORO_IT_NOTE = 'Kokoro non ha voci italiane: in italiano parla la voce Ultron. Scegli “Istantanea” per una voce italiana del browser.';

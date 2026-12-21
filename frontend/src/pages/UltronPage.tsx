@@ -5,9 +5,14 @@ import { ChevronDown, Crosshair, Eye, History, Mic, MicOff, Send, Settings2, Squ
 import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
 import {
   fillName,
+  cloudMessages,
+  cloudSafeText,
+  effectiveEngine,
   hidePartialPlaceholder,
+  isHallucination,
+  isStopWord,
+  KOKORO_IT_NOTE,
   localName,
-  maskNames,
   pickItalianVoice,
   PLACEHOLDER,
   systemPrompt,
@@ -116,7 +121,6 @@ const NEW_CHAT = /^\W*(ultron\W+)?(start (a )?)?(new|fresh) (conversation|chat)\
 const FOLLOW_UP_MS = 30000; // wake word needed again after 30 s of quiet
 // Saying just one of these while Ultron talks stops it, with no reply.
 const LEARN_VOICE = /\b(learn|train on|record|set up|remember) my voice\b/i;
-const STOP_WORDS = /^\s*(ok(ay)?\s+)?((ultron|ultron)\s+)?(stop|wait|hold on|enough|shut up|quiet|ruko|bas|chup)\b[\s.!,]*(ultron|ultron|please)?[\s.!]*$/i;
 const THRESHOLDS = [0.035, 0.026, 0.018, 0.012, 0.008];
 
 type Ring = { buf: Float32Array; pos: number; rate: number; stop: () => void };
@@ -147,14 +151,16 @@ function loadSettings(): Settings {
   }
 }
 
-/** Italian: put the user's name in for NOMEUTENTE, on this PC only (never in history sent to the cloud). */
 /** History text bound for the cloud: known names back to the placeholder (Italian only). */
 function cloudSafe(text: string, s: Settings): string {
-  return s.lang === 'it-IT' ? maskNames(text, [s.callMe, serverUserName]) : text;
+  return cloudSafeText(text, s.lang, [s.callMe, serverUserName]);
 }
 let serverUserName = ''; // ULTRON_CREATOR from /v1/speech/health; used only on this PC
+/** Put the user's name in for NOMEUTENTE, on this PC only (never in text sent to the cloud).
+ * Filled whenever the placeholder is present, whatever the HUD language: a reply from
+ * the Italian server can arrive while the HUD is set to English. */
 function shownText(text: string, s: Settings): string {
-  return s.lang === 'it-IT' ? fillName(text, localName(s.callMe, serverUserName)) : text;
+  return fillName(text, localName(s.callMe, serverUserName));
 }
 
 function cleanForSpeech(text: string, creator = ''): string {
@@ -643,7 +649,7 @@ export function UltronPage() {
       // Short phrases ("yes", "send", "Ultron") are checked too; only stop words
       // skip the check (stopping is harmless). Clips the server can't judge
       // (voice_id.MIN_SECONDS) pass there, except while a yes is pending.
-      if (STOP_WORDS.test(said)) return heardRef.current(said);
+      if (isStopWord(said, settingsRef.current.lang)) return heardRef.current(said);
       // Only the owner's voice gets answered (a no-op until a voice is learned).
       // No mic audio for this sentence still asks the server (#81).
       const check =
@@ -679,7 +685,7 @@ export function UltronPage() {
       // or the desktop app talking, used to cut it off mid-sentence).
       const p = phaseRef.current;
       if ((p === 'speaking' || p === 'thinking') && settingsRef.current.bargeIn) {
-        if (STOP_WORDS.test(live) || isBargeIn(live, spokenRef.current)) bargeRef.current();
+        if (isStopWord(live, settingsRef.current.lang) || isBargeIn(live, spokenRef.current)) bargeRef.current();
       }
       window.clearTimeout(timer);
       timer = window.setTimeout(commit, settingsRef.current.pauseMs);
@@ -844,7 +850,7 @@ export function UltronPage() {
       if (h.length && h[h.length - 1].role === 'user')
         h.push({ role: 'assistant', content: `${replyRef.current} (cut off: the user spoke again)`.trim() });
       replyRef.current = '';
-      historyRef.current.push({ role: 'user', content: text });
+      historyRef.current.push({ role: 'user', content: cloudSafe(text, s) });
       // A worked example pins the persona harder than the system prompt alone:
       // Nemotron otherwise falls back to "I'm a model trained by NVIDIA".
       const persona = [
@@ -857,13 +863,19 @@ export function UltronPage() {
               : `I am Ultron, ${s.callMe || 'sir'}, an Artificial Intelligence created by your creator.`,
         },
       ];
-      const messages = [{ role: 'system', content: systemPrompt(s) }, ...persona, ...historyRef.current.slice(-HISTORY_LIMIT)];
+      // Everything that leaves this PC for a model goes through cloudSafe: the /omni fallback and the
+      // standalone phone's direct cloud route use these same messages.
+      const messages = cloudMessages(
+        [{ role: 'system', content: systemPrompt(s) }, ...persona, ...historyRef.current.slice(-HISTORY_LIMIT)],
+        s.lang,
+        [s.callMe, serverUserName],
+      );
 
       // Sentences are voiced as soon as they complete, in order, so speech
       // starts long before the whole reply has been generated.
       let playing: Promise<void> = Promise.resolve();
       // Phone away from the PC: no PC voice, so Android's own (playBrowser -> native).
-      const engine = isSynced() ? s.engine : 'browser';
+      const engine = isSynced() ? effectiveEngine(s.engine, s.lang) : 'browser';
       const speak = (sentence: string) => {
         const clean = shownText(cleanForSpeech(sentence, s.creator), s);
         if (!/[a-z0-9\u0900-\u097f]/i.test(clean)) return; // Hindi-only sentences are speech too
@@ -991,6 +1003,12 @@ export function UltronPage() {
         historyRef.current.pop();
         setLog((l) => [...l.slice(0, -2), { role: 'system', text: settingsRef.current.lang === 'it-IT' ? `Ignorato “${text}” (la mia stessa voce).` : `Ignored “${text}” (my own voice).` }]);
       }
+      // The stream may have ended on something that looked like half a placeholder (a
+      // trailing "no"): show the finished text whole.
+      if (full && runId === runIdRef.current) {
+        const whole = shownText(cleanForSpeech(full, s.creator), s);
+        setLog((l) => [...l.slice(0, -1), { role: 'ultron', text: whole }]);
+      }
       speak(pending);
       await playing;
 
@@ -999,7 +1017,7 @@ export function UltronPage() {
       orbRef.current.effort = 'easy';
       // History goes back to the cloud, so store it without the creator's name.
       historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
-      if (full) void logTurn(text, cleanForSpeech(full, s.creator)); // placeholder form: the name never goes into shared history // PC and phone share it
+      if (full) void logTurn(cloudSafe(text, s), cleanForSpeech(full, s.creator)); // placeholder form: the name never goes into shared history // PC and phone share it
       awakeRef.current = Date.now() + FOLLOW_UP_MS;
       markSpoke();
       setAwakeUntil(awakeRef.current);
@@ -1020,8 +1038,9 @@ export function UltronPage() {
       go('speaking');
       for (const part of shown.match(/[^.!?…।]+[.!?…।]*\s*/g) || [shown]) {
         if (runId !== runIdRef.current) return;
-        if (s.engine !== 'browser') {
-          const blob = await (s.engine === 'ultron'
+        const eng = effectiveEngine(s.engine, s.lang);
+        if (eng !== 'browser') {
+          const blob = await (eng === 'ultron'
             ? ultronSpeech(part)
             : synthesizeSpeech(part, { voiceId: s.kokoroVoice, speed: s.rate })).catch(() => null);
           if (blob) await playKokoro(blob, runId);
@@ -1076,17 +1095,17 @@ export function UltronPage() {
       if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
         if (!settingsRef.current.bargeIn) return;
         // Only you stop it: a stop word, or words that are mostly not its own.
-        if (!STOP_WORDS.test(said) && !isBargeIn(said, spokenRef.current)) return;
+        if (!isStopWord(said, settingsRef.current.lang) && !isBargeIn(said, spokenRef.current)) return;
         interrupt();
       }
       // "stop" / "wait" just silences Ultron (already done above); no reply.
-      if (STOP_WORDS.test(said)) return resume();
+      if (isStopWord(said, settingsRef.current.lang)) return resume();
       const ignore = (why: string) => {
         if (said) setLog((l) => [...l, { role: 'system', text: ui_ignored(settingsRef.current.lang, said, why) }]);
         resume();
       };
       // Whisper hallucinates short filler on near-silence; ignore it.
-      if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore(ui(settingsRef.current.lang, 'noise'));
+      if (said.length < 2 || isHallucination(said, settingsRef.current.lang)) return ignore(ui(settingsRef.current.lang, 'noise'));
       if (settingsRef.current.wakeWord) {
         // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
         const WAKE = /\b(ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
@@ -1116,7 +1135,7 @@ export function UltronPage() {
       // Only the owner's voice gets answered here too (a no-op until a voice is learned).
       const [{ text }, owner] = await Promise.all([transcribeAudio(blob, 'utterance.webm', settingsRef.current.lang === 'it-IT' ? 'it' : undefined), isOwnerBlob(blob)]);
       const said = (text || '').trim();
-      if (said && !owner.owner && !STOP_WORDS.test(said)) {
+      if (said && !owner.owner && !isStopWord(said, settingsRef.current.lang)) {
         say({ role: 'system', text: ignoredNote(said, owner, settingsRef.current.lang === 'it-IT') });
         return resume();
       }
@@ -1859,6 +1878,7 @@ export function UltronPage() {
                 <option value="browser">Instant (browser neural voices)</option>
                 <option value="kokoro">Kokoro (local, ~3 s per sentence)</option>
               </select>
+              {settings.lang === 'it-IT' && settings.engine === 'kokoro' && <small>{KOKORO_IT_NOTE}</small>}
             </label>
 
             {settings.engine === 'browser' ? (

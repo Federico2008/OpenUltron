@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { ignoredNote, isIgnoredNote } from '../lib/voiceCheck';
-import { fillName, hidePartialPlaceholder, localName, maskNames, pickItalianVoice, systemPrompt, ui, ui_didntCatch } from '../lib/ultron-lang';
+import {
+  cloudMessages,
+  cloudSafeText,
+  effectiveEngine,
+  fillName,
+  hidePartialPlaceholder,
+  isHallucination,
+  isStopWord,
+  localName,
+  maskNames,
+  pickItalianVoice,
+  systemPrompt,
+  ui,
+  ui_didntCatch,
+} from '../lib/ultron-lang';
 
 const base = { lang: 'it-IT' as const, replyStyle: 'short' as const, callMe: '' };
 
@@ -70,5 +84,51 @@ describe('ultron italiano: il nome non va al cloud', () => {
     const stored = 'Certo, NOMEUTENTE.'; // what logTurn receives (no shownText)
     expect(stored).toContain('NOMEUTENTE');
     expect(fillName(stored, 'Federico')).toBe('Certo, Federico.'); // only for display
+  });
+});
+
+describe('ultron italiano: revisione finale', () => {
+  it('cloudMessages maschera ogni messaggio (anche /omni e telefono)', () => {
+    const msgs = [
+      { role: 'system', content: 'Chiama Federico così.' },
+      { role: 'user', content: 'ciao Federico' },
+      { role: 'user', content: [{ type: 'text', text: 'guarda, Federico' }, { type: 'image_url', image_url: 'x' }] },
+    ];
+    const out = cloudMessages(msgs, 'it-IT', ['sir', 'Federico']);
+    expect(JSON.stringify(out)).not.toContain('Federico');
+    expect(out[1].content).toBe('ciao NOMEUTENTE');
+    expect(msgs[1].content).toBe('ciao Federico'); // l'originale non cambia
+    expect(cloudMessages(msgs, 'en-GB', ['Federico'])).toBe(msgs);
+  });
+  it('cloudSafeText solo in italiano', () => {
+    expect(cloudSafeText('dimmi di Federico', 'it-IT', ['Federico'])).toBe('dimmi di NOMEUTENTE');
+    expect(cloudSafeText('dimmi di Federico', 'en-GB', ['Federico'])).toBe('dimmi di Federico');
+  });
+  it('parole di stop italiane', () => {
+    for (const w of ['basta', 'Fermati.', 'zitto', 'silenzio', 'ok basta']) expect(isStopWord(w, 'it-IT')).toBe(true);
+    expect(isStopWord('basta', 'en-GB')).toBe(false);
+    expect(isStopWord('stop', 'it-IT')).toBe(true);
+    expect(isStopWord('basta con la musica rock domani', 'it-IT')).toBe(false);
+  });
+  it('allucinazioni di Whisper italiane', () => {
+    for (const h of ['Grazie per la visione.', 'Sottotitoli creati dalla comunità Amara.org', 'Sottotitoli a cura di QTSS', 'Grazie a tutti', 'Grazie per aver guardato'])
+      expect(isHallucination(h, 'it-IT')).toBe(true);
+    expect(isHallucination('Grazie per la visione.', 'en-GB')).toBe(false);
+    expect(isHallucination('sottotitoli in italiano', 'it-IT')).toBe(false);
+    expect(isHallucination('Thank you.', 'en-GB')).toBe(true);
+    expect(isHallucination('ok', 'it-IT')).toBe(false);
+  });
+  it('il segnaposto vale in ogni maiuscola', () => {
+    expect(fillName('Certo, Nomeutente.', 'Federico')).toBe('Certo, Federico.');
+    expect(fillName('Certo, nomeutente.', 'Federico')).toBe('Certo, Federico.');
+    expect(fillName('Sì, Nomeutente?', '')).toBe('Sì?');
+    expect(hidePartialPlaceholder('Certo, Nomeu')).toBe('Certo, ');
+    expect(hidePartialPlaceholder('Certo, nomeu')).toBe('Certo, ');
+    expect(hidePartialPlaceholder('Certo, nomeutente')).toBe('Certo, nomeutente');
+  });
+  it('Kokoro non ha voci italiane: ripiega sulla voce Ultron', () => {
+    expect(effectiveEngine('kokoro', 'it-IT')).toBe('ultron');
+    expect(effectiveEngine('kokoro', 'en-GB')).toBe('kokoro');
+    expect(effectiveEngine('browser', 'it-IT')).toBe('browser');
   });
 });
