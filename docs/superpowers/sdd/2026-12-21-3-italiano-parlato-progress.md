@@ -71,3 +71,8 @@ Task 7: implementer DONE_WITH_CONCERNS (3825e5c). Benchmark results: da eseguire
 Task 7: controller review: no playback, no network in tests, script-only; accepted.
 Task 7: complete (commits b9f063e..3825e5c)
 PAUSED at user's request after Task 7 (2026-12-21). RESUME: Task 8 (README Italiano section), then Plan 3 final review, then Plan 4.
+RESUMED by user ("prima finisci quello che hai da finire").
+Task 8: controller did it inline (doc-only; ruling P4: user's keys file untouched, lines listed in final message). README "Italiano" section (25cbf6a). Full suite: 63 failed / 10165 passed, all failures in baseline (0 new); vitest 32 files / 165 passed.
+Task 8: complete (commits 3825e5c..25cbf6a)
+Final review (opus): Needs fixes. Critical: desktop SYSTEM says 'sir' + 'Sorry sir' fallback; name leaks via _prefetch/web_search query, vision look, HUD raw user history. Important: natural Italian yeses don't approve (+email path); execute() results English; Pilot English; HUD lacks Italian hallucination/stop filters. Minors 7-14 + 3 deferred to fix. Ruling: accept English shifts in item 12 (safer/negligible); Kokoro with Italian (item 11) documented, not fixed. Fix wave dispatched (one subagent).
+Fix wave: STOPPED by user request after 7 commits (25cbf6a..9d62578), before its final verification run. PAUSED. RESUME: run verification (pytest tests/server + Plan3 tests, vitest, npm run build, brain self-check), check final-fix-report/item coverage, scoped re-review of fix wave, close Plan 3, then Plan 4.
