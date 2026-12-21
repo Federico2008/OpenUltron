@@ -28,3 +28,26 @@ def test_custom_provider_uses_its_base(monkeypatch):
     monkeypatch.setenv("ULTRON_API_BASE", "https://llm.example/v1/")
     monkeypatch.setenv("ULTRON_API_KEY", "k")
     assert b._endpoint("m")[0] == "https://llm.example/v1/chat/completions"
+
+
+def test_nvidia_endpoint_maps_omniroute_alias_and_prefix(monkeypatch):
+    monkeypatch.setenv("ULTRON_PROVIDER", "nvidia")
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
+    # (a) "ultron-free" maps to provider default even when CLOUD_MODEL is overridden.
+    monkeypatch.setattr(b, "CLOUD_MODEL", "custom-combo")
+    assert b._endpoint("ultron-free")[2] == b.PROVIDERS["nvidia"][2]
+    # (b) 2+ slash OmniRoute-prefixed NIM id drops leading "nvidia/".
+    assert b._endpoint("nvidia/qwen/qwen4-35b-a3b")[2] == "qwen/qwen4-35b-a3b"
+    # (c) 1-slash NVIDIA id stays unchanged.
+    assert (
+        b._endpoint("nvidia/nemotron-3.5-lightning-30b-a3b")[2]
+        == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    )
+    # (d) With ULTRON_PROVIDER unset (OmniRoute), pass model through untouched.
+    monkeypatch.delenv("ULTRON_PROVIDER", raising=False)
+    assert b._endpoint("ultron-free")[2] == "ultron-free"
+    assert b._endpoint("nvidia/qwen/qwen4-35b-a3b")[2] == "nvidia/qwen/qwen4-35b-a3b"
+    # (e) Another provider (openrouter) does NOT strip leading "nvidia/".
+    monkeypatch.setenv("ULTRON_PROVIDER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    assert b._endpoint("nvidia/x/y")[2] == "nvidia/x/y"

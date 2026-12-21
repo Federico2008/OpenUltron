@@ -30,6 +30,12 @@ describe('ultron italiano', () => {
     expect(p).toContain('Reply in English');
     expect(p).not.toContain('Rispondi');
   });
+  it('systemPrompt pt-BR risponde in portoghese', () => {
+    const p = systemPrompt({ ...base, lang: 'pt-BR' });
+    expect(p).toContain('Always reply in Brazilian Portuguese');
+    expect(p).not.toContain('Rispondi');
+    expect(p).not.toContain('Reply in English');
+  });
   it('fillName', () => {
     expect(fillName('Certo, NOMEUTENTE.', 'Federico')).toBe('Certo, Federico.');
     expect(fillName('Certo, NOMEUTENTE.', '')).toBe('Certo.');

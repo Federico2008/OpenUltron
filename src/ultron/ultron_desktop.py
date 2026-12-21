@@ -179,6 +179,12 @@ def _uses_local_omniroute() -> bool:
     return url.hostname in ("127.0.0.1", "localhost", "::1") and url.port == 20128
 
 
+def _stt_language() -> str:
+    if lang.current() == "it":
+        return "it"
+    return os.environ.get("ULTRON_STT_LANGUAGE", "").strip().lower() or "en"
+
+
 def ensure_services() -> None:
     """Start OmniRoute and the Ultron server (hidden) unless already running."""
     global API, HUD, HUD_PORT
@@ -225,7 +231,9 @@ def ensure_services() -> None:
         _CHILDREN.append(
             subprocess.Popen(
                 [
-                    str(ROOT / ".venv" / "Scripts" / "ultron.exe"),
+                    str(ROOT / ".venv" / "Scripts" / "python.exe"),
+                    "-m",
+                    "ultron.cli",
                     "gui",
                     "--no-browser",
                     "--no-server",
@@ -462,13 +470,18 @@ def _persona(text: str) -> str:
 
 
 class Brain:
-    @staticmethod
-    def system_prompt() -> str:
-        return lang.t("desktop_system")
-
     def __init__(self, mouth: Mouth):
         self.mouth = mouth
         self.history: list[dict] = []
+
+    @staticmethod
+    def system_prompt() -> str:
+        system = lang.t("desktop_system")
+        reply_language = os.environ.get("ULTRON_REPLY_LANGUAGE", "").strip()
+        # ULTRON_LANGUAGE=it already says "always in Italian": never add a second language.
+        if not reply_language or lang.current() == "it":
+            return system
+        return f"{system} Always reply in {reply_language}, whatever language the request is in."
 
     def ask(self, text: str, on_text=None) -> str:
         self.history.append({"role": "user", "content": text})
@@ -711,7 +724,7 @@ class Ears:
         cfg = stt_fast.stt_config()
         segs, _ = stt.transcribe(
             audio,
-            language=cfg.language,
+            language=_stt_language(),
             beam_size=stt_fast.beam_for(len(audio) / SR),
             vad_filter=True,
             initial_prompt=cfg.hints,

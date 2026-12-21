@@ -198,6 +198,12 @@ def brain(monkeypatch):
     monkeypatch.setattr(
         b, "_local", lambda messages: {"role": "assistant", "content": "ok"}
     )
+
+    def local_stream(messages):
+        yield "ok"
+        return {"role": "assistant", "content": "ok"}
+
+    monkeypatch.setattr(b, "_local_stream", local_stream)
     return b
 
 

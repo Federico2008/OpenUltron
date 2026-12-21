@@ -2,7 +2,7 @@
 
 export const PLACEHOLDER = 'NOMEUTENTE';
 
-export type HudLang = 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN' | 'it-IT';
+export type HudLang = 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN' | 'it-IT' | 'pt-BR';
 
 export type PromptSettings = { lang: HudLang; replyStyle: 'short' | 'detailed'; callMe: string };
 
@@ -20,11 +20,13 @@ export function systemPrompt(s: PromptSettings): string {
       : 'Reply thoroughly but conversationally, in short spoken sentences.';
   const language = italian
     ? IT_GUARD
-    : s.lang === 'hi-IN'
-      ? 'Reply in simple spoken Hindi written in Devanagari script (keep English tech words in Latin letters).'
-      : // Hindi in Latin letters ("haan sir") goes to the English voice and comes out mangled.
-        'Reply in English. If the user speaks Hindi or Hinglish, reply in simple Hindi written in Devanagari script ' +
-        '(keep English tech words in Latin letters). Never write Hindi words in Latin letters: the voice cannot say them.';
+    : s.lang === 'pt-BR'
+      ? 'Always reply in Brazilian Portuguese, whatever language the request is in. Address the user as "senhor".'
+      : s.lang === 'hi-IN'
+        ? 'Reply in simple spoken Hindi written in Devanagari script (keep English tech words in Latin letters).'
+        : // Hindi in Latin letters ("haan sir") goes to the English voice and comes out mangled.
+          'Reply in English. If the user speaks Hindi or Hinglish, reply in simple Hindi written in Devanagari script ' +
+          '(keep English tech words in Latin letters). Never write Hindi words in Latin letters: the voice cannot say them.';
   return (
     'Your name is Ultron: a calm, confident, precise and highly capable personal AI assistant. You are speaking out loud. ' +
     'Never call yourself Nemotron, Qwen, Gemma or any model name, and never mention NVIDIA, Google or who trained you. ' +
