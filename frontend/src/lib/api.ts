@@ -378,6 +378,7 @@ export interface SpeechHealth {
 
 export async function transcribeAudio(audioBlob: Blob, filename = 'recording.webm', language?: string): Promise<TranscriptionResult> {
   if (isTauri()) {
+    // Note: `language` is not forwarded on the Tauri path (the command takes none yet).
     try {
       const buffer = await audioBlob.arrayBuffer();
       return await tauriInvoke<TranscriptionResult>('transcribe_audio', {

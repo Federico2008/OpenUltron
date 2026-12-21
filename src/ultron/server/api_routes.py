@@ -1094,7 +1094,12 @@ async def speech_health(request: Request):
 
     backend = getattr(request.app.state, "speech_backend", None)
     if backend is None:
-        return {"available": False, "reason": "No speech backend configured"}
+        return {
+            "available": False,
+            "reason": "No speech backend configured",
+            "language": lang.current(),
+            "user_name": lang.user_name(),
+        }
     try:
         available = backend.health()
         reason = None
@@ -1112,6 +1117,7 @@ async def speech_health(request: Request):
         "available": available,
         "backend": backend.backend_id,
         "language": lang.current(),
+        "user_name": lang.user_name(),
         **({"reason": reason} if reason else {}),
     }
 

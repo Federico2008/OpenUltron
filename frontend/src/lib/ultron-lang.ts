@@ -64,11 +64,43 @@ export function hidePartialPlaceholder(text: string): string {
   return text;
 }
 
-/** Name to put in on this PC; the English default "sir" is not a name. */
-export function localName(callMe: string): string {
+/** Name to put in on this PC: a real callMe, else the server's ULTRON_CREATOR.
+ * The English default "sir" is not a name. */
+export function localName(callMe: string, userName = ''): string {
   const n = (callMe || '').trim();
-  return n.toLowerCase() === 'sir' ? '' : n;
+  return n && n.toLowerCase() !== 'sir' ? n : (userName || '').trim();
 }
+
+const UI: Record<string, { en: string; it: string }> = {
+  wake: { en: 'Yes?', it: 'Sì?' },
+  fresh: { en: 'Fresh start.', it: 'Ricominciamo da capo.' },
+  notLinked: {
+    en: 'Not linked to your PC, and no cloud key yet: add one in Settings > Phone.',
+    it: 'Non collegato al tuo PC e ancora nessuna chiave cloud: aggiungine una in Impostazioni > Telefono.',
+  },
+  noise: { en: 'sounded like noise', it: 'sembrava rumore' },
+  noWake: {
+    en: 'no “Ultron” wake word — turn it off in Settings to talk freely',
+    it: 'manca la parola di attivazione “Ultron”: disattivala nelle Impostazioni per parlare liberamente',
+  },
+  standby: { en: 'Standby', it: 'In attesa' },
+  listenWake: { en: 'Listening for “Ultron”', it: 'In ascolto di “Ultron”' },
+  listening: { en: 'Listening', it: 'In ascolto' },
+  thinking: { en: 'Processing', it: 'Elaboro' },
+  speaking: { en: 'Speaking', it: 'Parlo' },
+};
+
+/** A fixed line shown or spoken by the HUD itself, in the HUD language. */
+export function ui(lang: HudLang, key: keyof typeof UI): string {
+  return UI[key][lang === 'it-IT' ? 'it' : 'en'];
+}
+
+export const ui_ignored = (lang: HudLang, said: string, why: string): string =>
+  lang === 'it-IT' ? `Ignorato “${said}” (${why}).` : `Ignored “${said}” (${why}).`;
+export const ui_didntCatch = (lang: HudLang, msg: string): string =>
+  lang === 'it-IT' ? `Non ho capito: ${msg}` : `Didn't catch that: ${msg}`;
+export const ui_micUnavailable = (lang: HudLang, msg: string): string =>
+  lang === 'it-IT' ? `Microfono non disponibile: ${msg}` : `Microphone unavailable: ${msg}`;
 
 /** Prefer a real Italian voice; undefined falls back to the browser default. */
 export function pickItalianVoice(voices: { name: string; lang: string }[]) {

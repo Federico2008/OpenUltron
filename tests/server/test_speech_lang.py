@@ -64,3 +64,22 @@ def test_transcribe_explicit_language_wins(client, backend, monkeypatch):
     monkeypatch.setenv("ULTRON_LANGUAGE", "it")
     _post(client, language="hi")
     assert backend.transcribe.call_args.kwargs["language"] == "hi"
+
+
+def test_health_reports_user_name(client, monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    assert client.get("/v1/speech/health").json()["user_name"] == "Federico"
+
+
+def test_health_without_backend_still_reports_language_and_name(monkeypatch):
+    from ultron.server.api_routes import speech_router
+
+    monkeypatch.setenv("ULTRON_LANGUAGE", "it")
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    app = FastAPI()
+    app.state.speech_backend = None
+    app.include_router(speech_router)
+    body = TestClient(app).get("/v1/speech/health").json()
+    assert body["available"] is False
+    assert body["language"] == "it"
+    assert body["user_name"] == "Federico"

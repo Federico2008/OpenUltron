@@ -3,7 +3,18 @@ import type React from 'react';
 import { useNavigate } from 'react-router';
 import { ChevronDown, Crosshair, Eye, History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
 import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
-import { fillName, hidePartialPlaceholder, localName, pickItalianVoice, PLACEHOLDER, systemPrompt } from '../lib/ultron-lang';
+import {
+  fillName,
+  hidePartialPlaceholder,
+  localName,
+  pickItalianVoice,
+  PLACEHOLDER,
+  systemPrompt,
+  ui,
+  ui_didntCatch,
+  ui_ignored,
+  ui_micUnavailable,
+} from '../lib/ultron-lang';
 import { checkLink, fetchHistory, hub, isSynced, listenOnce, loadLink, logTurn, onPhone, saveLink, speakNative, stopNative, type PhoneLink } from '../lib/phone';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { isBargeIn, isPastEcho } from '../lib/echo';
@@ -136,8 +147,9 @@ function loadSettings(): Settings {
 }
 
 /** Italian: put the user's name in for NOMEUTENTE, on this PC only (never in history sent to the cloud). */
+let serverUserName = ''; // ULTRON_CREATOR from /v1/speech/health; used only on this PC
 function shownText(text: string, s: Settings): string {
-  return s.lang === 'it-IT' ? fillName(text, localName(s.callMe)) : text;
+  return s.lang === 'it-IT' ? fillName(text, localName(s.callMe, serverUserName)) : text;
 }
 
 function cleanForSpeech(text: string, creator = ''): string {
@@ -231,10 +243,10 @@ export function UltronPage() {
   const [showSettings, setShowSettings] = useState(false);
   // First open on an Italian install: speak Italian unless the user already chose a language.
   useEffect(() => {
-    if (settingsRef.current.langChosen) return;
     fetch(hub() + '/v1/speech/health', { headers: authHeaders() })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
+        serverUserName = typeof d?.user_name === 'string' ? d.user_name : '';
         if (d?.language === 'it' && !settingsRef.current.langChosen) setSettings((s) => (s.langChosen ? s : { ...s, lang: 'it-IT' }));
       })
       .catch(() => undefined);
@@ -817,7 +829,7 @@ export function UltronPage() {
         historyRef.current = [];
         replyRef.current = '';
         localStorage.setItem(FRESH_KEY, String(Date.now() / 1000));
-        say({ role: 'ultron', text: 'Fresh start.' });
+        say({ role: 'ultron', text: ui(settingsRef.current.lang, 'fresh') });
         abortRef.current = null;
         return resume();
       }
@@ -885,7 +897,7 @@ export function UltronPage() {
 
       if (!isSynced() && !link.cloudKey) {
         historyRef.current.pop();
-        say({ role: 'system', text: 'Not linked to your PC, and no cloud key yet: add one in Settings > Phone.' });
+        say({ role: 'system', text: ui(s.lang, 'notLinked') });
         abortRef.current = null;
         return resume();
       }
@@ -972,7 +984,7 @@ export function UltronPage() {
         // desktop app) and dropped it: take the misheard line back out, quietly.
         // (Real failures never come back empty: they say sorry or use the local model.)
         historyRef.current.pop();
-        setLog((l) => [...l.slice(0, -2), { role: 'system', text: `Ignored “${text}” (my own voice).` }]);
+        setLog((l) => [...l.slice(0, -2), { role: 'system', text: settingsRef.current.lang === 'it-IT' ? `Ignorato “${text}” (la mia stessa voce).` : `Ignored “${text}” (my own voice).` }]);
       }
       speak(pending);
       await playing;
@@ -1065,20 +1077,20 @@ export function UltronPage() {
       // "stop" / "wait" just silences Ultron (already done above); no reply.
       if (STOP_WORDS.test(said)) return resume();
       const ignore = (why: string) => {
-        if (said) setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (${why}).` }]);
+        if (said) setLog((l) => [...l, { role: 'system', text: ui_ignored(settingsRef.current.lang, said, why) }]);
         resume();
       };
       // Whisper hallucinates short filler on near-silence; ignore it.
-      if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore('sounded like noise');
+      if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore(ui(settingsRef.current.lang, 'noise'));
       if (settingsRef.current.wakeWord) {
         // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
         const WAKE = /\b(ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
         // Only the first question needs the wake word; follow-ups within
         // FOLLOW_UP_MS of Ultron finishing a reply are heard directly.
         const awake = Date.now() < awakeRef.current;
-        if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
+        if (!awake && !WAKE.test(said)) return ignore(ui(settingsRef.current.lang, 'noWake'));
         if (!awake) orbBeat('wakeAt');
-        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
+        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || ui(settingsRef.current.lang, 'wake');
       }
       await respond(said);
     },
@@ -1100,13 +1112,13 @@ export function UltronPage() {
       const [{ text }, owner] = await Promise.all([transcribeAudio(blob, 'utterance.webm', settingsRef.current.lang === 'it-IT' ? 'it' : undefined), isOwnerBlob(blob)]);
       const said = (text || '').trim();
       if (said && !owner.owner && !STOP_WORDS.test(said)) {
-        say({ role: 'system', text: ignoredNote(said, owner) });
+        say({ role: 'system', text: ignoredNote(said, owner, settingsRef.current.lang === 'it-IT') });
         return resume();
       }
       await handleHeard(text || '');
     } catch (e) {
       orbBeat('errorAt');
-      say({ role: 'system', text: `Didn't catch that: ${(e as Error).message}` });
+      say({ role: 'system', text: ui_didntCatch(settingsRef.current.lang, (e as Error).message) });
       resume();
     }
   }, [go, handleHeard, orbBeat, resume, say, stopRecorder]);
@@ -1152,7 +1164,7 @@ export function UltronPage() {
       if (phaseRef.current === 'idle') resume();
     } catch (e) {
       orbBeat('errorAt');
-      say({ role: 'system', text: `Microphone unavailable: ${(e as Error).message}` });
+      say({ role: 'system', text: ui_micUnavailable(settingsRef.current.lang, (e as Error).message) });
     }
   }, [orbBeat, resume, say]);
 
@@ -1365,15 +1377,15 @@ export function UltronPage() {
   const accent = ACCENTS[settings.accent].c;
   const listening = (!!streamRef.current || phoneEarsRef.current) && phase !== 'idle';
   const statusText = {
-    idle: 'Standby',
+    idle: ui(settings.lang, 'standby'),
     listening:
       settings.wakeWord && now.getTime() >= awakeUntil
-        ? 'Listening for “Ultron”'
+        ? ui(settings.lang, 'listenWake')
         : settings.wakeWord
-          ? `Listening · follow-up ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
-          : 'Listening',
-    thinking: 'Processing',
-    speaking: 'Speaking',
+          ? `${settings.lang === 'it-IT' ? 'In ascolto · risposta entro' : 'Listening · follow-up'} ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
+          : ui(settings.lang, 'listening'),
+    thinking: ui(settings.lang, 'thinking'),
+    speaking: ui(settings.lang, 'speaking'),
   }[phase];
 
   return (

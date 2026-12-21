@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { fillName, hidePartialPlaceholder, pickItalianVoice, systemPrompt } from '../lib/ultron-lang';
+import { ignoredNote, isIgnoredNote } from '../lib/voiceCheck';
+import { fillName, hidePartialPlaceholder, localName, pickItalianVoice, systemPrompt, ui, ui_didntCatch } from '../lib/ultron-lang';
 
 const base = { lang: 'it-IT' as const, replyStyle: 'short' as const, callMe: '' };
 
@@ -31,5 +32,28 @@ describe('ultron italiano', () => {
     const v = [{ name: 'A', lang: 'en-GB' }, { name: 'B', lang: 'it-IT' }];
     expect(pickItalianVoice(v)?.name).toBe('B');
     expect(pickItalianVoice([v[0]])).toBeUndefined();
+  });
+});
+
+describe('ultron italiano: righe fisse e nome', () => {
+  it('risposta di attivazione senza sir/signore', () => {
+    expect(ui('it-IT', 'wake')).toBe('Sì?');
+    expect(ui('en-GB', 'wake')).toBe('Yes?');
+    for (const k of ['wake', 'fresh', 'notLinked', 'noise', 'noWake', 'standby', 'listenWake', 'listening', 'thinking', 'speaking'] as const) {
+      expect(ui('it-IT', k)).not.toMatch(/\b(sir|signore)\b/i);
+    }
+    expect(ui_didntCatch('it-IT', 'x')).toMatch(/^Non ho capito/);
+    expect(ui_didntCatch('en-IN', 'x')).toBe("Didn't catch that: x");
+  });
+  it('localName: callMe reale, altrimenti nome del server', () => {
+    expect(localName('sir', 'Federico')).toBe('Federico');
+    expect(localName('', 'Federico')).toBe('Federico');
+    expect(localName('Marco', 'Federico')).toBe('Marco');
+    expect(localName('sir', '')).toBe('');
+    expect(fillName('Sì, NOMEUTENTE?', localName('sir', 'Federico'))).toBe('Sì, Federico?');
+  });
+  it('note di voce in italiano restano visibili', () => {
+    const note = ignoredNote('ciao', { owner: false, short: false } as never, true);
+    expect(isIgnoredNote(note)).toBe(true);
   });
 });
