@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-import types
 
 import pytest
 
@@ -131,11 +130,30 @@ def test_stop_stops_pilot(monkeypatch, clock):
     assert held()
 
 
-def test_stop_flag_stops_running_loop():
-    pilot_mode.request_stop("Fermato da WhatsApp")
-    assert pilot_mode._Stop.why.fget(types.SimpleNamespace(_why="")) == (
-        "Fermato da WhatsApp"
+def test_stop_flag_stops_running_loop(monkeypatch):
+    import types as t
+
+    from tests.desktop_fakes import fake_desktop_control
+
+    fake_desktop_control(monkeypatch, t.SimpleNamespace(GLIDE=False))
+    monkeypatch.setattr(pilot_mode, "send_remote_shot", lambda c, cap: None)
+    shots = {"n": 0}
+
+    def stream(msgs):
+        shots["n"] += 1
+        pilot_mode.request_stop("Fermato da WhatsApp")  # STOP arrives mid-run
+        return iter(["press enter\n"])
+
+    monkeypatch.setattr(pilot_mode, "_stream", stream)
+    monkeypatch.setattr(
+        pilot_mode.threading,
+        "Thread",
+        lambda **k: t.SimpleNamespace(start=lambda: None),
     )
+    out = "".join(
+        pilot_mode.run("whatsapp", "fai", lambda c, n, a, s="": '{"window": "W"}')
+    )
+    assert "Fermato da WhatsApp" in out and shots["n"] == 1
     pilot_mode._REQ["why"] = ""
 
 
@@ -247,9 +265,7 @@ def test_password_field_no_screenshot(monkeypatch):
     link = _Link()
     monkeypatch.setattr(whatsapp_link, "link", lambda: link)
     monkeypatch.setattr(pilot_mode, "_password_on_screen", lambda: True)
-    monkeypatch.setattr(
-        pilot_mode, "_take_shot", lambda: pytest.fail("must not shoot")
-    )
+    monkeypatch.setattr(pilot_mode, "_take_shot", lambda: pytest.fail("must not shoot"))
     assert pilot_mode.send_remote_shot("whatsapp", "Fatto") is False
     assert not link.sent
 
@@ -258,9 +274,7 @@ def test_no_link_or_local_conv_does_nothing(monkeypatch):
     from ultron import whatsapp_link
 
     monkeypatch.setattr(whatsapp_link, "link", lambda: None)
-    monkeypatch.setattr(
-        pilot_mode, "_take_shot", lambda: pytest.fail("must not shoot")
-    )
+    monkeypatch.setattr(pilot_mode, "_take_shot", lambda: pytest.fail("must not shoot"))
     monkeypatch.setattr(pilot_mode, "_password_on_screen", lambda: False)
     assert pilot_mode.send_remote_shot("whatsapp", "x") is False
     link = _Link()
@@ -293,3 +307,121 @@ def test_pilot_run_remote_sends_at_end(monkeypatch):
 
     list(pilot_mode.run("whatsapp", "fai", run_tool))
     assert sent == ["whatsapp"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "bugbounty_scope",
+        "bugbounty_recon",
+        "open_website",
+        "open_app",
+        "lock_pc",
+        "sentinel_mode",
+        "bugbounty_scan",
+    ],
+)
+def test_more_risky_names_held(name):
+    assert held(name)
+
+
+@pytest.mark.parametrize(
+    "name", ["remember", "forget", "set_reminder", "cancel_reminder"]
+)
+def test_reminders_not_held(name):
+    assert remote_guard.gate("whatsapp", name, {}) is None
+
+
+def test_stop_does_not_wait_for_running_task(monkeypatch):
+    import threading
+
+    inside, release = threading.Event(), threading.Event()
+    stops = []
+    monkeypatch.setattr(pilot_mode, "request_stop", stops.append)
+
+    def slow(conv, messages):
+        inside.set()
+        release.wait(5)
+        return "fatto", False
+
+    monkeypatch.setattr(ultron_brain, "reply", slow)
+    t = threading.Thread(target=remote.handle, args=("apri qualcosa",))
+    t.start()
+    assert inside.wait(2)
+    done = []
+    s = threading.Thread(target=lambda: done.append(remote.handle("STOP")))
+    s.start()
+    s.join(1)
+    assert done == ["🤖 Fermato."] and stops
+    release.set()
+    t.join(2)
+
+
+def test_error_revokes_permission(monkeypatch, clock):
+    hold(clock)
+    remote_guard.before_reply("whatsapp", "sì", now=clock)
+    monkeypatch.setattr(ultron_brain, "reply", lambda c, m: 1 / 0)
+    assert remote.handle("x") == ""
+    assert held()
+
+
+def test_instant_command_held_is_italian_with_ask(monkeypatch):
+    monkeypatch.setattr(ultron_brain, "_instant_raw", ultron_brain._instant_raw)
+    monkeypatch.setattr(
+        ultron_brain,
+        "_INSTANT",
+        [
+            (
+                __import__("re").compile("scorri giù"),
+                lambda m: ("desktop_keys", {"keys": "pagedown"}),
+            )
+        ],
+    )
+    monkeypatch.setattr(ultron_brain.lang, "current", lambda: "en")
+    monkeypatch.setattr(ultron_brain, "_prefetch", lambda *a, **k: None)
+    out = remote.handle("scorri giù")
+    assert "HELD" not in out and out.endswith(remote_guard.ASK)
+    assert out.startswith("Farò questo: scorri giù")
+
+
+def test_leftover_held_text_is_replaced():
+    remote_guard.remember_request("whatsapp", "apri gmail")
+    out = remote_guard.finish_reply("whatsapp", remote_guard.HELD_TEXT)
+    assert "HELD" not in out and out.endswith(remote_guard.ASK)
+
+
+def test_approved_note_stripped_for_instant(clock):
+    hold(clock)
+    _, msg = remote_guard.before_reply("whatsapp", "sì", now=clock)
+    assert remote_guard.strip_note(msg) == "apri gmail"
+
+
+def test_no_with_request_is_new_request(clock):
+    remote_guard.gate("whatsapp", "browser_open", {}, now=clock)
+    remote_guard.remember_request("whatsapp", "apri gmail")
+    remote_guard.before_reply("whatsapp", "sì", now=clock)
+    remote_guard.before_reply("whatsapp", "no, apri gmail", now=clock)
+    assert held()
+
+
+def test_pilot_rounds_continue_question_replays(clock):
+    remote_guard.hold_plan("whatsapp", "compila il modulo", now=clock)
+    out = remote_guard.finish_reply("whatsapp", "Continuo?")
+    assert out.endswith(remote_guard.ASK)
+    _, msg = remote_guard.before_reply("whatsapp", "sì", now=clock)
+    assert remote_guard.strip_note(msg) == "compila il modulo"
+    assert remote_guard.gate("whatsapp", "pilot", {}) is None
+
+
+def test_screenshot_file_deleted_after_delay(monkeypatch, tmp_path):
+    from ultron import whatsapp_link
+
+    f = tmp_path / "w.jpg"
+    f.write_bytes(b"x")
+    monkeypatch.setattr(whatsapp_link, "link", lambda: _Link())
+    monkeypatch.setattr(pilot_mode, "_password_on_screen", lambda: False)
+    monkeypatch.setattr(pilot_mode, "_take_shot", lambda: f)
+    monkeypatch.setattr(pilot_mode, "SHOT_KEEP_S", 0.05)
+    pilot_mode.send_remote_shot("whatsapp", "x")
+    time.sleep(0.3)
+    assert not f.exists()

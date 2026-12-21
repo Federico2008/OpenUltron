@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -221,6 +222,21 @@ def _take_shot():  # noqa: ANN202 - a Path, or None
     return desktop_control.window_shot()
 
 
+SHOT_KEEP_S = 60  # the bridge reads the file within seconds; then it is deleted
+
+
+def _forget_later(path: Any) -> None:
+    def _rm() -> None:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    t = threading.Timer(SHOT_KEEP_S, _rm)
+    t.daemon = True
+    t.start()
+
+
 def send_remote_shot(conv: str, caption: str) -> bool:
     """Remote run: send the active window to the user's WhatsApp, unless a password
     field is on screen. Never raises; does nothing when WhatsApp isn't linked."""
@@ -235,7 +251,11 @@ def send_remote_shot(conv: str, caption: str) -> bool:
         if wa is None or _password_on_screen():
             return False
         path = _take_shot()
-        return bool(path) and bool(wa.send_image(path, caption))
+        if not path:
+            return False
+        sent = bool(wa.send_image(path, caption))
+        _forget_later(path)
+        return sent
     except Exception as exc:  # noqa: BLE001
         logger.warning("Pilot screenshot to WhatsApp failed: %s", type(exc).__name__)
         return False
@@ -395,7 +415,7 @@ def _label(cmd: str, a: dict[str, Any]) -> str:
 def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915  -> Iterator[str]
     """Do the request, yielding what Ultron says. Ends on done, Esc twice or a nudge."""
     from ultron import lang
-    from ultron.server import desktop_control, ultron_brain
+    from ultron.server import desktop_control, remote_guard, ultron_brain
 
     run_tool = run_tool or ultron_brain._run_tool
     if not _RUN.acquire(blocking=False):
@@ -532,9 +552,11 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                     "stopped",
                 )
                 return
+        if remote_guard.is_remote(conv):  # "Continuo?": a yes replays the task
+            remote_guard.hold_plan(conv, said)
         yield finish(
             "Ho fatto molti passaggi e non ho ancora finito. Continuo?"
-            if conv == "whatsapp"
+            if remote_guard.is_remote(conv)
             else "I stopped after several steps; tell me if there's more to do.",
             "done",
         )

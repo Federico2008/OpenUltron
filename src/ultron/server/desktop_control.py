@@ -680,10 +680,10 @@ def window_shot():  # noqa: ANN201 - a Path, or None
     k = min(1.0, 1280 / img.width)
     if k < 1:
         img = img.resize((round(img.width * k), round(img.height * k)))
-    fd, name = tempfile.mkstemp(suffix=".jpg", prefix="ultron-pilot-")
-    with open(fd, "wb") as f:
-        img.save(f, "JPEG", quality=80)
-    return Path(name)
+    folder = Path(tempfile.mkdtemp(prefix="ultron-pilot-"))  # private (0700)
+    name = folder / "window.jpg"
+    img.save(name, "JPEG", quality=80)
+    return name
 
 
 def _texts(win: Any, limit: int = 15) -> list[str]:

@@ -32,6 +32,12 @@ HELD_TEXT = (
 RISKY: frozenset[str] = frozenset(
     {
         "pilot",
+        "open_website",
+        "open_app",
+        "lock_pc",
+        "sentinel_mode",
+        "bugbounty_scope",
+        "bugbounty_recon",
         "desktop_click",
         "desktop_type",
         "desktop_keys",
@@ -120,8 +126,21 @@ def gate(
     return HELD_TEXT
 
 
-def _active(conv: str, t: float) -> bool:
-    return _PERMIT.get(conv, 0.0) > t
+def is_held(result: str) -> bool:
+    return isinstance(result, str) and result.startswith("HELD")
+
+
+def strip_note(text: str) -> str:
+    """The request without the 'approved' note added when a plan is replayed."""
+    return text.split(f"\n\n[{APPROVED_NOTE}]")[0]
+
+
+def hold_plan(conv: str, request: str, now: Any = time.time) -> None:
+    """A plan waiting for a yes (e.g. Pilot's "continue?"): a yes replays `request`."""
+    with _LOCK:
+        _REQUEST[conv] = request
+        _PENDING[conv] = now()
+        _ASKED.add(conv)
 
 
 def revoke(conv: str) -> None:
@@ -131,9 +150,7 @@ def revoke(conv: str) -> None:
         _ASKED.discard(conv)
 
 
-def before_reply(
-    conv: str, last: str, now: Any = time.time
-) -> tuple[str | None, str]:
+def before_reply(conv: str, last: str, now: Any = time.time) -> tuple[str | None, str]:
     """(direct answer or None, message to process)."""
     if not is_remote(conv):
         return None, last
@@ -160,8 +177,8 @@ def before_reply(
             if no:
                 return CANCELLED, last
         # a plan that expired or got another answer is dropped
-        if yes or no:
-            return None, last  # a yes/no is no new request: keep any permission
+        if yes:
+            return None, last  # a yes is no new request: keep any permission
         _PERMIT.pop(conv, None)  # a new request revokes the permission
         _REQUEST[conv] = last
     return None, last
@@ -171,6 +188,11 @@ def finish_reply(conv: str, text: str) -> str:
     if not is_remote(conv):
         return text
     with _LOCK:
+        if is_held(text) or "HELD:" in text:  # never show the tool's English note
+            text = (
+                f"Farò questo: {_REQUEST.get(conv, '').strip() or 'quanto richiesto'}."
+            )
+            _ASKED.add(conv)
         if conv in _ASKED:
             _ASKED.discard(conv)
             return text.rstrip() + ASK

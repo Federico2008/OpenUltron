@@ -1428,6 +1428,8 @@ def _instant_raw(conv: str, said: str) -> str | None:
             ):
                 return None
         result = _run_tool(conv, name, args, said)
+        if remote_guard.is_held(result):  # WhatsApp: say the plan in Italian
+            return f"Farò questo: {said.strip()}."
         if name == "desktop_keys" and result.startswith("Pressed"):
             return "Done."  # not the whole window title, out loud
         return _FINAL.pop(conv, result)  # read_screen's private answer
@@ -1633,7 +1635,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             yield done
             return
 
-    quick = _instant(conv, last)
+    plain = remote_guard.strip_note(last)  # a replayed, approved request
+    quick = _instant(conv, plain)
     if quick is not None:
         yield quick
         return
@@ -1642,9 +1645,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
 
     if pilot_mode.active() and desktop_control_enabled():
         if remote_guard.gate(conv, "pilot", {}) is not None:
-            yield f"Userò Pilot per usare il PC: {last}"
+            yield f"Userò Pilot per usare il PC: {plain}"
             return
-        yield from pilot_mode.run(conv, last)
+        yield from pilot_mode.run(conv, plain)
         return
 
     from ultron.server import assistant_tools
