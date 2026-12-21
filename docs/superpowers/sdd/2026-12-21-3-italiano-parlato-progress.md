@@ -76,3 +76,7 @@ Task 8: controller did it inline (doc-only; ruling P4: user's keys file untouche
 Task 8: complete (commits 3825e5c..25cbf6a)
 Final review (opus): Needs fixes. Critical: desktop SYSTEM says 'sir' + 'Sorry sir' fallback; name leaks via _prefetch/web_search query, vision look, HUD raw user history. Important: natural Italian yeses don't approve (+email path); execute() results English; Pilot English; HUD lacks Italian hallucination/stop filters. Minors 7-14 + 3 deferred to fix. Ruling: accept English shifts in item 12 (safer/negligible); Kokoro with Italian (item 11) documented, not fixed. Fix wave dispatched (one subagent).
 Fix wave: STOPPED by user request after 7 commits (25cbf6a..9d62578), before its final verification run. PAUSED. RESUME: run verification (pytest tests/server + Plan3 tests, vitest, npm run build, brain self-check), check final-fix-report/item coverage, scoped re-review of fix wave, close Plan 3, then Plan 4.
+RESUMED by user after fix-wave stop.
+Fix wave verified by controller: pytest 916 passed, vitest 171, build ok, brain self-check ok. Scoped re-review: all items fixed; new Important = catastrophic backtracking in _YES (looping "sì sì ..."). Ruling: load-bearing (voice freeze), fixed inline by controller with bounded repeat {0,4} + regression test (8226b34); cost if wrong: a 6+ yes-word chain no longer approves (rare).
+minor (deferred): desktop _STOP Italian words not re-verified in fix wave (added in Task 2 per ledger).
+Plan 3: COMPLETE (81fa723..8226b34).
