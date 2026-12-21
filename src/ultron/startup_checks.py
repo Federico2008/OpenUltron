@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import time
 import traceback
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -423,3 +423,151 @@ def _open_keys(popen, keys_path: Path | None) -> CheckResult:
     r.status = "ok"
     r.why = "File delle chiavi aperto"
     return r
+
+
+# -- runner ------------------------------------------------------------------------
+
+
+@dataclass
+class Context:
+    keys_path: Path
+    env: dict[str, str]
+    http: Any = httpx
+    pick: Callable[[str], int | None] | None = None
+
+
+def _check_python(ctx: Context) -> CheckResult:
+    return check_python()
+
+
+def _check_keys(ctx: Context) -> CheckResult:
+    return check_keys(ctx.keys_path)
+
+
+def _check_provider(ctx: Context) -> CheckResult:
+    return check_provider(ctx.env, ctx.http)
+
+
+def _check_ollama(ctx: Context) -> CheckResult:
+    return check_ollama(ctx.env)
+
+
+def _check_stale(ctx: Context) -> CheckResult:
+    return check_stale()
+
+
+def _check_mic(ctx: Context) -> CheckResult:
+    pick = ctx.pick
+    if pick is None:
+        try:
+            from ultron.ultron_desktop import pick_mic as pick
+        except Exception as e:
+            return CheckResult(
+                "mic",
+                "Microfono",
+                "warn",
+                why="Non riesco a controllare il microfono",
+                todo="Controlla l'installazione di Python e dipendenze",
+                detail=f"Import ultron.ultron_desktop fallito: {type(e).__name__}: {e}",
+            )
+    wanted = ctx.env.get("ULTRON_MIC", "").strip()
+    return check_mic(lambda _: pick(wanted))
+
+
+PRE_CHECKS: list[Callable[[Context], CheckResult]] = [
+    _check_python,
+    _check_keys,
+    _check_provider,
+    _check_ollama,
+    _check_stale,
+    _check_mic,
+]
+
+_TITLES = {
+    "python": "Python e dipendenze",
+    "keys": "File delle chiavi",
+    "provider": "Chiave del provider valida",
+    "ollama": "Ollama e modello locale",
+    "stale": "Copia di Ultron in esecuzione",
+    "server": "Server di Ultron",
+    "hud": "Interfaccia (HUD)",
+    "mic": "Microfono",
+}
+
+
+def run_checks(
+    ctx: Context,
+    on_update: Callable[[CheckResult], None],
+    extra: Sequence[Callable[[Context], CheckResult]] = (),
+) -> list[CheckResult]:
+    results: list[CheckResult] = []
+    for check in [*PRE_CHECKS, *extra]:
+        name = getattr(check, "__name__", "check")
+        key = name.removeprefix("_check_") if name.startswith("_check_") else name
+        title = _TITLES.get(key, "Controllo")
+        on_update(CheckResult(key, title, "running"))
+        try:
+            result = check(ctx)
+        except Exception:
+            result = CheckResult(
+                key,
+                title,
+                "fail",
+                why="Il controllo si è interrotto per un errore imprevisto",
+                todo="Premi Copia errore e mandalo a chi mantiene Ultron",
+                detail=traceback.format_exc(),
+            )
+        on_update(result)
+        results.append(result)
+    return results
+
+
+def wait_service(
+    key: str,
+    title: str,
+    probe: Callable[[], bool],
+    timeout_s: float,
+    on_update: Callable[[CheckResult], None],
+    log_tail: Callable[[], str],
+    sleep=time.sleep,
+    now=time.time,
+) -> CheckResult:
+    on_update(CheckResult(key, title, "running"))
+    deadline = now() + timeout_s
+    while True:
+        try:
+            up = bool(probe())
+        except Exception:
+            up = False
+        if up:
+            result = CheckResult(key, title, "ok")
+            break
+        if now() >= deadline:
+            result = CheckResult(
+                key,
+                title,
+                "fail",
+                why=f"Non ha risposto entro {timeout_s:g} s",
+                todo="Premi Apri log per vedere cosa è successo, poi Riprova",
+                detail=log_tail(),
+            )
+            break
+        sleep(1)
+    on_update(result)
+    return result
+
+
+def tail(path: Path, lines: int = 15) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def overall(results: Sequence[CheckResult]) -> Literal["ok", "warn", "fail"]:
+    if any(r.status == "fail" and r.key in BLOCKING for r in results):
+        return "fail"
+    if any(r.status in ("warn", "fail") for r in results):
+        return "warn"
+    return "ok"

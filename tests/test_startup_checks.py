@@ -10,16 +10,24 @@ import httpx
 import psutil
 import pytest
 
+from ultron import startup_checks as sc
 from ultron.startup_checks import (
     BLOCKING,
+    PRE_CHECKS,
+    CheckResult,
+    Context,
     check_keys,
     check_mic,
     check_ollama,
     check_provider,
     check_python,
     check_stale,
+    overall,
     read_keys,
     repair,
+    run_checks,
+    tail,
+    wait_service,
 )
 
 FAKE_PROVIDERS = {
@@ -388,3 +396,146 @@ def test_repair_open_keys_never_touches_existing_file(tmp_path):
 
 def test_repair_unknown_fix_is_fail_result():
     assert repair("nope", {}, lambda _: None).status == "fail"
+
+
+# -- run_checks / wait_service / tail / overall ------------------------------------
+
+
+def ctx_with_fakes(tmp_path, monkeypatch):
+    keys = tmp_path / "cloud-keys.env"
+    keys.write_text("ULTRON_PROVIDER=gemini\nGEMINI_API_KEY=k\n", encoding="utf-8")
+
+    def _check_python(ctx):
+        return CheckResult("python", "Python e dipendenze", "ok")
+
+    def _check_ollama(ctx):
+        return CheckResult("ollama", "Ollama e modello locale", "ok")
+
+    def _check_stale(ctx):
+        return CheckResult("stale", "Copia di Ultron in esecuzione", "ok")
+
+    monkeypatch.setattr(
+        sc,
+        "PRE_CHECKS",
+        [
+            _check_python,
+            sc._check_keys,
+            sc._check_provider,
+            _check_ollama,
+            _check_stale,
+            sc._check_mic,
+        ],
+    )
+    return Context(keys, read_keys(keys), FakeHttp(), pick=lambda wanted: 3)
+
+
+def test_pre_checks_order():
+    assert [f.__name__ for f in PRE_CHECKS] == [
+        "_check_python",
+        "_check_keys",
+        "_check_provider",
+        "_check_ollama",
+        "_check_stale",
+        "_check_mic",
+    ]
+
+
+def test_run_checks_reports_running_then_final_for_each(tmp_path, monkeypatch):
+    seen = []
+    ctx = ctx_with_fakes(tmp_path, monkeypatch)
+    out = run_checks(ctx, seen.append)
+    assert seen[0].key == "python" and seen[0].status == "running"
+    assert {r.key for r in seen if r.status != "running"} >= {
+        "python",
+        "keys",
+        "provider",
+        "ollama",
+        "stale",
+        "mic",
+    }
+    assert [r.key for r in out] == [
+        "python",
+        "keys",
+        "provider",
+        "ollama",
+        "stale",
+        "mic",
+    ]
+    assert all(r.status == "ok" for r in out)
+
+
+def test_crashing_check_becomes_fail_not_exception(tmp_path, monkeypatch):
+    def boom(ctx):
+        raise RuntimeError("kaputt")
+
+    seen = []
+    out = run_checks(ctx_with_fakes(tmp_path, monkeypatch), seen.append, extra=[boom])
+    assert out[-1].status == "fail" and "kaputt" in out[-1].detail
+    assert out[-1].key == "boom" and out[-1].title == "Controllo"
+    assert seen[-2].status == "running" and seen[-2].key == "boom"
+
+
+def test_mic_import_error_is_warning_not_exception(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ultron.ultron_desktop", None)
+    r = sc._check_mic(Context(None, {}, FakeHttp()))
+    assert r.key == "mic" and r.title == "Microfono" and r.status == "warn"
+    assert r.detail
+
+
+def test_mic_uses_wanted_name_from_env():
+    got = []
+    ctx = Context(
+        None, {"ULTRON_MIC": "Yeti"}, FakeHttp(), pick=lambda w: got.append(w) or 1
+    )
+    assert sc._check_mic(ctx).status == "ok" and got == ["Yeti"]
+
+
+def test_wait_service_timeout_shows_log_tail():
+    t = iter(range(0, 1000, 10))
+    seen = []
+    r = wait_service(
+        "server",
+        "Server di Ultron",
+        lambda: False,
+        90,
+        seen.append,
+        lambda: "ERR line",
+        sleep=lambda _: None,
+        now=lambda: next(t),
+    )
+    assert r.status == "fail" and "ERR line" in r.detail and "90" in r.why
+    assert seen[0].status == "running"
+
+
+def test_wait_service_ok_when_probe_succeeds():
+    answers = iter([False, False, True])
+    seen = []
+    r = wait_service(
+        "hud",
+        "Interfaccia (HUD)",
+        lambda: next(answers),
+        90,
+        seen.append,
+        lambda: "",
+        sleep=lambda _: None,
+        now=lambda: 0,
+    )
+    assert r.status == "ok" and r.key == "hud"
+    assert [x.status for x in seen] == ["running", "ok"]
+
+
+def test_tail(tmp_path):
+    f = tmp_path / "a.log"
+    f.write_bytes(b"\n".join(b"l%d" % i for i in range(30)) + b"\xff")
+    out = tail(f, 3)
+    assert out.splitlines()[:2] == ["l28", "l29"] or "l29" in out
+    assert len(out.splitlines()) == 3
+    assert tail(tmp_path / "missing.log") == ""
+
+
+def test_overall():
+    assert overall([CheckResult("mic", "Microfono", "warn")]) == "warn"
+    assert overall([CheckResult("server", "Server di Ultron", "fail")]) == "fail"
+    assert overall([CheckResult("provider", "x", "fail")]) == "warn"
+    assert overall([CheckResult("python", "x", "ok")]) == "ok"
+    assert overall([]) == "ok"
