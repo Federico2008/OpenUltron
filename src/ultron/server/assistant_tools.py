@@ -302,7 +302,7 @@ def _telegram(text: str) -> None:
         try:
             httpx.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat, "text": text},
+                json={"chat_id": chat, "text": lang.fill_name(text)},
                 timeout=15,
             )
         except Exception as exc:  # never log the URL: it contains the token

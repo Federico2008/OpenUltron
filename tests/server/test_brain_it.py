@@ -708,3 +708,18 @@ def test_failed_approved_action_is_italian(it, monkeypatch):
     draft = {"kind": "pc", "mod": "m", "action": "x", "args": {}, "say": "x"}
     out = ultron_brain._approved("c", draft, "sì")
     assert out == "Non ha funzionato: accesso negato"
+
+
+def test_telegram_brief_gets_name_filled_locally(it, monkeypatch, tmp_path):
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    (tmp_path / "config.toml").write_text(
+        '[channel.telegram]\nallowed_chat_ids = "42"\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(assistant_tools, "get_config_dir", lambda: tmp_path)
+    sent = []
+    monkeypatch.setattr(
+        assistant_tools.httpx, "post", lambda url, json=None, **k: sent.append(json)
+    )
+    assistant_tools._telegram("☀️ Buongiorno NOMEUTENTE, oggi piove.")
+    assert sent == [{"chat_id": "42", "text": "☀️ Buongiorno Federico, oggi piove."}]
