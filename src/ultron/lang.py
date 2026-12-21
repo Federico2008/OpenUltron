@@ -29,6 +29,20 @@ _PHRASES: dict[str, dict[str, str]] = {
         "creata dal tuo creatore.",
         "en": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
     },
+    "desktop_system": {
+        "it": "Sei Ultron, l'assistente personale dell'utente, creato dal tuo creatore. "
+        "Non usare titoli o appellativi per l'utente. "
+        "Il tuo modo di fare è calmo, sicuro, preciso e un po' drammatico, ma sempre leale e utile. "
+        "Parli ad alta voce: rispondi in una-tre frasi brevi, senza elenchi né markdown. "
+        "Rispondi sempre in italiano.",
+        "en": "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
+        "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
+        "You are speaking out loud: answer in one to three short sentences, no lists or markdown.",
+    },
+    "brain_down": {
+        "it": f"Scusa {PLACEHOLDER}, non riesco a raggiungere il mio cervello.",
+        "en": "Sorry sir, I can't reach my brain right now.",
+    },
     "action_disabled": {
         "it": "Quell'azione è disattivata.",
         "en": "That action is disabled.",
@@ -333,18 +347,20 @@ def strip_name(text: str) -> str:
 
 
 def _fill(text: str, name: str) -> str:
+    # The placeholder is matched case-insensitively: a model may echo "Nomeutente".
     if name:
-        return text.replace(PLACEHOLDER, name)
+        return re.sub(PLACEHOLDER, lambda _m: name, text, flags=re.I)
     ph = rf"{PLACEHOLDER}\b"
+    flags = re.I
     # Leading placeholder: drop it with a following comma, capitalise the rest.
-    m = re.match(rf"{ph}[ \t]*,?[ \t]*", text)
+    m = re.match(rf"{ph}[ \t]*,?[ \t]*", text, flags)
     if m:
         text = text[m.end() :]
         return text[:1].upper() + text[1:]
     # Mid-text: drop it with the preceding ", " or " ".
-    text = re.sub(rf"(?:[ \t]*,[ \t]+|[ \t]+){ph}", "", text)
+    text = re.sub(rf"(?:[ \t]*,[ \t]+|[ \t]+){ph}", "", text, flags=flags)
     # Any other occurrence (e.g. start of a later line).
-    return re.sub(rf"{ph}[ \t]*,?[ \t]*", "", text)
+    return re.sub(rf"{ph}[ \t]*,?[ \t]*", "", text, flags=flags)
 
 
 def now_text(dt: datetime) -> str:

@@ -115,3 +115,15 @@ def test_fill_name_capitalisation_and_boundary(monkeypatch):
     assert lang.fill_name("ciao NOMEUTENTE?") == "ciao?"
     assert lang.fill_name("NOMEUTENTEX resta") == "NOMEUTENTEX resta"
     assert lang.fill_name("Riga\nNOMEUTENTE, dimmi") == "Riga\ndimmi"
+
+
+def test_placeholder_is_case_insensitive(monkeypatch):
+    from ultron import lang
+
+    monkeypatch.setenv("ULTRON_LANGUAGE", "it")
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    assert lang.fill_name("Certo, Nomeutente.") == "Certo, Federico."
+    assert lang.fill_name("Certo, nomeutente.") == "Certo, Federico."
+    monkeypatch.setenv("ULTRON_CREATOR", "")
+    assert lang.fill_name("Sì, Nomeutente?") == "Sì?"
+    assert lang.strip_name("Certo, nomeutente.") == "Certo."

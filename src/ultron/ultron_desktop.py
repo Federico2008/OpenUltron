@@ -65,7 +65,7 @@ _DEFAULTS = {
 }
 _HALLUCINATION = re.compile(
     r"^\W*(thank you|thanks for watching|you|bye|\.+|okay"
-    r"|sottotitoli\b.*|grazie per (la visione|aver guardato)|grazie a tutti)\W*$",
+    r"|sottotitoli (creati|a cura|e revisione)\b.*|grazie per (la visione|aver guardato)|grazie a tutti)\W*$",
     re.I,
 )
 _STOP = re.compile(
@@ -462,11 +462,9 @@ def _persona(text: str) -> str:
 
 
 class Brain:
-    SYSTEM = (
-        "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
-        "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
-        "You are speaking out loud: answer in one to three short sentences, no lists or markdown."
-    )
+    @staticmethod
+    def system_prompt() -> str:
+        return lang.t("desktop_system")
 
     def __init__(self, mouth: Mouth):
         self.mouth = mouth
@@ -475,7 +473,7 @@ class Brain:
     def ask(self, text: str, on_text=None) -> str:
         self.history.append({"role": "user", "content": text})
         messages = [
-            {"role": "system", "content": self.SYSTEM},
+            {"role": "system", "content": self.system_prompt()},
             {"role": "user", "content": "Who are you, and are you made by NVIDIA?"},
             {
                 "role": "assistant",
@@ -503,7 +501,7 @@ class Brain:
                         pending = pending[m.end() :]
         except Exception as exc:
             log.warning("Brain request failed: %s", exc)
-            full = full or "Sorry sir, I can't reach my brain right now."
+            full = full or lang.t("brain_down")
             pending = pending or full
         if gen == self.mouth.gen:
             self.mouth.say(_persona(pending))
@@ -566,7 +564,14 @@ class Ears:
 
         # No ready-made offline "Ultron" detector exists, so a tiny Whisper model checks the
         # first moment of every burst of speech (~0.3 s on an idle CPU), then base.en hears the rest.
-        cfg, threads = stt_fast.stt_config(), stt_fast.cpu_threads()
+        cfg = stt_fast.stt_config()
+        if lang.current() != "it":  # English: exactly as before the Italian work
+            wake = WhisperModel(
+                cfg.wake_model, device="cpu", compute_type="int8", cpu_threads=2
+            )
+            stt = WhisperModel(cfg.stt_model, device="cpu", compute_type="int8")
+            return wake, stt
+        threads = stt_fast.cpu_threads()
         wake = WhisperModel(
             cfg.wake_model, device="cpu", compute_type="int8", cpu_threads=threads
         )
@@ -1202,7 +1207,7 @@ class UltronApp:
                     ):  # don't read out stale reminders
                         self.mouth.say(_persona(ev["text"]))
                         if self.icon is not None:
-                            self.icon.notify(ev["text"][:250], "Ultron")
+                            self.icon.notify(lang.fill_name(ev["text"])[:250], "Ultron")
             except Exception:
                 pass
             # the float and Pilot's pill follow quickly
