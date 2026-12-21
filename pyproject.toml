@@ -183,6 +183,7 @@ ultron-desktop = [
     "edge-tts>=7.0",
     "icalendar>=6.0",
     "recurring-ical-events>=3.0",
+    "qrcode>=7",
 ]
 media =["openai>=1.30"]
 pdf = ["pdfplumber>=0.10"]

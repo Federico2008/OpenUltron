@@ -2345,6 +2345,37 @@ def _tailnet_address() -> str | None:
         return None
 
 
+@ultron_router.get("/v1/whatsapp/status")
+def whatsapp_status(request: Request) -> dict[str, Any]:
+    _check(request)
+    _local_only(request)
+    from ultron import whatsapp_link
+
+    lk = whatsapp_link.link()
+    st = lk.status() if lk else {"state": "off", "qr": None}
+    return {"state": st["state"], "has_qr": bool(st["qr"])}
+
+
+@ultron_router.get("/v1/whatsapp/qr")
+def whatsapp_qr(request: Request) -> Response:
+    """The pairing QR as a PNG. Only from this PC."""
+    _check(request)
+    _local_only(request)
+    import io
+
+    import qrcode
+
+    from ultron import whatsapp_link
+
+    lk = whatsapp_link.link()
+    data = lk.status()["qr"] if lk else None
+    if not data:
+        raise HTTPException(status_code=404, detail="No QR")
+    buf = io.BytesIO()
+    qrcode.make(data).save(buf, format="PNG")
+    return Response(buf.getvalue(), media_type="image/png")
+
+
 @ultron_router.get("/v1/ultron/phone")
 def ultron_phone_get(request: Request) -> dict[str, Any]:
     _check(request)

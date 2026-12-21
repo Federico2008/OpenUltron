@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ultron.channels._stubs import (
     BaseChannel,
@@ -73,8 +73,12 @@ class WhatsAppBaileysChannel(BaseChannel):
         assistant_has_own_number: bool = False,
         bus: Optional[EventBus] = None,
         extra_env: Optional[Dict[str, str]] = None,
+        event_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self._extra_env = extra_env
+        # When set, every raw bridge event goes to the hook and nothing else
+        # (no handlers, no event bus): used by ultron.whatsapp_link.
+        self._event_hook = event_hook
         self._auth_dir = auth_dir
         self._assistant_name = assistant_name
         self._assistant_has_own_number = assistant_has_own_number
@@ -257,6 +261,10 @@ class WhatsAppBaileysChannel(BaseChannel):
 
     # -- internal helpers -------------------------------------------------------
 
+    def write_command(self, cmd: Dict[str, Any]) -> None:
+        """Public: write one JSON-line command to the bridge."""
+        self._write_command(cmd)
+
     def _write_command(self, cmd: Dict[str, Any]) -> None:
         """Write a JSON-line command to the bridge's stdin."""
         if self._process is None or self._process.stdin is None:
@@ -294,7 +302,14 @@ class WhatsAppBaileysChannel(BaseChannel):
 
     def _handle_bridge_event(self, event: Dict[str, Any]) -> None:
         """Dispatch a single JSON event from the bridge."""
+        if self._event_hook is not None:
+            try:
+                self._event_hook(event)
+            except Exception:
+                logger.debug("WhatsApp event hook failed", exc_info=True)
         event_type = event.get("type", "")
+        if self._event_hook is not None and event_type == "message":
+            return
 
         if event_type == "status":
             new_status = event.get("status", "")
