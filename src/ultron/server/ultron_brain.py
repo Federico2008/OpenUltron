@@ -95,14 +95,18 @@ def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
 LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 LOCAL_MODEL = os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "qwen3.5:2b")
 
-_YES = re.compile(
-    r"^\s*(yes|yeah|yep|yup|ok(ay)?|sure|send( it| now)?|go ahead|confirm(ed)?|do it|"
+_YES_WORD = (
+    r"(yes|yeah|yep|yup|ok(ay)?|sure|send( it| now)?|go ahead|confirm(ed)?|do it|"
     r"haan?|ha|ji|bhej( do|o)?|haan bhej( do)?|"
     # Italian ("si" without the accent too); "va bene" is yes, "non farlo" is no.
     r"s[iì]( s[iì])?|certo|certamente|vai|conferma|confermo|fallo|procedi|va bene|"
-    r"d'accordo|esatto|invia|manda)"
+    r"d['\u2019]accordo|esatto|invia(l[aoe])?|manda(l[aoe])?)"
+)
+_YES = re.compile(
+    # One yes word, or several in a row ("sì, vai", "sì, certo").
+    rf"^\s*{_YES_WORD}(\b[\s.!,]*{_YES_WORD})*"
     # Up to two polite words, so "yes, please, Ultron" is long enough for Voice ID.
-    r"\b[\s.!,]*((please|sir|ultron|per favore|prego|grazie)[\s.!,]*){0,2}$",
+    r"\b[\s.!,]*((please|sir|ultron|per favore|prego|grazie|pure)[\s.!,]*){0,2}$",
     re.I,
 )
 _NO = re.compile(
@@ -111,12 +115,18 @@ _NO = re.compile(
     re.I,
 )
 _YES_AND = re.compile(
-    r"^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|haan?|sì( sì)?|si(?=\s*[,.!]|\s*$)|certo|vai|va bene)"
+    r"^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|haan?|sì( sì)?|si(?=\s*[,.!]|\s*$)|certo|vai|va bene"
+    r"|procedi|fallo|conferma|confermo|d['\u2019]accordo)"
     r"\b[\s,.!]*(?P<rest>.*)$",
     re.I,
 )
 _YES_FILLER = set(
-    "the it that this please now app ultron sir and per favore ora subito e il lo la".split()
+    "the it that this please now app ultron sir and per favore ora subito e il lo la pure".split()
+)
+# Words that are themselves a yes: "sì, certo, chiudilo" restates nothing new but says yes.
+_YES_WORDS = set(
+    "si sì certo certamente vai conferma confermo fallo procedi va bene ok okay yes "
+    "sure d accordo esatto invia manda".split()
 )
 _UNSURE = set(
     "no not don dont cancel stop wait but instead keep non ma pero però anzi invece "
@@ -134,8 +144,9 @@ def _restates(said: str, question: str) -> bool:
     if raw & _UNSURE:
         return False
     words = raw - _YES_FILLER
-    if raw and not words and not raw <= {"ultron", "sir"}:
+    if raw and not words and not raw <= {"ultron", "sir"} | _YES_WORDS:
         return False  # only filler after the yes ("sì, per"): not a clear restatement
+    words -= _YES_WORDS
     asked = re.findall(r"[^\W\d_]+", question.lower())
     # Italian clitics ("chiudilo" for "chiudere"): five letters of stem are enough.
     stem = lang.current() == "it"

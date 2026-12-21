@@ -457,3 +457,81 @@ def test_query_arg_never_gets_name(it, monkeypatch):
     ultron_brain._run_tool_raw("c", "web_search", {"query": "meteo, NOMEUTENTE"})
     assert seen == {"query": "meteo"}
     assert "Federico" not in str(seen) and "NOMEUTENTE" not in str(seen)
+
+
+# -- final review: natural Italian yeses --------------------------------------------
+
+NATURAL_YES = [
+    "sì, vai", "sì, certo", "sì, fallo", "vai pure", "procedi pure",
+    "d'accordo", "d’accordo", "sì, procedi", "Sì, vai pure!", "certo, certo",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("s", NATURAL_YES)
+def test_natural_italian_yes(it, s):
+    assert ultron_brain._YES.match(s), s
+
+
+def test_certo_chiudilo_pure_restates(it):
+    assert ultron_brain._restates("certo, chiudilo pure", CLOSE_Q)
+    assert ultron_brain._restates("sì, certo, chiudilo", CLOSE_Q)
+    assert ultron_brain._restates("sì, certo", CLOSE_Q)  # yes words are not "extra"
+    assert not ultron_brain._restates("sì, per", CLOSE_Q)
+
+
+@pytest.mark.parametrize(
+    "s",
+    [
+        "sì, però...", "sì ma cambia l'oggetto", "anzi", "no", "sì, vai?",
+        "vai pure?", "d'accordo?", "sì, anzi no", "procedi pure, ma non adesso",
+    ],
+)  # fmt: skip
+def test_natural_yes_still_rejects(it, s):
+    assert not ultron_brain._YES.match(s), s
+    assert not ultron_brain._restates(s, CLOSE_Q), s
+
+
+def test_pc_draft_approved_by_natural_yes(it, monkeypatch):
+    from types import SimpleNamespace
+
+    ran = []
+    mod = SimpleNamespace(
+        __name__="m", execute=lambda a, args: ran.append(a) or "Done."
+    )
+    monkeypatch.setattr(ultron_brain, "_modules", lambda: (mod,))
+    monkeypatch.setattr(ultron_brain, "log_action", lambda *a, **k: None)
+    for said in ("sì, vai", "vai pure", "certo, chiudilo pure", "d’accordo"):
+        draft = {
+            "kind": "pc",
+            "mod": "m",
+            "action": "close",
+            "args": {},
+            "say": CLOSE_Q,
+        }
+        assert ultron_brain._approved("c", draft, said) == "Fatto.", said
+    assert len(ran) == 4
+
+
+@pytest.mark.parametrize(
+    "said", ["invia", "sì, invia", "inviala", "mandala", "mandalo", "sì, mandala"]
+)
+def test_email_draft_approved_by_natural_yes(it, monkeypatch, said):
+    sent = []
+    monkeypatch.setattr(
+        ultron_brain, "send_email", lambda to, subject, body: sent.append(to)
+    )
+    monkeypatch.setattr(ultron_brain, "log_action", lambda *a, **k: None)
+    mail = {"to": "a@b.it", "subject": "s", "body": "b"}
+    assert "inviata" in ultron_brain._approved("c", mail, said)
+    assert sent == ["a@b.it"]
+
+
+@pytest.mark.parametrize("said", ["sì, però cambia l'oggetto", "anzi", "invia?"])
+def test_email_draft_not_approved(it, monkeypatch, said):
+    monkeypatch.setattr(
+        ultron_brain,
+        "send_email",
+        lambda *a: (_ for _ in ()).throw(AssertionError("must not send")),
+    )
+    mail = {"to": "a@b.it", "subject": "s", "body": "b"}
+    assert ultron_brain._approved("c", mail, said) is None
