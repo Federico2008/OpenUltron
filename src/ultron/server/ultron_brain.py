@@ -983,7 +983,7 @@ _TEXT_CALL_START = re.compile(r"<(tool_call|function=)")
 _FILLER = re.compile(
     r"^\W*((hey|ok|okay|ehm|allora|ultron)\W+)*"
     r"((please|can you|could you|per favore|per piacere)\W+)?"
-    r"|(\W*(please|per favore|per piacere|grazie|ultron|sir))*\W*$",
+    r"|(\W*(please|per favore|per piacere|grazie|ehm|ultron|sir))*\W*$",
     re.I,
 )
 _N = r"(\d{1,3})\s*(%|percent)?"

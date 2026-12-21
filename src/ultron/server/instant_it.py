@@ -92,16 +92,6 @@ def _open_app(m: re.Match[str]) -> tuple[str, dict[str, Any]]:
     return ("open_app", {"name": _APPS.get(key, key)})
 
 
-def _sentinel(m: re.Match[str]) -> tuple[str, dict[str, Any]]:
-    off = re.search(
-        r"\b(esci|uscire|chiudi|ferma|fermati|spegni|disattiva|nascondi|torna|tornare"
-        r"|ritorna|basta|lascia|abbandona|sfera)\b",
-        m[0],
-        re.I,
-    )
-    return ("sentinel_mode", {"on": not off})
-
-
 def _status(m: re.Match[str]) -> tuple[str, dict[str, Any]] | None:
     from ultron.server import self_dev
 
@@ -177,9 +167,19 @@ def patterns(b: ModuleType) -> list[Rule]:
             lambda m: ("self_dev", {"action": "syscheck"}),
         ),
         rule(  # "a che punto siamo?", "il test è finito?", "mostrami il rapporto"
-            r"(?!.*\b(esegui|avvia|inizia|lancia|comincia)\b)"
-            r"(?=.*\b(stato|avanzamento|progresso|rapporto|report|a\s+che\s+punto|finito|finita"
-            r"|terminato|risultat[oi]|percentuale)\b).{3,150}",
+            r"a\s+che\s+punto\s+(?:sei|siamo|[eè]\s+(?:il\s+lavoro|l"
+            + _A
+            + r"aggiornamento|il\s+test))"
+            r"|(?:qual\s+[eè]\s+)?lo\s+stato\s+(?:del\s+lavoro|dell"
+            + _A
+            + r"aggiornamento"
+            r"|di\s+self.?dev|del\s+test|dei\s+test)"
+            r"|come\s+va\s+(?:il\s+lavoro|l" + _A + r"aggiornamento)"
+            r"|(?:il\s+)?test\s+[eè]\s+(?:finito|terminato)"
+            r"|(?:qual\s+[eè]\s+)?l" + _A + r"avanzamento(?:\s+del\s+(?:lavoro|test))?"
+            r"|(?:mostra\w*|apri|fammi\s+vedere)\s+(?:il\s+)?(?:rapporto|report)"
+            r"(?:\s+del\s+(?:lavoro|test))?"
+            r"(?:\s+(?:per\s+favore|ora|adesso))?\??",
             _status,
         ),
         rule(  # "esegui un test su te stesso"
@@ -314,13 +314,22 @@ def patterns(b: ModuleType) -> list[Rule]:
             r"(?:\s+(?:adesso|ora|in\s+questo\s+momento))?",
             lambda m: ("read_screen", {"question": "Che cosa c'è su questo schermo?"}),
         ),
-        rule(  # Any short request naming the humanoid look; questions about it go to the model.
-            r"(?!.*\b(cosa|perch[eé]|come|chi|quando|spiega|parlami|raccontami|cos"
-            + _A
-            + r"è|è)\b)"
-            r"(?=.*\b(sentinella|umanoide|ologramma|olografic[oa]|sfera|avatar"
-            r"|(?:forma|versione|modalit[aà])\s+umana)\b).{0,70}",
-            _sentinel,
+        rule(  # explicit whole-sentence forms only ("la sfera di cristallo" is not a command)
+            r"(?:esci|uscire|chiudi|disattiva|spegni|ferma|termina)\s+(?:dalla\s+|la\s+)?"
+            r"modalit[aà]\s+(?:umanoide|avatar|sentinella|ologramma)"
+            r"|(?:disattiva|nascondi|chiudi)\s+l" + _A + r"(?:avatar|ologramma)"
+            r"|torna\s+(?:alla|in|a)\s+(?:sfera|modalit[aà]\s+sfera)|torna\s+normale"
+            r"|(?:rimetti|rimettimi)\s+la\s+sfera",
+            lambda m: ("sentinel_mode", {"on": False}),
+        ),
+        rule(
+            r"(?:(?:attiva|avvia|apri|passa\s+(?:a|alla|in)|vai\s+(?:in|alla)"
+            r"|entra\s+(?:in|nella)|metti(?:ti)?\s+in)\s+)?(?:la\s+)?modalit[aà]\s+"
+            r"(?:umanoide|avatar|sentinella|ologramma)"
+            r"|(?:mostra|mostrami|attiva)\s+l" + _A + r"(?:avatar|ologramma)"
+            r"|(?:(?:passa|cambia)\s+(?:a|alla|in)\s+)?(?:la\s+)?(?:forma|versione)\s+"
+            r"(?:umanoide|umana)",
+            lambda m: ("sentinel_mode", {"on": True}),
         ),
         rule(
             r"(?:apri|avvia|lancia|esegui)\s+"

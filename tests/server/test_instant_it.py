@@ -135,6 +135,7 @@ TABLE = [
     ("passa alla modalità umanoide", ("sentinel_mode", {"on": True})),
     ("esci dalla modalità umanoide", ("sentinel_mode", {"on": False})),
     ("torna alla sfera", ("sentinel_mode", {"on": False})),
+    ("forma umanoide", ("sentinel_mode", {"on": True})),
     ("impara la mia voce", "helper:_voice_setup()"),
     ("dimentica la mia voce", "helper:_forget_voice()"),
     ("riavviati", "helper:_restart()"),
@@ -232,6 +233,49 @@ def test_fillers(it, stubs, said, expected):
 def test_cloud_sentence_is_not_instant(it, stubs, said):
     assert ultron_brain._instant("t", said) is None
     assert stubs == []
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "la sfera di cristallo", "metti la sfera blu", "compra una sfera",
+        "apri la sfera", "l'avatar di Marco", "una sfera di vetro",
+        "che cos'è la modalità umanoide?", "raccontami dell'umanoide",
+        "mostra l'avatar di Marco",
+    ],
+)  # fmt: skip
+def test_humanoid_needs_an_explicit_form(it, stubs, said):
+    assert ultron_brain._instant("t", said) is None
+    assert stubs == []
+
+
+@pytest.mark.parametrize(
+    "said,on",
+    [
+        ("forma umanoide", True), ("mostra l'avatar", True), ("modalità avatar", True),
+        ("vai in modalità umanoide", True), ("torna normale", False),
+        ("torna in sfera", False), ("disattiva la modalità avatar", False),
+    ],
+)  # fmt: skip
+def test_humanoid_explicit_forms(it, stubs, said, on):
+    assert route_of(stubs, said) == ("sentinel_mode", {"on": on})
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "lo stato del tempo", "il risultato della partita", "com'è lo stato delle strade",
+        "qual è la percentuale di IVA", "il rapporto tra due numeri",
+        "il test di ieri è finito bene?",
+    ],
+)  # fmt: skip
+def test_status_needs_an_explicit_form(it, stubs, said):
+    assert ultron_brain._instant("t", said) is None
+    assert stubs == []
+
+
+def test_trailing_ehm_is_a_filler(it, stubs):
+    assert route_of(stubs, "alza il volume, ehm") == VOL
 
 
 def test_questions_about_the_humanoid_go_to_the_model(it, stubs):
