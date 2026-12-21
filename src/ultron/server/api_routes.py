@@ -1047,7 +1047,10 @@ async def transcribe_speech(request: Request):
             )
         chunks.append(chunk)
     audio_bytes = b"".join(chunks)
-    language = form.get("language")
+    from ultron import lang
+
+    # English keeps auto-detect (Hindi users); only Italian pins the language.
+    language = form.get("language") or ("it" if lang.current() == "it" else None)
 
     from ultron import voice_id
 
@@ -1087,6 +1090,8 @@ async def transcribe_speech(request: Request):
 @speech_router.get("/health")
 async def speech_health(request: Request):
     """Check if a speech backend is available."""
+    from ultron import lang
+
     backend = getattr(request.app.state, "speech_backend", None)
     if backend is None:
         return {"available": False, "reason": "No speech backend configured"}
@@ -1106,6 +1111,7 @@ async def speech_health(request: Request):
     return {
         "available": available,
         "backend": backend.backend_id,
+        "language": lang.current(),
         **({"reason": reason} if reason else {}),
     }
 
