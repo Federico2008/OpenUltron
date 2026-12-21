@@ -26,6 +26,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -601,6 +602,32 @@ def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return r.json()["choices"][0]["message"]
 
 
+def _cloud_limit(exc: BaseException) -> None:
+    """The cloud said "no credit / too many requests" and the local model steps in:
+    tell the user, once a day. Sent from a thread (Telegram can block) and never
+    allowed to break the answer."""
+    try:
+        if not (
+            isinstance(exc, httpx.HTTPStatusError)
+            and exc.response.status_code in (402, 429)
+        ):
+            return
+        from ultron import notify
+        from ultron.startup_checks import _DISPLAY
+
+        name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
+        label = (
+            _DISPLAY.get(name, name.capitalize()) if name in PROVIDERS else "OmniRoute"
+        )
+        notify.background(
+            "brain",
+            f"☁️ Limite di {label} raggiunto: uso il modello locale.",
+            key=f"brain:{datetime.now():%Y-%m-%d}",
+        )
+    except Exception as e:
+        logger.warning("Cloud limit notice failed: %s", type(e).__name__)
+
+
 def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
     """One non-streamed completion: cloud combo first, local model as backup."""
     url, headers, model = _endpoint(CLOUD_MODEL)
@@ -624,6 +651,7 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
         logger.warning(
             "Cloud brain failed (%s); using local %s without tools", exc, LOCAL_MODEL
         )
+        _cloud_limit(exc)
         return _local(messages)
 
 
@@ -710,6 +738,7 @@ def _chat_stream(  # -> Generator[str, None, dict]
             exc,
             LOCAL_MODEL,
         )
+        _cloud_limit(exc)
         msg = _local(messages)
         if msg.get("content"):
             yield msg["content"]
@@ -2336,6 +2365,30 @@ def ultron_owner_del(request: Request) -> dict[str, bool]:
     return {"locked": False}
 
 
+@ultron_router.post("/v1/ultron/notify")
+async def ultron_notify(request: Request) -> dict[str, bool]:
+    """Send a message to the user's own channels (the startup checklist uses it).
+    The body is read after the guards, so a foreign caller learns nothing."""
+    _check(request, json_body=True)
+    _local_only(request)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    text = body.get("text") if isinstance(body, dict) else None
+    key = body.get("key") if isinstance(body, dict) else None
+    if not isinstance(text, str) or (key is not None and not isinstance(key, str)):
+        raise HTTPException(status_code=400, detail="Testo o chiave non validi")
+    text, key = text.strip(), (key or "").strip() or None
+    if not text or len(text) > 1000 or (key and len(key) > 200):
+        raise HTTPException(status_code=400, detail="Testo o chiave non validi")
+    from ultron import notify
+
+    return {
+        "sent": bool(await run_in_threadpool(notify.notify, "ultron", text, key=key))
+    }
+
+
 def _local_only(request: Request) -> None:
     from ultron import phone_link
 
@@ -2368,6 +2421,25 @@ def whatsapp_status(request: Request) -> dict[str, Any]:
     lk = whatsapp_link.link()
     st = lk.status() if lk else {"state": "off", "qr": None}
     return {"state": st["state"], "has_qr": bool(st["qr"])}
+
+
+@ultron_router.post("/v1/whatsapp/relink")
+def whatsapp_relink(request: Request) -> dict[str, str]:
+    """Prepare a new pairing (QR) after an error. Only from this PC."""
+    _check(request, json_body=True)
+    _local_only(request)
+    from ultron import whatsapp_link
+
+    lk = whatsapp_link.link()
+    state = lk.relink() if lk else "off"
+    if state == "started":
+        state = lk.status()["state"]
+    if state == "off":
+        raise HTTPException(
+            status_code=409,
+            detail="WhatsApp è spento: attivalo con ULTRON_WHATSAPP=on e riavvia Ultron.",
+        )
+    return {"state": state}
 
 
 @ultron_router.get("/v1/whatsapp/qr")

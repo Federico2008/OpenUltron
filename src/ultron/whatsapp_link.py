@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import queue
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -101,6 +102,8 @@ class Link:
         self._backlog: list[float] = []
         self._backlog_last = 0.0
         self._notice_sent = False  # one "Ero spento" per reconnect
+        self._gen = 0  # one per bridge: late events of an old one are ignored
+        self._logged_out = False  # the last error was a logout (session is dead)
 
     # -- persistence ------------------------------------------------------------
 
@@ -147,12 +150,15 @@ class Link:
         threading.Thread(target=self._worker_loop, daemon=True).start()
         threading.Thread(target=self._voice_loop, daemon=True).start()
 
-    def _fail(self) -> None:
+    def _fail(self, gen: int | None = None) -> None:
         with self._lock:
+            if gen is not None and gen != self._gen:
+                return  # an old bridge failing must not touch the new one
             self._connected = False
             self._state = "error"
 
-    def _start_sync(self) -> None:
+    def _start_sync(self, gen: int | None = None) -> None:
+        gen = self._gen if gen is None else gen
         try:
             env = {"ULTRON_SELF_CHAT": "1"}
             if self._target != "self":
@@ -161,17 +167,59 @@ class Link:
             channel = self._factory(
                 auth_dir=str(self._dir / "auth"),
                 extra_env=env,
-                event_hook=self.on_event,
+                event_hook=lambda ev, g=gen: self._on_event_gen(g, ev),
             )
             with self._lock:
+                if gen != self._gen:
+                    return
                 self._channel = channel
             channel.connect()
             st = getattr(channel, "status", None)
             if callable(st) and str(getattr(st(), "value", st())) == "error":
-                self._fail()
+                self._fail(gen)
         except Exception as exc:
             logger.warning("WhatsApp bridge start failed: %s", type(exc).__name__)
-            self._fail()
+            self._fail(gen)
+
+    def relink(self) -> str:
+        """Start a fresh bridge after an error, without blocking the caller.
+
+        Returns "started", or the current state when there is nothing to do
+        ("off" if WhatsApp never started). The saved session (`auth/`) is deleted
+        only when the error was a logout: a passing network failure must never
+        force a new pairing. A second call while one is running does nothing.
+        """
+        with self._lock:
+            if self._state != "error":
+                return self._state
+            old, self._channel = self._channel, None
+            logged_out, self._logged_out = self._logged_out, False
+            self._gen += 1
+            gen = self._gen
+            self._state, self._qr, self._connected = "connecting", None, False
+        if self._threaded:
+            threading.Thread(
+                target=self._restart, args=(old, gen, logged_out), daemon=True
+            ).start()
+        else:
+            self._restart(old, gen, logged_out)
+        return "started"
+
+    def _restart(self, old: Any, gen: int, logged_out: bool) -> None:
+        if old is not None:
+            try:
+                old.disconnect()
+            except Exception as exc:
+                logger.warning("Old bridge stop failed: %s", type(exc).__name__)
+        if logged_out:
+            try:
+                shutil.rmtree(self._dir / "auth", ignore_errors=True)
+            except OSError as exc:
+                logger.warning("Session delete failed: %s", type(exc).__name__)
+        with self._lock:
+            if gen != self._gen:
+                return
+        self._start_sync(gen)
 
     def status(self) -> dict:
         with self._lock:
@@ -237,7 +285,13 @@ class Link:
     # -- events from the bridge ---------------------------------------------------
 
     def on_event(self, event: dict) -> None:
+        self._on_event_gen(None, event)
+
+    def _on_event_gen(self, gen: int | None, event: dict) -> None:
+        """``gen``: the bridge that sent it (None: the current one)."""
         try:
+            if gen is not None and gen != self._gen:
+                return
             self._on_event(event)
         except Exception as exc:
             logger.warning("WhatsApp event failed: %s", type(exc).__name__)
@@ -248,6 +302,7 @@ class Link:
             if event.get("status") == "connected":
                 with self._lock:
                     self._connected = True
+                    self._logged_out = False
                     self._notice_sent = False
                     self._state = "connected"
                     self._qr = None
@@ -269,6 +324,9 @@ class Link:
             # Only a logout or a connection failure is fatal; a too-big voice
             # note or one failed send is not.
             if "logged out" in msg or "connection" in msg:
+                if "logged out" in msg:
+                    with self._lock:
+                        self._logged_out = True
                 self._fail()
                 logger.warning("WhatsApp bridge error (fatal)")
             else:

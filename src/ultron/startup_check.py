@@ -7,6 +7,8 @@ Layout: pure helpers first (tested), then the tkinter window, then main().
 
 from __future__ import annotations
 
+import datetime
+import hashlib
 import importlib
 import logging
 import os
@@ -176,6 +178,55 @@ def post_repair_row(original, res):
     return res
 
 
+SUMMARY_MAX = 1000  # the server refuses longer messages
+
+
+def build_summary(results, env: dict[str, str], today) -> tuple[str, str] | None:  # noqa: ANN001
+    """(text, dedup key) for the "Ultron started with problems" message, or None.
+
+    One line per warn/fail row (the WhatsApp row is left out: the message goes
+    there). Secret values are scrubbed. The key is the day plus a hash of the
+    lines, so the same warning is not sent at every start of the day.
+    """
+    lines = [
+        f"• {r.title}: {r.why or r.status}"
+        for r in results
+        if r.key != "whatsapp" and r.status in ("warn", "fail")
+    ]
+    if not lines:
+        return None
+    body = scrub("\n".join(lines), env)
+    digest = hashlib.sha1(body.encode("utf-8")).hexdigest()[:10]
+    text = ("⚠️ Ultron è partito con dei problemi:\n" + body)[:SUMMARY_MAX]
+    return text, f"startup:{today:%Y-%m-%d}:{digest}"
+
+
+def post_summary(sc, ctx, results, today=datetime.date.today) -> bool:  # noqa: ANN001
+    """Send the summary through the local server. Runs on the worker thread, never
+    raises; a failure is logged by type only and does not touch the checklist."""
+    try:
+        if sc.overall(results) == "ok":
+            return False
+        built = build_summary(
+            results, dict(ctx.env), today() if callable(today) else today
+        )
+        if built is None:
+            return False
+        port = sc._ultron_port(ctx.http)
+        if port is None:
+            return False
+        text, key = built
+        ctx.http.post(
+            f"http://127.0.0.1:{port}/v1/ultron/notify",
+            json={"text": text, "key": key},
+            timeout=20,
+        )
+        return True
+    except Exception as exc:
+        logging.warning("Riassunto dell'avvio non inviato: %s", type(exc).__name__)
+        return False
+
+
 def run_sequence(
     sc,
     ctx,
@@ -210,6 +261,17 @@ def run_sequence(
         hud = type(server)("hud", "Interfaccia (HUD)", "pending")
         on_update(hud)
     results.append(hud)
+    if server.status == "ok":
+        # The bridge lives in the server, so WhatsApp is checked once it is up.
+        results += sc.run_checks(ctx, on_update, extra=[sc.check_whatsapp], pre=())
+        try:
+            post_summary(sc, ctx, results)
+        except Exception as exc:
+            logging.warning("Riassunto dell'avvio: %s", type(exc).__name__)
+    else:
+        wa = type(server)("whatsapp", _INITIAL_TITLES["whatsapp"], "pending")
+        on_update(wa)
+        results.append(wa)
     return results
 
 
@@ -263,7 +325,17 @@ def _fatal_window(text: str) -> None:
         logging.exception("Impossibile mostrare la finestra di errore")
 
 
-ROW_ORDER = ["python", "keys", "provider", "ollama", "stale", "server", "hud", "mic"]
+ROW_ORDER = [
+    "python",
+    "keys",
+    "provider",
+    "ollama",
+    "stale",
+    "server",
+    "hud",
+    "mic",
+    "whatsapp",
+]
 _INITIAL_TITLES = {
     "python": "Python e dipendenze",
     "keys": "File delle chiavi",
@@ -273,6 +345,7 @@ _INITIAL_TITLES = {
     "server": "Server di Ultron",
     "hud": "Interfaccia (HUD)",
     "mic": "Microfono",
+    "whatsapp": "WhatsApp",
 }
 
 

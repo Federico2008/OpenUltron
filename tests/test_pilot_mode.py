@@ -67,7 +67,10 @@ def test_runs_each_line_and_looks_again_after_open(monkeypatch):
 
 
 def test_a_risky_click_waits_for_yes(monkeypatch):
+    from ultron import notify
     from ultron.server import ultron_brain
+
+    monkeypatch.setattr(notify, "_spawn", lambda fn: None)  # no real notice
 
     ultron_brain._DRAFTS["t"] = {"kind": "pc", "say": "Say yes to click Delete."}
     calls, run_tool = _setup(

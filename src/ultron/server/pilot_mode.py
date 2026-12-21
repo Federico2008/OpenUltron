@@ -261,6 +261,25 @@ def send_remote_shot(conv: str, caption: str) -> bool:
         return False
 
 
+def notify_waiting(conv: str, question: str) -> bool:
+    """Pilot stops to ask for a yes: tell the user, unless the question already goes
+    to WhatsApp. A yes typed in WhatsApp never reaches a PC conversation, so the
+    message asks for the answer at the PC. Runs in a thread; never raises."""
+    from ultron.server import remote_guard
+
+    text = " ".join(str(question).split())[:200]
+    if remote_guard.is_remote(conv) or not text:
+        return False
+    try:
+        from ultron import notify
+
+        notify.background("pilot", f"🖱️ Pilot aspetta: {text} Rispondi dal PC.")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Pilot notice failed: %s", type(exc).__name__)
+        return False
+
+
 def _status(text: str) -> None:
     STATE.update(status=text[:60], at=time.time())
 
@@ -467,10 +486,9 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             ok = not re.match(r"I couldn't|That isn't|Nothing to", result)
             done_lines.append(f'open "{first[1]}" -> {result[:160]}')
             if result.startswith("Prepared but NOT done"):
-                yield finish(
-                    ultron_brain._announce(ultron_brain._DRAFTS[conv]),
-                    "waiting for your yes",
-                )
+                ask = ultron_brain._announce(ultron_brain._DRAFTS[conv])
+                notify_waiting(conv, ask)
+                yield finish(ask, "waiting for your yes")
                 return
             if ok and not first[2]:
                 yield finish(result, "done")
@@ -531,10 +549,9 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 acted = True
                 if result.startswith("Prepared but NOT done"):
                     linger = 8.0
-                    yield finish(
-                        ultron_brain._announce(ultron_brain._DRAFTS[conv]),
-                        "waiting for your yes",
-                    )
+                    ask = ultron_brain._announce(ultron_brain._DRAFTS[conv])
+                    notify_waiting(conv, ask)
+                    yield finish(ask, "waiting for your yes")
                     return
                 if cmd in _CHANGES:
                     opened = _opened_name(a["text"])

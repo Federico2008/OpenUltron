@@ -80,3 +80,37 @@ def notify(
                 "notify(%s) via %s failed: %s", kind, name, type(exc).__name__
             )
     return sent
+
+
+def _default_spawn(fn: Callable[[], None]) -> None:
+    threading.Thread(target=fn, name="ultron-notify", daemon=True).start()
+
+
+_DEFAULT_SPAWN = _default_spawn
+_spawn: Callable[[Callable[[], None]], None] = _default_spawn  # tests run it inline
+
+
+def background(
+    kind: str,
+    text: str,
+    key: str | None = None,
+    *,
+    due: float | None = None,
+) -> None:
+    """``notify`` from a daemon thread: Telegram can block for 15 s, and the
+    caller (an answer, Pilot) must not wait. Never raises."""
+
+    kw: dict = {"key": key}
+    if due is not None:
+        kw["due"] = due
+
+    def run() -> None:
+        try:
+            notify(kind, text, **kw)
+        except Exception as exc:
+            logger.warning("notify(%s) failed: %s", kind, type(exc).__name__)
+
+    try:
+        _spawn(run)
+    except Exception as exc:
+        logger.warning("notify(%s) not started: %s", kind, type(exc).__name__)

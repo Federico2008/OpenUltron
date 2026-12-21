@@ -22,12 +22,13 @@ class FakeChannel:
         self.hook = kw.get("event_hook")
         self.writes: list[dict] = []
         self.connect_calls = 0
+        self.disconnected = False
 
     def connect(self):
         self.connect_calls += 1
 
     def disconnect(self):
-        pass
+        self.disconnected = True
 
     def write_command(self, cmd):
         self.writes.append(cmd)
@@ -484,3 +485,350 @@ def test_reader_exit_emits_bridge_exit():
     ch._process = P()
     ch._reader_loop()
     assert {"type": "bridge_exit"} in seen
+
+
+# -- relink (Task 7) ------------------------------------------------------------------
+
+
+def _auth(tmp_path):
+    auth = tmp_path / "whatsapp" / "auth"
+    auth.mkdir(parents=True, exist_ok=True)
+    (auth / "creds.json").write_text("{}")
+    return auth
+
+
+class _Counting:
+    """Channel factory that keeps every channel it made."""
+
+    def __init__(self):
+        self.made: list[FakeChannel] = []
+
+    def __call__(self, **kw):
+        ch = FakeChannel(**kw)
+        self.made.append(ch)
+        return ch
+
+
+def _relink_env(tmp_path, threaded=False):
+    f = _Counting()
+    lk = whatsapp_link.Link(
+        f, lambda t: "", lambda p: "", home=tmp_path, threaded=threaded, target="self"
+    )
+    lk.start()
+    assert _wait(lambda: len(f.made) == 1 and f.made[0].connect_calls == 1)
+    f.made[0].hook({"type": "status", "status": "connected", "self_ids": [SELF]})
+    return lk, f
+
+
+@pytest.mark.parametrize(
+    "ev", [{"type": "qr", "data": "Q"}, {"type": "status", "status": "disconnected"}]
+)
+def test_relink_does_nothing_when_not_in_error(tmp_path, ev):
+    lk, f = _relink_env(tmp_path)
+    assert lk.relink() == "connected" and len(f.made) == 1
+    f.made[0].hook(ev)
+    state = lk.status()["state"]
+    assert lk.relink() == state and len(f.made) == 1
+    assert not f.made[0].disconnected
+
+
+def test_relink_after_passing_error_keeps_the_session(tmp_path):
+    lk, f = _relink_env(tmp_path)
+    auth = _auth(tmp_path)
+    f.made[0].hook({"type": "bridge_exit"})
+    assert lk.status()["state"] == "error"
+    assert lk.relink() == "started"
+    assert len(f.made) == 2 and f.made[0].disconnected
+    assert (auth / "creds.json").exists()
+    assert lk.status()["state"] == "connecting"
+    assert f.made[1].connect_calls == 1 and f.made[1].kw["auth_dir"] == str(auth)
+
+
+def test_relink_after_logout_deletes_only_the_session(tmp_path):
+    lk, f = _relink_env(tmp_path)
+    auth = _auth(tmp_path)
+    (tmp_path / "whatsapp" / "sent_ids.json").write_text("[]")
+    f.made[0].hook({"type": "error", "message": "Logged out from WhatsApp"})
+    f.made[0].hook({"type": "bridge_exit"})  # follows the logout: reason must stay
+    assert lk.relink() == "started"
+    assert not auth.exists()
+    assert (tmp_path / "whatsapp" / "sent_ids.json").exists()
+    # the next error is a passing one: the new session is kept
+    auth2 = _auth(tmp_path)
+    f.made[1].hook({"type": "bridge_exit"})
+    assert lk.relink() == "started" and auth2.exists()
+
+
+def test_logout_reason_clears_when_connected_again(tmp_path):
+    lk, f = _relink_env(tmp_path)
+    f.made[0].hook({"type": "error", "message": "Logged out from WhatsApp"})
+    f.made[0].hook({"type": "status", "status": "connected", "self_ids": [SELF]})
+    auth = _auth(tmp_path)
+    f.made[0].hook({"type": "bridge_exit"})
+    lk.relink()
+    assert auth.exists()
+
+
+def test_late_events_of_the_old_channel_are_ignored(tmp_path):
+    lk, f = _relink_env(tmp_path)
+    old = f.made[0]
+    old.hook({"type": "bridge_exit"})
+    lk.relink()
+    old.hook({"type": "bridge_exit"})
+    old.hook({"type": "qr", "data": "OLD"})
+    old.hook({"type": "status", "status": "connected", "self_ids": [SELF]})
+    assert lk.status() == {"state": "connecting", "qr": None}
+    f.made[1].hook({"type": "qr", "data": "NEW"})
+    assert lk.status() == {"state": "qr", "qr": "NEW"}
+
+
+def test_two_quick_relinks_start_one_bridge(tmp_path):
+    lk, f = _relink_env(tmp_path)
+    f.made[0].hook({"type": "bridge_exit"})
+    assert lk.relink() == "started"
+    assert lk.relink() == "connecting"
+    assert len(f.made) == 2
+
+
+def test_relink_does_not_block_the_request(tmp_path):
+    gate = threading.Event()
+    lk, f = _relink_env(tmp_path, threaded=True)
+
+    def slow_disconnect():
+        gate.wait(5)
+
+    f.made[0].disconnect = slow_disconnect
+    f.made[0].hook({"type": "bridge_exit"})
+    t0 = time.time()
+    assert lk.relink() == "started"
+    assert time.time() - t0 < 1
+    assert lk.status()["state"] == "connecting" and len(f.made) == 1
+    gate.set()
+    assert _wait(lambda: len(f.made) == 2)
+
+
+def test_relink_old_disconnect_failure_still_starts_new(tmp_path):
+    lk, f = _relink_env(tmp_path)
+
+    def boom():
+        raise RuntimeError("x")
+
+    f.made[0].disconnect = boom
+    f.made[0].hook({"type": "bridge_exit"})
+    assert lk.relink() == "started" and len(f.made) == 2
+
+
+def test_relink_new_bridge_failure_ends_in_error(tmp_path):
+    lk, f = _relink_env(tmp_path)
+    f.made[0].hook({"type": "bridge_exit"})
+
+    def boom(**kw):
+        raise RuntimeError("no node")
+
+    lk._factory = boom
+    lk.relink()
+    assert lk.status()["state"] == "error"
+
+
+def test_relink_when_never_started_is_off(tmp_path):
+    lk = whatsapp_link.Link(
+        _Counting(), lambda t: "", lambda p: "", home=tmp_path, threaded=False
+    )
+    assert lk.relink() == "off"
+
+
+def _client():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ultron.server import ultron_brain
+
+    app = FastAPI()
+    app.include_router(ultron_brain.ultron_router)
+    return TestClient(app)
+
+
+def test_relink_route(tmp_path, monkeypatch):
+    c = _client()
+    hdr = {"host": "localhost"}
+    monkeypatch.setattr(whatsapp_link, "_link", None)
+    r = c.post("/v1/whatsapp/relink", json={}, headers=hdr)
+    assert r.status_code == 409 and "WhatsApp" in r.json()["detail"]
+    lk, f = _relink_env(tmp_path)
+    monkeypatch.setattr(whatsapp_link, "_link", lk)
+    assert c.post("/v1/whatsapp/relink", json={}, headers=hdr).json() == {
+        "state": "connected"
+    }
+    f.made[0].hook({"type": "bridge_exit"})
+    assert c.post("/v1/whatsapp/relink", json={}, headers=hdr).json() == {
+        "state": "connecting"
+    }
+    assert len(f.made) == 2
+    # off this PC, relayed, or not JSON-less POST from elsewhere
+    assert (
+        c.post(
+            "/v1/whatsapp/relink", json={}, headers={"host": "evil.example"}
+        ).status_code
+        == 403
+    )
+    r = c.post(
+        "/v1/whatsapp/relink", json={}, headers={**hdr, "x-forwarded-for": "100.64.0.7"}
+    )
+    assert r.status_code == 403
+    assert c.post("/v1/whatsapp/relink", headers=hdr).status_code == 415
+
+
+# -- QR window: what to show (pure, no tkinter) ------------------------------
+
+
+def _png(width):
+    import struct
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + struct.pack(">II", width, width)
+    )
+
+
+def test_png_width_and_zoom():
+    from ultron import whatsapp_qr as q
+
+    assert q.png_width(_png(290)) == 290
+    assert q.png_width(b"junk") == 0
+    assert q.zoom_for(150) == 2 and q.zoom_for(290) == 1
+    assert q.zoom_for(700) == 1 and q.zoom_for(0) == 1
+    assert q.zoom_for(60) <= 4
+
+
+def test_decide_connected_closes_with_exit_zero():
+    from ultron import whatsapp_qr as q
+
+    v = q.decide({"state": "connected", "has_qr": False}, 5, True)
+    assert v.kind == "connected" and "collegato" in v.text.lower()
+
+
+def test_decide_qr_shows_the_instruction():
+    from ultron import whatsapp_qr as q
+
+    v = q.decide({"state": "qr", "has_qr": True}, 5, False)
+    assert v.kind == "qr" and v.fetch_qr
+    assert "Apri WhatsApp > Dispositivi collegati > Collega un dispositivo" in v.text
+
+
+def test_decide_error_state_is_a_clear_italian_error():
+    from ultron import whatsapp_qr as q
+
+    v = q.decide({"state": "error", "has_qr": False}, 5, False)
+    assert v.kind == "error" and v.text and "signore" not in v.text.lower()
+
+
+def test_decide_waits_then_errors_if_no_qr_in_60s():
+    from ultron import whatsapp_qr as q
+
+    assert q.decide({"state": "connecting"}, 10, False).kind == "wait"
+    assert q.decide(None, 10, False).kind == "wait"  # server not answering yet
+    assert q.decide({"state": "connecting"}, 61, False).kind == "error"
+    assert q.decide(None, 61, False).kind == "error"
+    # a QR was shown and scanned: connecting is normal for longer
+    assert q.decide({"state": "connecting"}, 100, True).kind == "wait"
+
+
+def test_decide_gives_up_after_5_minutes():
+    from ultron import whatsapp_qr as q
+
+    assert q.decide({"state": "qr", "has_qr": True}, 299, True).kind == "qr"
+    assert q.decide({"state": "qr", "has_qr": True}, 301, True).kind == "giveup"
+    assert q.decide({"state": "connected"}, 301, True).kind == "connected"
+
+
+class _QrHttp:
+    def __init__(self, statuses, post_code=200, detail=""):
+        self.statuses = list(statuses)
+        self.post_code, self.detail = post_code, detail
+        self.calls = []
+
+    def post(self, url, json=None, timeout=None):
+        self.calls.append(("POST", url))
+        return _R(
+            self.post_code,
+            {"state": "connecting", "detail": self.detail}
+            if self.post_code == 200
+            else {"detail": self.detail},
+        )
+
+    def get(self, url, timeout=None):
+        self.calls.append(("GET", url))
+        if url.endswith("/qr"):
+            return _R(200, None, _png(290))
+        item = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+        if isinstance(item, BaseException):
+            raise item
+        return _R(200, item)
+
+
+class _R:
+    def __init__(self, code, data=None, content=b""):
+        self.status_code, self._d, self.content = code, data, content
+
+    def json(self):
+        return self._d
+
+
+def test_session_prepares_then_polls_and_fetches_the_png():
+    from ultron import whatsapp_qr as q
+
+    t = [0.0]
+    http = _QrHttp(
+        [
+            {"state": "connecting"},
+            {"state": "qr", "has_qr": True},
+            {"state": "connected"},
+        ]
+    )
+    s = q.Session("http://127.0.0.1:8001", http, now=lambda: t[0])
+    assert s.prepare() is None
+    assert http.calls[0] == ("POST", "http://127.0.0.1:8001/v1/whatsapp/relink")
+    v, png = s.step()
+    assert v.kind == "wait" and png is None
+    t[0] = 2
+    v, png = s.step()
+    assert v.kind == "qr" and png == _png(290)
+    t[0] = 4
+    v, png = s.step()
+    assert v.kind == "connected"
+
+
+def test_session_prepare_refused_shows_the_server_detail():
+    from ultron import whatsapp_qr as q
+
+    s = q.Session(
+        "http://x",
+        _QrHttp([{}], post_code=409, detail="WhatsApp è spento."),
+        now=lambda: 0,
+    )
+    v = s.prepare()
+    assert v.kind == "error" and "spento" in v.text
+
+
+def test_session_server_unreachable_is_wait_then_error():
+    import httpx
+
+    from ultron import whatsapp_qr as q
+
+    t = [0.0]
+    s = q.Session("http://x", _QrHttp([httpx.ConnectError("x")]), now=lambda: t[0])
+    assert s.step()[0].kind == "wait"
+    t[0] = 70
+    assert s.step()[0].kind == "error"
+
+
+def test_qr_main_exit_code_only_zero_when_connected(monkeypatch):
+    from ultron import whatsapp_qr as q
+
+    monkeypatch.setattr(q, "_run_window", lambda session: "connected")
+    assert q.main(["--port", "8001"]) == 0
+    monkeypatch.setattr(q, "_run_window", lambda session: "error")
+    assert q.main(["--port", "8001"]) == 1
+    assert q.main(["--port", "abc"]) == 1

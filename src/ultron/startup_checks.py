@@ -11,6 +11,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
@@ -335,7 +336,8 @@ def _tcp_open(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-def _healthy_ultron(http: Any, tcp: Callable[[str, int], bool] = _tcp_open) -> bool:
+def _ultron_port(http: Any, tcp: Callable[[str, int], bool] = _tcp_open) -> int | None:
+    """Port of the local Ultron server (8000-8009), or None."""
     # Same marker as ultron_desktop._is_ultron (not imported: Windows-only deps).
     for port in range(8000, 8010):
         if not tcp("127.0.0.1", port):
@@ -347,10 +349,14 @@ def _healthy_ultron(http: Any, tcp: Callable[[str, int], bool] = _tcp_open) -> b
                     f"http://127.0.0.1:{port}/v1/speech/health", timeout=2
                 ).json()
             ):
-                return True
+                return port
         except Exception:
             continue
-    return False
+    return None
+
+
+def _healthy_ultron(http: Any, tcp: Callable[[str, int], bool] = _tcp_open) -> bool:
+    return _ultron_port(http, tcp) is not None
 
 
 def check_stale(
@@ -426,11 +432,16 @@ def repair(
     popen=subprocess.Popen,
     keys_path: Path | None = None,
     current: CheckResult | None = None,
+    tcp: Callable[[str, int], bool] | None = None,
+    sleep=time.sleep,
+    now=time.monotonic,
 ) -> CheckResult:
     if fix == "pull_model":
         return _pull_model(env, progress, http)
     if fix == "open_keys":
         return _open_keys(popen, keys_path, current)
+    if fix == "relink_whatsapp":
+        return _relink_whatsapp(env, progress, http, popen, keys_path, tcp, sleep, now)
     return CheckResult(
         fix, "Riparazione", "fail", why="Riparazione sconosciuta", detail=f"fix={fix}"
     )
@@ -576,6 +587,133 @@ PRE_CHECKS: list[Callable[[Context], CheckResult]] = [
 ]
 
 
+WA_POLL_S = 20  # how long a "connecting" bridge gets before the row warns
+WA_QR_WAIT_S = 330  # the QR window gives up after 5 minutes by itself
+
+
+def _wa_row(status: Status, why: str = "", todo: str = "", **kw) -> CheckResult:
+    return CheckResult("whatsapp", "WhatsApp", status, why, todo, **kw)
+
+
+def _wa_relink_row(why: str) -> CheckResult:
+    return _wa_row(
+        "warn",
+        why,
+        "Premi Ricollega (QR) e scansiona il codice con il telefono",
+        fix="relink_whatsapp",
+        fix_label="Ricollega (QR)",
+    )
+
+
+@check("whatsapp", "WhatsApp")
+def check_whatsapp(
+    ctx: Context,
+    tcp: Callable[[str, int], bool] | None = None,
+    sleep=time.sleep,
+    now=time.monotonic,
+) -> CheckResult:
+    """WhatsApp state from the local server (it must be up already). Never blocking."""
+    if ctx.env.get("ULTRON_WHATSAPP", "").strip().lower() != "on":
+        return _wa_row("ok", "Spento")
+    port = _ultron_port(ctx.http, tcp or _tcp_open)
+    if port is None:
+        return _wa_row(
+            "warn",
+            "Non riesco a controllare WhatsApp: il server non risponde",
+            "Premi Riprova tra poco",
+        )
+    url = f"http://127.0.0.1:{port}/v1/whatsapp/status"
+    deadline = now() + WA_POLL_S
+    while True:
+        try:
+            resp = ctx.http.get(url, timeout=3)
+            if resp.status_code != 200:
+                raise ValueError(f"HTTP {resp.status_code}")
+            state = resp.json()["state"]
+        except Exception as e:
+            return _wa_row(
+                "warn",
+                "Non riesco a controllare WhatsApp",
+                "Premi Riprova tra poco",
+                detail=type(e).__name__,
+            )
+        if state == "connected":
+            return _wa_row("ok", "Collegato")
+        if state == "qr":
+            return _wa_relink_row("WhatsApp non è collegato al telefono")
+        if state == "error":
+            return _wa_relink_row(
+                "Il collegamento di WhatsApp è caduto o la sessione è scaduta"
+            )
+        if state == "off":
+            return _wa_row(
+                "warn",
+                "WhatsApp è acceso nelle impostazioni ma il server non l'ha avviato",
+                "Chiudi e riavvia Ultron",
+            )
+        if state != "connecting":
+            return _wa_row(
+                "warn",
+                "WhatsApp ha dato una risposta che non capisco",
+                "Premi Riprova tra poco",
+                detail=f"stato: {str(state)[:30]}",
+            )
+        if now() >= deadline:
+            return _wa_row(
+                "warn",
+                "WhatsApp non si è ancora collegato",
+                "Attendi un momento e premi Riprova",
+            )
+        sleep(min(1, max(0, deadline - now())))
+
+
+def _relink_whatsapp(
+    env: dict[str, str],
+    progress: Callable[[str], None],
+    http: Any,
+    popen,
+    keys_path: Path | None,
+    tcp,
+    sleep,
+    now,
+) -> CheckResult:
+    """Open the QR window (its own process: no second Tk in a worker thread), wait
+    for it to close, then look at WhatsApp again."""
+    ctx = Context(keys_path or Path(), env, http)
+    port = _ultron_port(http, tcp or _tcp_open)
+    if port is None:
+        return _wa_row(
+            "warn",
+            "Non riesco a ricollegare WhatsApp: il server non risponde",
+            "Premi Riprova tra poco",
+        )
+    from ultron.startup_check import find_pythonw
+
+    progress("Apro il codice QR di WhatsApp…")
+    cmd = [
+        find_pythonw(sys.executable),
+        "-m",
+        "ultron.whatsapp_qr",
+        "--port",
+        str(port),
+    ]
+    try:
+        proc = popen(cmd, creationflags=_no_window())
+        try:
+            proc.wait(timeout=WA_QR_WAIT_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    except Exception as e:
+        return _wa_row(
+            "fail",
+            "Non riesco ad aprire la finestra del codice QR",
+            "Riavvia Ultron e riprova",
+            detail=type(e).__name__,
+        )
+    progress("Controllo WhatsApp…")
+    return check_whatsapp(ctx, tcp=tcp, sleep=sleep, now=now)
+
+
 def _identity(fn, index: int, ctx: Context) -> tuple[str, str]:
     key = getattr(fn, "check_key", None)
     if key is None:
@@ -597,9 +735,11 @@ def run_checks(
     ctx: Context,
     on_update: Callable[[CheckResult], None],
     extra: Sequence[Callable[[Context], CheckResult]] = (),
+    pre: Sequence[Callable[[Context], CheckResult]] | None = None,
 ) -> list[CheckResult]:
+    """``pre``: the checks to run first (default PRE_CHECKS); () runs only ``extra``."""
     results: list[CheckResult] = []
-    for index, fn in enumerate([*PRE_CHECKS, *extra]):
+    for index, fn in enumerate([*(PRE_CHECKS if pre is None else pre), *extra]):
         key, title = _identity(fn, index, ctx)
         on_update(CheckResult(key, title, "running"))
         try:

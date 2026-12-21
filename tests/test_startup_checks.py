@@ -5,6 +5,7 @@ from __future__ import annotations
 import json as _json
 import sys
 import types
+from pathlib import Path
 
 import httpx
 import psutil
@@ -749,3 +750,222 @@ def test_overall():
     assert overall([CheckResult("provider", "x", "fail")]) == "warn"
     assert overall([CheckResult("python", "x", "ok")]) == "ok"
     assert overall([]) == "ok"
+
+
+# -- WhatsApp row (Task 7) -------------------------------------------------------------
+
+
+class WaHttp:
+    """Local server on 8001: /v1/speech/health, then /v1/whatsapp/status answers."""
+
+    def __init__(self, states, port=8001):
+        self.states = list(states)  # dicts, or exceptions to raise
+        self.port = port
+        self.calls: list[str] = []
+
+    def get(self, url, headers=None, timeout=None):
+        self.calls.append(url)
+        if url.endswith("/v1/speech/health"):
+            return _Resp(200, {"available": True})
+        assert url == f"http://127.0.0.1:{self.port}/v1/whatsapp/status"
+        item = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        if isinstance(item, BaseException):
+            raise item
+        return _Resp(200, item)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+        self.slept = []
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.t += s
+
+
+def wa_ctx(env, http):
+    return Context(Path("keys.env"), env, http)
+
+
+def run_wa(env, http, tcp=lambda h, p: p == 8001):
+    clock = Clock()
+    r = sc.check_whatsapp(wa_ctx(env, http), tcp=tcp, sleep=clock.sleep, now=clock.now)
+    return r, clock
+
+
+ON = {"ULTRON_WHATSAPP": "on"}
+
+
+@pytest.mark.parametrize(
+    "env", [{}, {"ULTRON_WHATSAPP": "off"}, {"ULTRON_WHATSAPP": ""}]
+)
+def test_whatsapp_off_is_ok_without_any_http_call(env):
+    http = WaHttp([{"state": "connected"}])
+    r, _ = run_wa(env, http, tcp=lambda h, p: pytest.fail("no tcp"))
+    assert (r.key, r.title, r.status, r.why) == ("whatsapp", "WhatsApp", "ok", "Spento")
+    assert http.calls == []
+
+
+def test_whatsapp_connected_is_ok():
+    r, _ = run_wa(ON, WaHttp([{"state": "connected", "has_qr": False}]))
+    assert r.status == "ok" and r.fix is None
+
+
+def test_whatsapp_value_is_case_insensitive():
+    r, _ = run_wa({"ULTRON_WHATSAPP": " ON "}, WaHttp([{"state": "connected"}]))
+    assert r.status == "ok" and r.why != "Spento"
+
+
+@pytest.mark.parametrize("state", ["qr", "error"])
+def test_whatsapp_qr_or_error_offers_relink(state):
+    r, _ = run_wa(ON, WaHttp([{"state": state, "has_qr": state == "qr"}]))
+    assert r.status == "warn"
+    assert (r.fix, r.fix_label) == ("relink_whatsapp", "Ricollega (QR)")
+    assert r.why and r.todo
+    assert "Ricollega (QR)" in r.todo
+
+
+def test_whatsapp_waits_while_connecting_then_ok():
+    http = WaHttp([{"state": "connecting"}] * 3 + [{"state": "connected"}])
+    r, clock = run_wa(ON, http)
+    assert r.status == "ok" and clock.t > 0
+
+
+def test_whatsapp_connecting_forever_warns_without_fix_after_20s():
+    r, clock = run_wa(ON, WaHttp([{"state": "connecting"}]))
+    assert r.status == "warn" and r.fix is None and r.why and r.todo
+    assert 20 <= clock.t < 25
+
+
+def test_whatsapp_qr_after_connecting_stops_polling_early():
+    http = WaHttp([{"state": "connecting"}, {"state": "qr"}])
+    r, clock = run_wa(ON, http)
+    assert r.fix == "relink_whatsapp" and clock.t < 5
+
+
+def test_whatsapp_server_says_off_while_env_says_on():
+    r, _ = run_wa(ON, WaHttp([{"state": "off"}]))
+    assert r.status == "warn" and r.fix is None
+    assert "riavvia" in (r.why + r.todo).lower()
+
+
+def test_whatsapp_http_trouble_is_a_warning_never_a_raise():
+    r, _ = run_wa(ON, WaHttp([httpx.ConnectError("x")]))
+    assert r.status == "warn" and r.why and r.detail == "ConnectError"
+    # no server found at all
+    r, _ = run_wa(ON, WaHttp([{"state": "connected"}]), tcp=lambda h, p: False)
+    assert r.status == "warn"
+    # garbage answer
+    r, _ = run_wa(ON, WaHttp([{"nonsense": 1}]))
+    assert r.status == "warn"
+
+
+def test_whatsapp_is_never_blocking():
+    assert "whatsapp" not in sc.BLOCKING
+    r = CheckResult("whatsapp", "WhatsApp", "warn")
+    assert sc.overall([r]) == "warn"
+
+
+def test_run_checks_can_run_only_the_extras(tmp_path, monkeypatch):
+    ctx = ctx_with_fakes(tmp_path, monkeypatch)
+    seen = []
+    out = run_checks(ctx, seen.append, extra=[sc.check_whatsapp], pre=())
+    assert [r.key for r in out] == ["whatsapp"]
+    assert out[0].title == "WhatsApp"
+    assert [(r.key, r.status) for r in seen][0] == ("whatsapp", "running")
+
+
+# -- repair: relink --------------------------------------------------------------------
+
+
+class QrProc:
+    def __init__(self, code=0, hang=False):
+        self.code, self.hang = code, hang
+        self.killed = False
+        self.waits = []
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.hang:
+            raise subprocess_timeout()
+        return self.code
+
+    def kill(self):
+        self.killed = True
+
+
+def subprocess_timeout():
+    import subprocess
+
+    return subprocess.TimeoutExpired("x", 1)
+
+
+def repair_wa(proc, states, env=ON, port_ok=True):
+    cmds = []
+
+    def popen(cmd, **kw):
+        cmds.append((cmd, kw))
+        return proc
+
+    clock = Clock()
+    msgs = []
+    r = sc.repair(
+        "relink_whatsapp",
+        env,
+        msgs.append,
+        http=WaHttp(states),
+        popen=popen,
+        tcp=lambda h, p: p == 8001 and port_ok,
+        sleep=clock.sleep,
+        now=clock.now,
+    )
+    return r, cmds, proc, msgs
+
+
+def test_repair_relink_launches_qr_window_and_rechecks():
+    r, cmds, proc, msgs = repair_wa(QrProc(0), [{"state": "connected"}])
+    cmd, kw = cmds[0]
+    assert "-m" in cmd and "ultron.whatsapp_qr" in cmd
+    assert "--port" in cmd and "8001" in cmd
+    assert kw.get("creationflags", 0) == getattr(
+        __import__("subprocess"), "CREATE_NO_WINDOW", 0
+    )
+    assert proc.waits and proc.waits[0] is not None  # bounded
+    assert (r.key, r.status) == ("whatsapp", "ok") and msgs
+
+
+def test_repair_relink_still_unlinked_after_window_closed():
+    r, *_ = repair_wa(QrProc(1), [{"state": "qr"}])
+    assert r.status == "warn" and r.fix == "relink_whatsapp"
+
+
+def test_repair_relink_hung_window_is_killed():
+    r, _, proc, _ = repair_wa(QrProc(hang=True), [{"state": "error"}])
+    assert proc.killed and r.status == "warn"
+
+
+def test_repair_relink_without_server_does_not_launch():
+    r, cmds, _, _ = repair_wa(QrProc(0), [{"state": "qr"}], port_ok=False)
+    assert cmds == [] and r.status == "warn" and r.key == "whatsapp"
+
+
+def test_repair_relink_popen_failure_is_a_fail_row():
+    def popen(cmd, **kw):
+        raise OSError("no pythonw")
+
+    clock = Clock()
+    r = sc.repair(
+        "relink_whatsapp",
+        ON,
+        lambda m: None,
+        http=WaHttp([{"state": "qr"}]),
+        popen=popen,
+        tcp=lambda h, p: p == 8001,
+        sleep=clock.sleep,
+        now=clock.now,
+    )
+    assert r.status == "fail" and r.key == "whatsapp" and r.detail == "OSError"

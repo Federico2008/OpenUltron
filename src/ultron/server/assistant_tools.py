@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psutil
 import tomllib
 
 from ultron import lang
@@ -375,6 +376,41 @@ def _scheduler_once(brief_at: str = "08:00") -> None:
 
 
 _LATE_REMINDER_S = 300
+BATTERY_LOW = 15  # notify below this, unplugged
+BATTERY_RECOVERED = 20  # seen at or above this: a new discharge can start
+
+
+def battery_tick(sensors=psutil.sensors_battery, send=None) -> None:  # noqa: ANN001
+    """One "battery low" message per discharge. Never raises.
+
+    The discharge id is a counter in the kv, so restarting Ultron during the same
+    discharge does not notify again. It moves on once the battery was seen charging,
+    or at 20% or more (it may have charged while the PC was off), but only when the
+    current discharge was already notified.
+    """
+    try:
+        if send is None:
+            from ultron import notify
+
+            send = notify.notify
+        b = sensors()
+        if b is None or b.power_plugged is None:
+            return
+        cycle = int(_kv("battery:cycle") or 0)
+        done = _kv("battery:notified") == str(cycle)
+        if b.power_plugged or b.percent >= BATTERY_RECOVERED:
+            if done:
+                _kv("battery:cycle", str(cycle + 1))
+            return
+        if b.percent < BATTERY_LOW:
+            _kv("battery:notified", str(cycle))
+            send(
+                "battery",
+                f"🔋 Batteria al {int(b.percent)}%: collega il caricatore.",
+                key=f"battery:{cycle}",
+            )
+    except Exception as exc:
+        logger.warning("Battery check failed: %s", type(exc).__name__)
 
 
 def _scheduler() -> None:
@@ -391,6 +427,10 @@ def _scheduler() -> None:
             calendar_alerts.maybe_tick()  # ogni 5 min, in un thread suo
         except Exception:
             logger.warning("Ultron calendar alerts error", exc_info=True)
+        try:
+            battery_tick()
+        except Exception:
+            logger.warning("Ultron battery check error", exc_info=True)
         time.sleep(15)
 
 

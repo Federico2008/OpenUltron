@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 import sys
 from pathlib import Path
@@ -114,12 +115,28 @@ def test_launch_ultron_command(monkeypatch):
     assert calls[0][1]["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def _fake_sc(results):
+def _fake_sc(results, wa_status="ok"):
     class FakeSC:
-        def run_checks(self, ctx, on_update):
+        calls: list = []
+
+        def run_checks(self, ctx, on_update, extra=(), pre=None):
+            self.calls.append((list(extra), pre))
+            if pre is not None:  # second phase: only the extras
+                out = [CheckResult("whatsapp", "WhatsApp", wa_status)]
+                for r in out:
+                    on_update(r)
+                return out
             for r in results:
                 on_update(r)
             return list(results)
+
+        check_whatsapp = staticmethod(lambda ctx: None)
+
+        @staticmethod
+        def overall(results):
+            if any(r.status == "fail" for r in results):
+                return "fail"
+            return "warn" if any(r.status == "warn" for r in results) else "ok"
 
         def wait_service(self, key, title, probe, timeout_s, on_update, log_tail, **kw):
             ok = probe()
@@ -172,7 +189,7 @@ def test_sequence_launches_only_if_server_down():
             first_run=first_run,
         )
         assert bool(launched) is expected
-        assert [r.key for r in results] == ["python", "server", "hud"]
+        assert [r.key for r in results] == ["python", "server", "hud", "whatsapp"]
 
 
 def test_sequence_skips_hud_when_server_fails():
@@ -186,7 +203,11 @@ def test_sequence_skips_hud_when_server_fails():
         hud_up=lambda: True,
         log_tail=lambda: "",
     )
-    assert results[-1].key == "hud" and results[-1].status == "pending"
+    assert [(r.key, r.status) for r in results[-2:]] == [
+        ("hud", "pending"),
+        ("whatsapp", "pending"),
+    ]
+    assert updates[-1].key == "whatsapp" and updates[-1].status == "pending"
 
 
 def test_probes_use_port_ranges():
@@ -301,3 +322,209 @@ def test_cmd_checks_importability():
     assert "startup-import-error.log" in text
     assert "%USERPROFILE%" not in text.split("MessageBox]::Show('Ultron non puo")[1]
     assert "if errorlevel 1" in text
+
+
+# -- WhatsApp row and startup summary (Task 7) ----------------------------------------
+
+
+def _seq(wa_status="ok", first=None, **kw):
+    sc = _fake_sc(first or [CheckResult("python", "P", "ok")], wa_status)
+    sc.calls = []
+    order = []
+    run = sc.run_checks
+    sc.run_checks = lambda *a, **k: order.append("checks") or run(*a, **k)
+    results = startup_check.run_sequence(
+        sc,
+        None,
+        lambda r: order.append(("update", r.key, r.status)),
+        launch=lambda: order.append("launch"),
+        server_up=lambda: True,
+        hud_up=lambda: order.append("hud_wait") or True,
+        log_tail=lambda: "",
+        **kw,
+    )
+    return sc, results, order
+
+
+def test_whatsapp_runs_after_server_and_hud_waits_only_with_extras():
+    sc, results, order = _seq()
+    assert [r.key for r in results] == ["python", "server", "hud", "whatsapp"]
+    assert len(sc.calls) == 2
+    extra, pre = sc.calls[1]
+    assert pre == () and extra == [sc.check_whatsapp]
+    assert sc.calls[0] == ([], None)  # the first phase is unchanged
+    assert order.index("hud_wait") < len(order) - 1
+    assert order.index(("update", "whatsapp", "ok")) > order.index("hud_wait")
+
+
+def test_whatsapp_row_stays_pending_when_server_failed():
+    sc = _fake_sc([CheckResult("python", "P", "ok")])
+    sc.calls = []
+    updates = []
+    results = startup_check.run_sequence(
+        sc,
+        None,
+        updates.append,
+        launch=lambda: None,
+        server_up=lambda: False,
+        hud_up=lambda: True,
+        log_tail=lambda: "",
+        server_timeout=0,
+    )
+    assert len(sc.calls) == 1  # no second phase
+    assert results[-1].key == "whatsapp" and results[-1].status == "pending"
+    assert results[-1].title == "WhatsApp"
+
+
+def test_row_order_ends_with_whatsapp():
+    assert startup_check.ROW_ORDER[-1] == "whatsapp"
+    assert startup_check._INITIAL_TITLES["whatsapp"] == "WhatsApp"
+    assert set(startup_check.ROW_ORDER) == set(startup_check._INITIAL_TITLES)
+
+
+R_OK = CheckResult("python", "Python e dipendenze", "ok")
+R_PROV = CheckResult(
+    "provider", "Chiave Gemini valida", "warn", why="Manca la chiave: userò il locale"
+)
+R_MIC = CheckResult("mic", "Microfono", "warn", why="Non trovo un microfono")
+R_WA = CheckResult("whatsapp", "WhatsApp", "warn", why="Non collegato")
+DAY = datetime.date(2026, 12, 21)
+
+
+def test_summary_lists_each_problem_and_skips_whatsapp():
+    text, key = startup_check.build_summary([R_OK, R_PROV, R_MIC, R_WA], {}, DAY)
+    lines = text.splitlines()
+    assert "Chiave Gemini valida: Manca la chiave: userò il locale" in text
+    assert "Microfono: Non trovo un microfono" in text
+    assert "WhatsApp" not in text and "Python" not in text
+    assert len([ln for ln in lines if ln.startswith("•")]) == 2
+    assert key.startswith("startup:2026-12-21:")
+
+
+def test_summary_is_none_when_only_whatsapp_or_nothing_is_wrong():
+    assert startup_check.build_summary([R_OK, R_WA], {}, DAY) is None
+    assert startup_check.build_summary([R_OK], {}, DAY) is None
+
+
+def test_summary_key_follows_content_and_day():
+    k1 = startup_check.build_summary([R_PROV], {}, DAY)[1]
+    assert k1 == startup_check.build_summary([R_PROV], {}, DAY)[1]
+    assert k1 != startup_check.build_summary([R_PROV, R_MIC], {}, DAY)[1]
+    assert (
+        k1 != startup_check.build_summary([R_PROV], {}, datetime.date(2026, 12, 22))[1]
+    )
+
+
+def test_summary_never_leaks_secret_values_and_is_short():
+    bad = CheckResult(
+        "provider", "Chiave", "fail", why="usata sk-ABCDEF123456 qui " + "x" * 3000
+    )
+    text, key = startup_check.build_summary(
+        [bad], {"OPENAI_API_KEY": "sk-ABCDEF123456"}, DAY
+    )
+    assert "sk-ABCDEF123456" not in text and "***" in text
+    assert len(text) <= 1000 and "sk-ABCDEF123456" not in key
+
+
+class _SummaryHttp:
+    def __init__(self, fail=None):
+        self.posts = []
+        self.fail = fail
+
+    def get(self, url, headers=None, timeout=None):
+        class R:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {"available": True}
+
+        return R()
+
+    def post(self, url, json=None, timeout=None):
+        if self.fail:
+            raise self.fail
+        self.posts.append((url, json))
+
+
+class _Ctx:
+    def __init__(self, http, env=None):
+        self.http, self.env = http, env or {}
+
+
+class _RealSC:
+    """The real helpers, with the server on port 8002."""
+
+    from ultron import startup_checks as _m
+
+    overall = staticmethod(_m.overall)
+    _tcp_open = staticmethod(lambda h, p: p == 8002)
+
+    @staticmethod
+    def _ultron_port(http, tcp=None):
+        return _RealSC._m._ultron_port(http, lambda h, p: p == 8002)
+
+
+def test_post_summary_posts_to_the_local_server():
+    http = _SummaryHttp()
+    sent = startup_check.post_summary(_RealSC, _Ctx(http), [R_OK, R_PROV], today=DAY)
+    assert sent is True
+    ((url, body),) = http.posts
+    assert url == "http://127.0.0.1:8002/v1/ultron/notify"
+    assert set(body) == {"text", "key"} and "Chiave Gemini valida" in body["text"]
+
+
+def test_post_summary_skips_when_all_ok_or_only_whatsapp():
+    http = _SummaryHttp()
+    assert startup_check.post_summary(_RealSC, _Ctx(http), [R_OK], today=DAY) is False
+    assert (
+        startup_check.post_summary(_RealSC, _Ctx(http), [R_OK, R_WA], today=DAY)
+        is False
+    )
+    assert http.posts == []
+
+
+def test_post_summary_failure_is_logged_by_type_only(caplog):
+    http = _SummaryHttp(fail=RuntimeError("secret-token-123"))
+    with caplog.at_level(logging.INFO):
+        assert (
+            startup_check.post_summary(_RealSC, _Ctx(http), [R_PROV], today=DAY)
+            is False
+        )
+    assert "RuntimeError" in caplog.text and "secret-token-123" not in caplog.text
+
+
+def test_post_summary_never_raises_without_server():
+    class NoPort(_RealSC):
+        @staticmethod
+        def _ultron_port(http, tcp=None):
+            return None
+
+    assert (
+        startup_check.post_summary(NoPort, _Ctx(_SummaryHttp()), [R_PROV], today=DAY)
+        is False
+    )
+
+
+def test_run_sequence_posts_summary_after_second_phase():
+    sc, results, order = _seq(wa_status="warn")
+    # the fake has no real server: the point is that it was called with the final list
+    calls = []
+    real = startup_check.post_summary
+    try:
+        startup_check.post_summary = lambda sc, ctx, res, **k: calls.append(
+            [r.key for r in res]
+        )
+        _seq(first=[CheckResult("mic", "Microfono", "warn")], wa_status="ok")
+    finally:
+        startup_check.post_summary = real
+    assert calls == [["mic", "server", "hud", "whatsapp"]]
+
+
+def test_run_sequence_survives_a_failing_summary(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(startup_check, "post_summary", boom)
+    _, results, _ = _seq(first=[CheckResult("mic", "Microfono", "warn")])
+    assert results[-1].key == "whatsapp"
