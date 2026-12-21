@@ -575,6 +575,21 @@ def test_old_mining_section_is_ignored(tmp_path):
     from ultron.core.config import load_config
 
     cfg_path = tmp_path / "config.toml"
-    cfg_path.write_text('[mining]\nprovider = "vllm-pearl"\n', encoding="utf-8")
+    cfg_path.write_text(
+        '[engine]\n'
+        'default = "vllm"\n'
+        "\n"
+        "[mining]\n"
+        'provider = "vllm-pearl"\n'
+        'wallet_address = "prl1qexamplewalletaddress"\n'
+        'submit_target = "pool:https://pool.example.com"\n'
+        "fee_bps = 0\n"
+        "\n"
+        "[mining.extra]\n"
+        'docker_image_tag = "openjarvis/pearl-miner:master"\n'
+        'pearld_rpc_url = "http://localhost:44107"\n',
+        encoding="utf-8",
+    )
     cfg = load_config(cfg_path)
+    assert cfg.engine.default == "vllm"
     assert not hasattr(cfg, "mining")

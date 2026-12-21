@@ -43,6 +43,23 @@ once.
   first, like `.exe` does.
 - The HUD skipped speaking sentences written only in Hindi (Devanagari) script.
 
+### Removed
+
+**Pearl crypto mining.** The `ultron mine` and `ultron pearl` commands, the
+`mining-pearl-*` install extras and the `ultron.mining` package are gone. A leftover
+`[mining]` section in `config.toml` is now ignored, and existing telemetry databases
+keep working. If you ran the miner before, clean up by hand:
+
+- Remove the container and image: `docker rm -f openjarvis-pearl-miner` and
+  `docker rmi openjarvis/pearl-miner:master`.
+- Stop any leftover `pearl-gateway` process and any
+  `python -m ultron.mining._miner_loop_main` or
+  `python -m ultron.mining._mps_miner_loop_main` process.
+- Delete `~/.openjarvis/runtime/mining.json`, `~/.openjarvis/runtime/mining.lock`
+  and `~/.openjarvis/cache/pearl`.
+- Optionally delete the mining model weights from your Hugging Face cache
+  (`~/.cache/huggingface/hub`) if nothing else uses them.
+
 ## [1.1.0] - 2026-12-14 · Neural orb
 
 ### Added
