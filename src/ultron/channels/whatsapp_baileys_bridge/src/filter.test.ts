@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isSelfChat, normalizeJid, recipientAllowed } from "./filter";
+import { isForwarded, isSelfChat, normalizeJid, recipientAllowed } from "./filter";
 
 const SELF = ["393331234567:12@s.whatsapp.net", "98765432101:3@lid"];
 
@@ -58,4 +58,38 @@ test("recipientAllowed: non-string jid refused", () => {
 
 test("recipientAllowed: not in self-chat mode everything non-empty passes", () => {
   assert.equal(recipientAllowed(false, "", [], "x@s.whatsapp.net"), true);
+});
+
+const FWD = { isForwarded: true, forwardingScore: 1 };
+
+test("isForwarded: forwarded text and voice note", () => {
+  assert.equal(isForwarded({ extendedTextMessage: { text: "x", contextInfo: FWD } }), true);
+  assert.equal(isForwarded({ audioMessage: { contextInfo: { forwardingScore: 3 } } }), true);
+});
+
+test("isForwarded: also inside ephemeral and view-once wrappers", () => {
+  const inner = { message: { extendedTextMessage: { text: "x", contextInfo: FWD } } };
+  assert.equal(isForwarded({ ephemeralMessage: inner }), true);
+  assert.equal(isForwarded({ viewOnceMessageV2: { message: { ephemeralMessage: inner } } }), true);
+});
+
+test("isForwarded: the user's own words are not forwarded", () => {
+  assert.equal(isForwarded({ conversation: "ciao" }), false);
+  assert.equal(
+    isForwarded({ extendedTextMessage: { text: "x", contextInfo: { expiration: 86400 } } }),
+    false,
+  );
+  assert.equal(isForwarded({ audioMessage: { contextInfo: { forwardingScore: 0 } } }), false);
+  // answering a forwarded message is not forwarding
+  assert.equal(
+    isForwarded({
+      extendedTextMessage: {
+        text: "x",
+        contextInfo: { quotedMessage: { extendedTextMessage: { contextInfo: FWD } } },
+      },
+    }),
+    false,
+  );
+  assert.equal(isForwarded(null), false);
+  assert.equal(isForwarded(undefined), false);
 });

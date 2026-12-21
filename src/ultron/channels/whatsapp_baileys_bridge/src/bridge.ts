@@ -26,20 +26,26 @@ import * as qrcodeTerminal from "qrcode-terminal";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { isSelfChat, normalizeJid, recipientAllowed } from "./filter";
+import { isForwarded, isSelfChat, normalizeJid, recipientAllowed } from "./filter";
+import { Reconnector } from "./reconnect";
 
 // Self-chat mode (opt-in): only the user's own chat is read, and Ultron only
 // ever writes to the user's own ids (or ULTRON_TARGET_JID).
 const SELF_CHAT = process.env.ULTRON_SELF_CHAT === "1";
 const TARGET_JID = process.env.ULTRON_TARGET_JID || "";
 const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
-let audioDir: string | null = null;
 
-function getAudioDir(): string {
-  if (!audioDir) {
-    audioDir = fs.mkdtempSync(path.join(os.tmpdir(), "ultron-wa-"));
+/** One private folder per voice note: Ultron deletes both after listening. */
+function saveAudio(name: string, data: Buffer): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ultron-wa-"));
+  const file = path.join(dir, name);
+  try {
+    fs.writeFileSync(file, data, { mode: 0o600 });
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
   }
-  return audioDir;
+  return file;
 }
 
 // ---------------------------------------------------------------------------
@@ -77,6 +83,7 @@ async function main(): Promise<void> {
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
   let sock: WASocket | null = null;
+  const reconnector = new Reconnector(startSocket);
 
   function startSocket(): void {
     sock = makeWASocket({
@@ -95,6 +102,7 @@ async function main(): Promise<void> {
           process.stderr.write(code + "\n");
         });
         emit({ type: "qr", data: qr });
+        reconnector.reset(); // WhatsApp answered: an unused QR is no network fault
       }
 
       if (connection === "close") {
@@ -104,14 +112,16 @@ async function main(): Promise<void> {
           ?.output?.statusCode;
 
         if (statusCode === DisconnectReason.loggedOut) {
+          reconnector.stop();
           emit({ type: "status", status: "disconnected" });
           emit({ type: "error", message: "Logged out from WhatsApp" });
         } else {
           // Attempt reconnect for transient failures.
           emit({ type: "status", status: "disconnected" });
-          startSocket();
+          reconnector.schedule();
         }
       } else if (connection === "open") {
+        reconnector.reset();
         if (SELF_CHAT) {
           emit({
             type: "status",
@@ -145,6 +155,8 @@ async function main(): Promise<void> {
             // Unwrap ephemeral / view-once wrappers (after the self-chat check).
             const content = normalizeMessageContent(msg.message);
             if (!content) continue;
+            // Forwarded here from another chat: not the user's own words.
+            if (isForwarded(msg.message) || isForwarded(content)) continue;
             const text =
               content.conversation || content.extendedTextMessage?.text || "";
             if (text) {
@@ -164,8 +176,7 @@ async function main(): Promise<void> {
                 /[^A-Za-z0-9_-]/g,
                 "_",
               );
-              const file = path.join(getAudioDir(), `${safeId}.ogg`);
-              fs.writeFileSync(file, buf, { mode: 0o600 });
+              const file = saveAudio(`${safeId}.ogg`, buf);
               emit({ ...base, kind: "audio", path: file });
             }
           } catch (err: any) {
@@ -246,6 +257,7 @@ async function main(): Promise<void> {
         emit({ type: "error", message: `Send failed: ${err?.message}` });
       }
     } else if (cmd.type === "disconnect") {
+      reconnector.stop();
       if (sock) {
         sock.end(undefined);
       }
@@ -255,6 +267,7 @@ async function main(): Promise<void> {
   });
 
   rl.on("close", () => {
+    reconnector.stop();
     if (sock) {
       sock.end(undefined);
     }

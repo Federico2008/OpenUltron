@@ -76,8 +76,12 @@ class TestEnsureBridge:
 
     def test_npm_install_runs_npm_cmd_on_windows(self, tmp_path):
         ch = WhatsAppBaileysChannel()
-        ch._runtime_dir = tmp_path
+        ch._runtime_dir = tmp_path / "run"
+        src = tmp_path / "src"  # no dist/: a local build must not change this test
+        src.mkdir()
+        (src / "package.json").write_text("{}")
         with (
+            patch("ultron.channels.whatsapp_baileys._BRIDGE_SRC", src),
             patch("shutil.which", side_effect=lambda name: f"C:/node/{name}"),
             patch("ultron.channels.whatsapp_baileys.os") as fake_os,
             patch("subprocess.run") as run,
@@ -113,8 +117,6 @@ class TestConnectDisconnect:
             patch("subprocess.run"),  # npm install
             patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
         ):
-            # Pretend node_modules already exists to skip npm install.
-            (tmp_path / "node_modules").mkdir()
             ch.connect()
 
             mock_popen.assert_called_once()

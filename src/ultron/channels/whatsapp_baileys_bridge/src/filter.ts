@@ -30,3 +30,20 @@ export function recipientAllowed(
   if (target && normalizeJid(jid) === normalizeJid(target)) return true;
   return isSelfChat(jid, selfIds);
 }
+
+/**
+ * True for a message forwarded from another chat: someone else's words, which
+ * must never become commands. Looks inside the wrappers too (ephemeral,
+ * view-once...); a quoted message does not count.
+ */
+export function isForwarded(message: unknown, depth = 0): boolean {
+  if (!message || typeof message !== "object" || depth > 5) return false;
+  return Object.values(message).some((part: any) => {
+    if (!part || typeof part !== "object") return false;
+    const info = part.contextInfo;
+    if (info && (info.isForwarded === true || Number(info.forwardingScore) > 0)) {
+      return true;
+    }
+    return isForwarded(part.message, depth + 1);
+  });
+}
