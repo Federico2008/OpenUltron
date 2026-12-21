@@ -24,6 +24,8 @@ _PHRASES: dict[str, dict[str, str]] = {
         "en": "Okay, I've discarded that draft.",
     },
     "done": {"it": "Fatto.", "en": "Done."},
+    "reminder": {"it": "⏰ Promemoria: {text}", "en": "⏰ Reminder: {text}"},
+    "reminder_late": {"it": "(era per le {time})", "en": "(was for {time})"},
     "who_am_i": {
         "it": f"Sono Ultron, {PLACEHOLDER}, un'intelligenza artificiale "
         "creata dal tuo creatore.",

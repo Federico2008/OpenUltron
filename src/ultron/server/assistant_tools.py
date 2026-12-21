@@ -318,40 +318,54 @@ def _kv(key: str, value: str | None = None) -> str | None:
         return row[0] if row else None
 
 
+def _scheduler_once(brief_at: str = "08:00") -> None:
+    """One pass: fire due reminders and, if it is time, the morning brief."""
+    from ultron import notify
+
+    with _lock, db() as con:
+        due = con.execute(
+            "SELECT id, text, due FROM reminders WHERE done=0 AND due<=?",
+            (time.time(),),
+        ).fetchall()
+        con.executemany(
+            "UPDATE reminders SET done=1 WHERE id=?", [(r[0],) for r in due]
+        )
+    for _id, text, due_at in due:
+        push_event("reminder", f"Reminder: {text}")
+        msg = lang.t("reminder").format(text=text)
+        if time.time() - due_at > _LATE_REMINDER_S:
+            when = f"{datetime.fromtimestamp(due_at):%H:%M}"
+            msg += " " + lang.t("reminder_late").format(time=when)
+        notify.notify("reminder", msg)
+    now = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    # ponytail: one brief per day, between the set time and noon (PC may boot late).
+    if (
+        brief_at
+        and f"{now:%H:%M}" >= brief_at
+        and now.hour < 12
+        and _kv("brief_sent") != today
+    ):
+        _kv("brief_sent", today)
+        from ultron.server import ultron_brain
+
+        text, _ = ultron_brain.reply(
+            "brief", [{"role": "user", "content": "Give me my morning brief."}]
+        )
+        text = ultron_brain.persona(text)
+        push_event("brief", text)
+        _telegram(f"☀️ {text}")
+
+
+_LATE_REMINDER_S = 300
+
+
 def _scheduler() -> None:
     """Fire due reminders and the daily morning brief (checked every 15 s)."""
     brief_at = os.environ.get("ULTRON_BRIEF_TIME", "08:00")
     while True:
         try:
-            with _lock, db() as con:
-                due = con.execute(
-                    "SELECT id, text FROM reminders WHERE done=0 AND due<=?",
-                    (time.time(),),
-                ).fetchall()
-                con.executemany(
-                    "UPDATE reminders SET done=1 WHERE id=?", [(r[0],) for r in due]
-                )
-            for _id, text in due:
-                push_event("reminder", f"Reminder: {text}")
-                _telegram(f"⏰ Reminder: {text}")
-            now = datetime.now()
-            today = now.strftime("%Y-%m-%d")
-            # ponytail: one brief per day, between the set time and noon (PC may boot late).
-            if (
-                brief_at
-                and f"{now:%H:%M}" >= brief_at
-                and now.hour < 12
-                and _kv("brief_sent") != today
-            ):
-                _kv("brief_sent", today)
-                from ultron.server import ultron_brain
-
-                text, _ = ultron_brain.reply(
-                    "brief", [{"role": "user", "content": "Give me my morning brief."}]
-                )
-                text = ultron_brain.persona(text)
-                push_event("brief", text)
-                _telegram(f"☀️ {text}")
+            _scheduler_once(brief_at)
         except Exception:
             logger.warning("Ultron scheduler error", exc_info=True)
         time.sleep(15)
