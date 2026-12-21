@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from collections.abc import Callable
 
@@ -20,6 +21,7 @@ Sender = Callable[[str], bool]  # True if sent
 PREFIX = "🤖 "
 
 _senders: dict[str, Sender] = {}
+_dedup_lock = threading.Lock()
 
 
 def register(name: str, sender: Sender) -> None:
@@ -52,17 +54,23 @@ def notify(
     marked before sending (so a crash never causes a double send).
     ``due``: latest time at which the message is still useful.
     """
-    from ultron.server import assistant_tools
-    from ultron.server.ultron_safety import redact
+    try:
+        from ultron.server import assistant_tools
+        from ultron.server.ultron_safety import redact
 
-    if due is not None and now() > due:
-        return False
-    if key is not None:
-        if assistant_tools._kv(f"notified:{key}") is not None:
+        if due is not None and now() > due:
             return False
-        assistant_tools._kv(f"notified:{key}", str(int(now())))
-    _ensure_telegram()
-    message = PREFIX + lang.fill_name(redact(text))
+        if key is not None:
+            with _dedup_lock:
+                if assistant_tools._kv(f"notified:{key}") is not None:
+                    return False
+                assistant_tools._kv(f"notified:{key}", str(int(now())))
+        _ensure_telegram()
+        body = lang.fill_name(redact(text))
+        message = body if body.startswith("🤖") else PREFIX + body
+    except Exception as exc:
+        logger.warning("notify(%s) failed: %s", kind, type(exc).__name__)
+        return False
     sent = False
     for name, sender in list(_senders.items()):
         try:
