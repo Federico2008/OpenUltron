@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,18 @@ done "2 plus 3 is 5."
 Never close, delete or change anything the request didn't ask for.
 Never type passwords, PINs or card numbers. If you can't do it, say why, then done."""
 
+_PROMPT_IT = (
+    "\nThe user speaks Italian. Write every say and done text in Italian, in short "
+    "natural sentences, and never address the user as 'signore' or 'sir'."
+)
+
+
+def _prompt() -> str:
+    from ultron import lang
+
+    return PROMPT + (_PROMPT_IT if lang.current() == "it" else "")
+
+
 _CMD = re.compile(
     r"^(?P<cmd>open|click|point|type|press|scroll|wait|say|done)\b\s*(?P<rest>.*)$",
     re.I,
@@ -119,11 +132,27 @@ def parse(line: str) -> tuple[str, dict[str, Any]] | None:
 # -- stop switches (Windows) ---------------------------------------------------------
 
 
+_REQ: dict[str, str] = {"why": ""}  # a stop asked from outside (WhatsApp STOP)
+
+
+def request_stop(reason: str) -> None:
+    """Ask the running Pilot loop to stop; a run that starts later ignores it."""
+    _REQ["why"] = reason or "Stopped."
+
+
 class _Stop:
-    """Esc twice within a second, or the user moving the mouse, stops a run."""
+    """Esc twice within a second, the user moving the mouse, or request_stop()."""
+
+    @property
+    def why(self) -> str:
+        return self._why or _REQ["why"]
+
+    @why.setter
+    def why(self, value: str) -> None:
+        self._why = value
 
     def __init__(self) -> None:
-        self.why = ""
+        self._why = ""
         self.quiet_until = 0.0  # our own Esc presses don't count
         self.cursor: tuple[int, int] | None = None
         self._done = threading.Event()
@@ -181,6 +210,77 @@ def active() -> bool:
     return STATE["on"]
 
 
+def _password_on_screen() -> bool:
+    from ultron.server import desktop_control
+
+    return desktop_control.password_on_screen()
+
+
+def _take_shot():  # noqa: ANN202 - a Path, or None
+    from ultron.server import desktop_control
+
+    return desktop_control.window_shot()
+
+
+SHOT_KEEP_S = 60  # the bridge reads the file within seconds; then it is deleted
+
+
+def _forget_later(path: Any) -> None:
+    def _rm() -> None:
+        try:
+            Path(path).unlink(missing_ok=True)
+            if Path(path).parent.name.startswith("ultron-pilot-"):
+                Path(path).parent.rmdir()  # its own temp folder, now empty
+        except OSError:
+            pass
+
+    t = threading.Timer(SHOT_KEEP_S, _rm)
+    t.daemon = True
+    t.start()
+
+
+def send_remote_shot(conv: str, caption: str) -> bool:
+    """Remote run: send the active window to the user's WhatsApp, unless a password
+    field is on screen. Never raises; does nothing when WhatsApp isn't linked."""
+    from ultron.server import remote_guard
+
+    if not remote_guard.is_remote(conv):
+        return False
+    try:
+        from ultron import whatsapp_link
+
+        wa = whatsapp_link.link()
+        if wa is None or _password_on_screen():
+            return False
+        path = _take_shot()
+        if not path:
+            return False
+        _forget_later(path)
+        return bool(wa.send_image(path, caption))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Pilot screenshot to WhatsApp failed: %s", type(exc).__name__)
+        return False
+
+
+def notify_waiting(conv: str, question: str) -> bool:
+    """Pilot stops to ask for a yes: tell the user, unless the question already goes
+    to WhatsApp. A yes typed in WhatsApp never reaches a PC conversation, so the
+    message asks for the answer at the PC. Runs in a thread; never raises."""
+    from ultron.server import remote_guard
+
+    text = " ".join(str(question).split())[:200]
+    if remote_guard.is_remote(conv) or not text:
+        return False
+    try:
+        from ultron import notify
+
+        notify.background("pilot", f"🖱️ Pilot aspetta: {text} Rispondi dal PC.")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Pilot notice failed: %s", type(exc).__name__)
+        return False
+
+
 def _status(text: str) -> None:
     STATE.update(status=text[:60], at=time.time())
 
@@ -208,12 +308,13 @@ def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
     the tools)."""
     import httpx
 
+    from ultron import lang
     from ultron.server import ultron_brain as b
 
     url, headers, model = b._endpoint(b.BRAIN_MODEL)
     body: dict[str, Any] = {
         "model": model,
-        "messages": messages,
+        "messages": lang.mask_messages(messages),
         "max_tokens": 400,
         "temperature": 0.1,
         "stream": True,
@@ -333,12 +434,15 @@ def _label(cmd: str, a: dict[str, Any]) -> str:
 
 def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915  -> Iterator[str]
     """Do the request, yielding what Ultron says. Ends on done, Esc twice or a nudge."""
-    from ultron.server import desktop_control, ultron_brain
+    from ultron import lang
+    from ultron.server import desktop_control, remote_guard, ultron_brain
 
     run_tool = run_tool or ultron_brain._run_tool
     if not _RUN.acquire(blocking=False):
-        yield "I'm already driving. Press Esc twice to stop me first."
+        yield lang.localize("I'm already driving. Press Esc twice to stop me first.")
         return
+    if not remote_guard.cancelled(conv):  # else the STOP was for this very task
+        _REQ["why"] = ""  # an old STOP must not kill this run
     stop = _Stop()
     STATE.update(step=0, since=time.time(), took=0.0)
     desktop_control.GLIDE = True  # the pointer flies to each target, so you see it move
@@ -363,6 +467,8 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
     linger = 2.5  # how long the cursor's last chip stays
 
     def finish(text: str, state: str) -> str:
+        text = lang.localize(text)
+        send_remote_shot(conv, "Ecco la finestra attiva.")
         _status(state)
         _cursor(
             state=state if state != "waiting for your yes" else "confirm",
@@ -382,10 +488,9 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             ok = not re.match(r"I couldn't|That isn't|Nothing to", result)
             done_lines.append(f'open "{first[1]}" -> {result[:160]}')
             if result.startswith("Prepared but NOT done"):
-                yield finish(
-                    ultron_brain._announce(ultron_brain._DRAFTS[conv]),
-                    "waiting for your yes",
-                )
+                ask = ultron_brain._announce(ultron_brain._DRAFTS[conv])
+                notify_waiting(conv, ask)
+                yield finish(ask, "waiting for your yes")
                 return
             if ok and not first[2]:
                 yield finish(result, "done")
@@ -399,7 +504,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             m = _WINDOW.search(screen)
             app = json.loads(f'"{m[1]}"') if m else ""
             msgs = [
-                {"role": "system", "content": PROMPT},
+                {"role": "system", "content": _prompt()},
                 {
                     "role": "user",
                     "content": f"Request: {said}\n\nDone so far:\n"
@@ -420,7 +525,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 elif stop.moved():  # but not between Ultron's own actions
                     break
                 if cmd == "say":
-                    yield a["text"] + " "
+                    yield lang.localize(a["text"]) + " "
                     continue
                 if cmd == "done":
                     # claimed right after acting: fine if the screen shows its numbers,
@@ -446,10 +551,9 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 acted = True
                 if result.startswith("Prepared but NOT done"):
                     linger = 8.0
-                    yield finish(
-                        ultron_brain._announce(ultron_brain._DRAFTS[conv]),
-                        "waiting for your yes",
-                    )
+                    ask = ultron_brain._announce(ultron_brain._DRAFTS[conv])
+                    notify_waiting(conv, ask)
+                    yield finish(ask, "waiting for your yes")
                     return
                 if cmd in _CHANGES:
                     opened = _opened_name(a["text"])
@@ -467,11 +571,20 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                     "stopped",
                 )
                 return
+        if remote_guard.is_remote(conv):  # "Continuo?": a yes replays the task
+            remote_guard.hold_plan(conv, said)
+        notify_waiting(conv, "ho fatto molti passaggi e non ho ancora finito.")
         yield finish(
-            "I stopped after several steps; tell me if there's more to do.", "done"
+            "Ho fatto molti passaggi e non ho ancora finito. Continuo?"
+            if remote_guard.is_remote(conv)
+            else "I stopped after several steps; tell me if there's more to do.",
+            "done",
         )
     except Exception as exc:
-        logger.warning("Pilot run failed: %s", exc)
+        logger.warning(
+            "Pilot run failed: %s",
+            type(exc).__name__ if remote_guard.is_remote(conv) else exc,
+        )
         _cursor(state="error")
         yield finish(
             "Pilot mode hit a problem talking to my brain. Try again in a moment.",

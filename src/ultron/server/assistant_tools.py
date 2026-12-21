@@ -27,16 +27,16 @@ import shutil
 import subprocess
 import threading
 import time
-import webbrowser
 from collections import deque
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import httpx
+import psutil
 import tomllib
 
+from ultron import lang
 from ultron.core.paths import get_config_dir
 from ultron.core.utils import open_path
 from ultron.server.ultron_safety import _lock, db, looks_secret
@@ -113,10 +113,29 @@ TOOLS = [
     ),
     _fn(
         "add_calendar_event",
-        "Add an event to the user's Google Calendar (opens it pre-filled; the user clicks Save). "
-        "'start' is local 'YYYY-MM-DD HH:MM'.",
+        "Add an event to the user's Google Calendar. 'start' is local 'YYYY-MM-DD HH:MM'.",
         {"title": _S, "start": _S, "minutes": _I},
         ["title", "start"],
+    ),
+    _fn(
+        "update_calendar_event",
+        "Change a Google Calendar event (id and calendar from calendar_events). "
+        "'start' is local 'YYYY-MM-DD HH:MM'.",
+        {
+            "event_id": _S,
+            "calendar_id": _S,
+            "title": _S,
+            "start": _S,
+            "minutes": _I,
+        },
+        ["event_id"],
+    ),
+    _fn(
+        "delete_calendar_event",
+        "Delete a Google Calendar event (id and calendar from calendar_events). "
+        "The user must confirm first.",
+        {"event_id": _S, "calendar_id": _S},
+        ["event_id"],
     ),
     _fn(
         "morning_brief",
@@ -301,7 +320,7 @@ def _telegram(text: str) -> None:
         try:
             httpx.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat, "text": text},
+                json={"chat_id": chat, "text": lang.fill_name(text)},
                 timeout=15,
             )
         except Exception as exc:  # never log the URL: it contains the token
@@ -317,42 +336,101 @@ def _kv(key: str, value: str | None = None) -> str | None:
         return row[0] if row else None
 
 
+def _scheduler_once(brief_at: str = "08:00") -> None:
+    """One pass: fire due reminders and, if it is time, the morning brief."""
+    from ultron import notify
+
+    with _lock, db() as con:
+        due = con.execute(
+            "SELECT id, text, due FROM reminders WHERE done=0 AND due<=?",
+            (time.time(),),
+        ).fetchall()
+        con.executemany(
+            "UPDATE reminders SET done=1 WHERE id=?", [(r[0],) for r in due]
+        )
+    for _id, text, due_at in due:
+        push_event("reminder", f"Reminder: {text}")
+        msg = lang.t("reminder").format(text=text)
+        if time.time() - due_at > _LATE_REMINDER_S:
+            when = f"{datetime.fromtimestamp(due_at):%H:%M}"
+            msg += " " + lang.t("reminder_late").format(time=when)
+        notify.notify("reminder", msg)
+    now = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    # ponytail: one brief per day, between the set time and noon (PC may boot late).
+    if (
+        brief_at
+        and f"{now:%H:%M}" >= brief_at
+        and now.hour < 12
+        and _kv("brief_sent") != today
+    ):
+        _kv("brief_sent", today)
+        from ultron.server import ultron_brain
+
+        text, _ = ultron_brain.reply(
+            "brief", [{"role": "user", "content": "Give me my morning brief."}]
+        )
+        text = ultron_brain.persona(text)
+        push_event("brief", text)
+        _telegram(f"☀️ {text}")
+
+
+_LATE_REMINDER_S = 300
+BATTERY_LOW = 15  # notify below this, unplugged
+BATTERY_RECOVERED = 20  # seen at or above this: a new discharge can start
+
+
+def battery_tick(sensors=psutil.sensors_battery, send=None) -> None:  # noqa: ANN001
+    """One "battery low" message per discharge. Never raises.
+
+    The discharge id is a counter in the kv, so restarting Ultron during the same
+    discharge does not notify again. It moves on once the battery was seen charging,
+    or at 20% or more (it may have charged while the PC was off), but only when the
+    current discharge was already notified.
+    """
+    try:
+        if send is None:
+            from ultron import notify
+
+            send = notify.notify
+        b = sensors()
+        if b is None or b.power_plugged is None:
+            return
+        cycle = int(_kv("battery:cycle") or 0)
+        done = _kv("battery:notified") == str(cycle)
+        if b.power_plugged or b.percent >= BATTERY_RECOVERED:
+            if done:
+                _kv("battery:cycle", str(cycle + 1))
+            return
+        if b.percent < BATTERY_LOW:
+            _kv("battery:notified", str(cycle))
+            send(
+                "battery",
+                f"🔋 Batteria al {int(b.percent)}%: collega il caricatore.",
+                key=f"battery:{cycle}",
+            )
+    except Exception as exc:
+        logger.warning("Battery check failed: %s", type(exc).__name__)
+
+
 def _scheduler() -> None:
     """Fire due reminders and the daily morning brief (checked every 15 s)."""
     brief_at = os.environ.get("ULTRON_BRIEF_TIME", "08:00")
     while True:
         try:
-            with _lock, db() as con:
-                due = con.execute(
-                    "SELECT id, text FROM reminders WHERE done=0 AND due<=?",
-                    (time.time(),),
-                ).fetchall()
-                con.executemany(
-                    "UPDATE reminders SET done=1 WHERE id=?", [(r[0],) for r in due]
-                )
-            for _id, text in due:
-                push_event("reminder", f"Reminder: {text}")
-                _telegram(f"⏰ Reminder: {text}")
-            now = datetime.now()
-            today = now.strftime("%Y-%m-%d")
-            # ponytail: one brief per day, between the set time and noon (PC may boot late).
-            if (
-                brief_at
-                and f"{now:%H:%M}" >= brief_at
-                and now.hour < 12
-                and _kv("brief_sent") != today
-            ):
-                _kv("brief_sent", today)
-                from ultron.server import ultron_brain
-
-                text, _ = ultron_brain.reply(
-                    "brief", [{"role": "user", "content": "Give me my morning brief."}]
-                )
-                text = ultron_brain.persona(text)
-                push_event("brief", text)
-                _telegram(f"☀️ {text}")
+            _scheduler_once(brief_at)
         except Exception:
             logger.warning("Ultron scheduler error", exc_info=True)
+        try:
+            from ultron import calendar_alerts
+
+            calendar_alerts.maybe_tick()  # ogni 5 min, in un thread suo
+        except Exception:
+            logger.warning("Ultron calendar alerts error", exc_info=True)
+        try:
+            battery_tick()
+        except Exception:
+            logger.warning("Ultron battery check error", exc_info=True)
         time.sleep(15)
 
 
@@ -413,11 +491,66 @@ def _day(raw: str | None) -> date:
         return date.today()
 
 
-def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, str]]:
+def _quando(dt: datetime) -> str:
+    d = dt.date()
+    word = (
+        "oggi"
+        if d == date.today()
+        else "domani"
+        if d == date.today() + timedelta(1)
+        else f"il {dt:%d/%m}"
+    )
+    return f"{word} alle {dt:%H:%M}"
+
+
+def _gcal_events(start: datetime, end: datetime) -> list[dict[str, str]]:
+    """Events, plus a note when an extra calendar can't be read."""
+    from ultron import gcal_link
+
+    out = []
+    for ev in gcal_link.list_events(start, end):
+        when = f"{ev.start:%a %d %b}" + ("" if ev.all_day else f" {ev.start:%H:%M}")
+        out.append(
+            {
+                "title": ev.title[:120],
+                "when": when,
+                "location": ev.location[:80],
+                "id": ev.id,
+                "calendar_id": ev.calendar_id,
+            }
+        )
+    if bad := gcal_link.unreadable():
+        which = ", ".join(map(str, bad))
+        out.append(
+            {
+                "note": f"Non riesco a leggere il calendario extra n. {which} di "
+                "ULTRON_CALENDARS: controlla l'ID in cloud-keys.env."
+            }
+        )
+    return out
+
+
+def calendar_events(
+    day: str | None = "today", days: int = 1
+) -> list[dict[str, str]] | str:
+    first = _day(day)
+    start = datetime.combine(first, datetime.min.time()).astimezone()
+    # mezzanotte locale del giorno dopo (un giorno con cambio d'ora non dura 24 ore)
+    end = datetime.combine(
+        first + timedelta(days=max(1, min(int(days or 1), 7))), datetime.min.time()
+    ).astimezone()
+    from ultron import gcal_link
+
+    if gcal_link.connected():
+        try:
+            return _gcal_events(start, end)
+        except gcal_link.GcalError as e:
+            return str(e)  # testo italiano per l'utente, mai l'eccezione
+    expired = gcal_link.expired_at() is not None
+    if expired and not os.environ.get("GOOGLE_CALENDAR_ICS", "").strip():
+        return gcal_link.EXPIRED_TEXT
     import recurring_ical_events
 
-    start = datetime.combine(_day(day), datetime.min.time()).astimezone()
-    end = start + timedelta(days=max(1, min(int(days or 1), 7)))
     out = []
     for ev in recurring_ical_events.of(_calendar()).between(start, end):
         s = ev.get("DTSTART").dt
@@ -432,6 +565,8 @@ def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, 
             }
         )
     out.sort(key=lambda e: e.pop("_sort"))
+    if expired:  # these come from the iCal address: say Google itself is off
+        out.insert(0, {"note": gcal_link.EXPIRED_TEXT})
     return out
 
 
@@ -462,7 +597,11 @@ def read_screen(question: str) -> str:
                 {
                     "role": "user",
                     "content": (question or "Describe what is on this screen.")
-                    + " Answer briefly in plain English.",
+                    + (
+                        " Rispondi brevemente in italiano semplice."
+                        if lang.current() == "it"
+                        else " Answer briefly in plain English."
+                    ),
                     "images": [base64.b64encode(buf.getvalue()).decode()],
                 }
             ],
@@ -695,19 +834,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             calendar_events(args.get("day"), args.get("days") or 1),
         )
 
-    if name == "add_calendar_event":
-        title = str(args.get("title", "")).strip()[:150]
-        start = _parse_when(args.get("start"), None)
-        if not title or start is None:
-            return "I need a title and a start time (local 'YYYY-MM-DD HH:MM')."
-        end = start + timedelta(minutes=int(args.get("minutes") or 60))
-        fmt = "%Y%m%dT%H%M%S"
-        url = (
-            "https://calendar.google.com/calendar/render?action=TEMPLATE"
-            f"&text={quote(title)}&dates={start:{fmt}}/{end:{fmt}}"
-        )
-        webbrowser.open(url)
-        return f"I've opened '{title}' for {_nice(start)} in Google Calendar. Ask the user to click Save there."
+    if name in ("add_calendar_event", "update_calendar_event", "delete_calendar_event"):
+        return _calendar_write(name, args)
 
     if name == "morning_brief":
         from ultron.server import ultron_brain
@@ -872,8 +1000,65 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
     return f"Unknown assistant tool {name}"
 
 
+def _calendar_write(name: str, args: dict[str, Any]) -> Any:
+    from ultron import gcal_link
+
+    if gcal_link.expired_at() is not None:
+        return gcal_link.EXPIRED_TEXT
+    if not gcal_link.connected():
+        return f"Google Calendar non è collegato. {gcal_link.CONNECT_HINT}"
+    try:
+        if name == "add_calendar_event":
+            title = str(args.get("title", "")).strip()[:150]
+            start = _parse_when(args.get("start"), None)
+            if not title or start is None:
+                return (
+                    "Mi servono un titolo e un orario di inizio ('AAAA-MM-GG HH:MM')."
+                )
+            ev = gcal_link.create_event(title, start, int(args.get("minutes") or 60))
+            return f"Ho aggiunto «{ev.title}» {_quando(ev.start)}."
+        event_id = str(args.get("event_id", "")).strip()
+        if not event_id:
+            return "Mi serve l'evento: cercalo prima con calendar_events."
+        cal = str(args.get("calendar_id") or "primary")
+        if name == "update_calendar_event":
+            start = _parse_when(args.get("start"), None) if args.get("start") else None
+            minutes = int(args["minutes"]) if args.get("minutes") else None
+            title = str(args["title"]).strip()[:150] if args.get("title") else None
+            ev = gcal_link.update_event(
+                event_id, title=title, start=start, minutes=minutes, calendar_id=cal
+            )
+            return f"Ho aggiornato «{ev.title}»: {_quando(ev.start)}."
+        # titolo e orario veri dall'evento, non quelli detti dal modello
+        real = gcal_link.get_event(event_id, cal)
+        title = real.title[:150]
+        if real.all_day:
+            when = _quando(real.start).split(" alle ")[0] + ", tutto il giorno"
+        else:
+            when = _quando(real.start)
+        part = f" ({when})"
+        return {
+            "confirm": f"I'm about to delete the calendar event “{title}”{part}. Say yes to delete it, or cancel.",
+            "action": "delete_calendar_event",
+            "args": {"event_id": event_id, "calendar_id": cal},
+        }
+    except gcal_link.GcalError as e:
+        return str(e)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Calendario: %s", type(e).__name__)
+        return "Non sono riuscito a usare Google Calendar."
+
+
 def execute(action: str, args: dict[str, Any]) -> str:
     """Run an action the user approved."""
+    if action == "delete_calendar_event":
+        from ultron import gcal_link
+
+        try:
+            gcal_link.delete_event(args["event_id"], args.get("calendar_id", "primary"))
+        except gcal_link.GcalError as e:
+            return str(e)
+        return "Deleted the calendar event."
     if action == "open_file":
         open_path(args["path"])  # approved by the user
         return f"Opened {Path(args['path']).name}."

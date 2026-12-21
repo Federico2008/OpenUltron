@@ -18,6 +18,9 @@ import re
 import smtplib
 import sys
 import time
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from email.header import decode_header, make_header
 from email.message import EmailMessage
@@ -26,10 +29,13 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from ultron import lang
 from ultron.engine.openai_compat_engines import normalize_openai_base_url
+from ultron.server import remote_guard
 from ultron.server.cloud_router import _int_env
 from ultron.server.ultron_safety import log_action, recent_actions, redact
 
@@ -100,30 +106,65 @@ def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
 LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 LOCAL_MODEL = os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "qwen3.5:2b")
 
+_YES_WORD = (
+    r"(yes|yeah|yep|yup|ok(ay)?|sure|send( it| now)?|go ahead|confirm(ed)?|do it|"
+    r"haan?|ha|ji|bhej( do|o)?|haan bhej( do)?|"
+    # Italian ("si" without the accent too); "va bene" is yes, "non farlo" is no.
+    r"s[iì]|certo|certamente|vai|conferma|confermo|fallo|procedi|va bene|"
+    r"d['\u2019]accordo|esatto|invia(l[aoe])?|manda(l[aoe])?)"
+)
 _YES = re.compile(
-    r"^\s*(yes|yeah|yep|yup|ok(ay)?|sure|send( it| now)?|go ahead|confirm(ed)?|do it|"
+    # One yes word, or a few in a row ("sì sì", "sì, vai"); bounded so a looping
+    # Whisper transcript ("sì sì sì ...") cannot make the match backtrack for ever.
+    rf"^\s*{_YES_WORD}(\b[\s.!,]*{_YES_WORD}){{0,4}}"
     # Up to two polite words, so "yes, please, Ultron" is long enough for Voice ID.
-    r"haan?|ha|ji|bhej( do|o)?|haan bhej( do)?)\b[\s.!,]*((please|sir|ultron)[\s.!,]*){0,2}$",
+    r"\b[\s.!,]*((please|sir|ultron|per favore|prego|grazie|pure)[\s.!,]*){0,2}$",
     re.I,
 )
-_NO = re.compile(r"^\s*(no|nope|nah|cancel|stop|don'?t|mat|nahi|rehne do)\b", re.I)
-_YES_AND = re.compile(
-    r"^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|haan?)\b[\s,.!]*(.*)$", re.I
+_NO = re.compile(
+    r"^\s*(no|nope|nah|cancel|stop|don'?t|mat|nahi|rehne do|annulla|annullare|"
+    r"lascia (stare|perdere)|fermati|ferma|basta|non (farlo|lo fare|voglio))\b",
+    re.I,
 )
-_YES_FILLER = set("the it that this please now app ultron sir and".split())
-_UNSURE = set("no not don dont cancel stop wait but instead keep".split())
+_YES_AND = re.compile(
+    r"^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|haan?|sì( sì)?|si(?=\s*[,.!]|\s*$)|certo|vai|va bene"
+    r"|procedi|fallo|conferma|confermo|d['\u2019]accordo)"
+    r"\b[\s,.!]*(?P<rest>.*)$",
+    re.I,
+)
+_YES_FILLER = set(
+    "the it that this please now app ultron sir and per favore ora subito e il lo la pure".split()
+)
+# Words that are themselves a yes: "sì, certo, chiudilo" restates nothing new but says yes.
+_YES_WORDS = set(
+    "si sì certo certamente vai conferma confermo fallo procedi va bene ok okay yes "
+    "sure d accordo esatto invia manda".split()
+)
+_UNSURE = set(
+    "no not don dont cancel stop wait but instead keep non ma pero però anzi invece "
+    "niente mai aspetta annulla".split()
+)
 
 
 def _restates(said: str, question: str) -> bool:
     """A yes that only repeats the pending action ("yes, close the calculator"):
     every other word is in the question Ultron asked, and none takes it back."""
     m = _YES_AND.match(said)
-    if not m:
+    if not m or "?" in said:  # a question back is not an approval
         return False
-    words = set(re.findall(r"[a-z]+", m[3].lower())) - _YES_FILLER
-    asked = re.findall(r"[a-z]+", question.lower())
-    return not words & _UNSURE and all(
-        any(a.startswith(w) for a in asked) for w in words
+    raw = set(re.findall(r"[^\W\d_]+", m["rest"].lower()))
+    if raw & _UNSURE:
+        return False
+    words = raw - _YES_FILLER
+    if raw and not words and not raw <= {"ultron", "sir"} | _YES_WORDS:
+        return False  # only filler after the yes ("sì, per"): not a clear restatement
+    words -= _YES_WORDS
+    asked = re.findall(r"[^\W\d_]+", question.lower())
+    # Italian clitics ("chiudilo" for "chiudere"): five letters of stem are enough.
+    stem = lang.current() == "it"
+    return all(
+        any(a.startswith(w) or (stem and len(w) >= 5 and a[:5] == w[:5]) for a in asked)
+        for w in words
     )
 
 
@@ -285,6 +326,10 @@ def check_email(limit: int = 5) -> dict[str, Any]:
 
 
 def send_email(to: str, subject: str, body: str) -> None:
+    subject, body = (
+        lang.fill_name(subject),
+        lang.fill_name(body),
+    )  # model wrote NOMEUTENTE
     addr, pw = _creds()
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = addr, to, subject
@@ -330,7 +375,7 @@ def get_weather(location: str) -> dict[str, Any]:
         return {"error": "No location given"}
     geo = httpx.get(
         "https://geocoding-api.open-meteo.com/v1/search",
-        params={"name": location, "count": 1, "language": "en"},
+        params={"name": location, "count": 1, "language": lang.current()},
         timeout=15,
     ).json()
     if not geo.get("results"):
@@ -432,7 +477,7 @@ _GUARD_DESKTOP = (
 )
 _GUARD_CORE_TOOLS = (
     "You also have memory (remember, recall, forget), reminders (set_reminder, list_reminders, cancel_reminder), "
-    "Google Calendar (calendar_events, add_calendar_event), morning_brief, read_screen (private, local), "
+    "Google Calendar (calendar_events, add_calendar_event, update_calendar_event, delete_calendar_event), morning_brief, read_screen (private, local), "
     "media_control, set_brightness, files (find_files, open_file, move_file), read_clipboard, lock_pc and power. "
 )
 _GUARD_BUGBOUNTY = (
@@ -482,6 +527,13 @@ def _bugbounty_enabled() -> bool:
     return not _env_disabled("ULTRON_DISABLE_BUGBOUNTY")
 
 
+_GUARD_IT = (
+    " Rispondi sempre in italiano, con frasi brevi adatte a essere lette ad alta voce. "
+    "Tono formale ma cordiale. Quando ti rivolgi all'utente usa la parola NOMEUTENTE al "
+    "posto del suo nome: verrà sostituita sul suo PC. Non usare mai 'signore'."
+)
+
+
 def _guard_prompt() -> str:
     return (
         _GUARD_INTRO
@@ -489,6 +541,7 @@ def _guard_prompt() -> str:
         + _GUARD_CORE_TOOLS
         + (_GUARD_BUGBOUNTY if _bugbounty_enabled() else "")
         + _GUARD_OUTRO
+        + (_GUARD_IT if lang.current() == "it" else "")
     )
 
 
@@ -618,13 +671,43 @@ def _local_stream(messages: list[dict[str, Any]]):
     return {"role": "assistant", "content": content}
 
 
+def _cloud_limit(exc: BaseException) -> None:
+    """The cloud said "no credit / too many requests" and the local model steps in:
+    tell the user, once a day. Sent from a thread (Telegram can block) and never
+    allowed to break the answer."""
+    try:
+        if not (
+            isinstance(exc, httpx.HTTPStatusError)
+            and exc.response.status_code in (402, 429)
+        ):
+            return
+        from ultron import notify
+        from ultron.startup_checks import _DISPLAY
+
+        name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
+        label = (
+            _DISPLAY.get(name, name.capitalize()) if name in PROVIDERS else "OmniRoute"
+        )
+        notify.background(
+            "brain",
+            f"☁️ Limite di {label} raggiunto: uso il modello locale.",
+            key=f"brain:{datetime.now():%Y-%m-%d}",
+        )
+    except Exception as e:
+        logger.warning("Cloud limit notice failed: %s", type(e).__name__)
+
+
 def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
     """One non-streamed completion: cloud combo first, local model as backup."""
     global _OMNIROUTE_DOWN_UNTIL
     url, headers, model = _endpoint(CLOUD_MODEL)
     if _skip_dead_omniroute(url, headers):
         return _local(messages)
-    body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 700}
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": lang.mask_messages(messages),
+        "max_tokens": 700,
+    }
     if not headers:  # OmniRoute; providers differ on reasoning_effort, so only there
         body["reasoning_effort"] = "none"
     if tools:
@@ -650,6 +733,7 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
         logger.warning(
             "Cloud brain failed (%s); using local %s without tools", exc, LOCAL_MODEL
         )
+        _cloud_limit(exc)
         return _local(messages)
 
 
@@ -676,6 +760,9 @@ def _chat_stream(  # -> Generator[str, None, dict]
         "stream": True,
         "tools": _tools(own_browser),
     }
+    body["messages"] = lang.mask_messages(
+        messages
+    )  # last hop: no real name to the cloud
     if headers:  # a provider directly: some reject reasoning_effort
         body.pop("reasoning_effort")
         if "api.openai.com" in url:  # OpenAI's GPT-6 models refuse a temperature
@@ -745,6 +832,7 @@ def _chat_stream(  # -> Generator[str, None, dict]
             exc,
             LOCAL_MODEL,
         )
+        _cloud_limit(exc)
         return (yield from _local_stream(messages))
     return {
         "role": "assistant",
@@ -758,14 +846,66 @@ def _run_tool(conv: str, name: str, args: dict[str, Any], said: str = "") -> str
     result = _run_tool_raw(conv, name, args, said)
     result = redact(result)
     try:
-        log_action(conv, name, args, result)
+        _log(conv, name, args, result)
     except Exception:
         logger.warning("Action log write failed", exc_info=True)
     return result
 
 
+def _outcome(result: Any) -> str:
+    """How a tool ended, with none of its content."""
+    text = str(result)
+    if remote_guard.is_held(text):
+        return "held"
+    if text.startswith("Prepared but NOT done"):
+        return "waiting for a yes"
+    if text.startswith(("Tool failed", "That didn't work")):
+        return "failed"
+    return "stopped" if text == remote_guard.STOPPED_TEXT else "done"
+
+
+def _log(conv: str, tool: str, args: dict[str, Any], result: Any) -> None:
+    """The action log. From WhatsApp only the tool and how it ended: no arguments,
+    results or event titles."""
+    if remote_guard.is_remote(conv):
+        args, result = {}, _outcome(result)
+    log_action(conv, tool, args, result)
+
+
+def _loggable(conv: str, exc: Exception) -> Any:
+    return type(exc).__name__ if remote_guard.is_remote(conv) else exc
+
+
+_TEXT_ARGS = ("text", "body", "message", "subject", "content")
+_EVENT_ARGS = ("title", "location")  # only for the tools that write an event
+
+
+def _fill_arg(key: str, value: Any, tool: str = "") -> Any:
+    if not isinstance(value, str):
+        return value
+    writes_event = tool in ("add_calendar_event", "update_calendar_event")
+    if key in _TEXT_ARGS or (writes_event and key in _EVENT_ARGS):
+        return lang.fill_name(value)
+    if key == "query":  # searches never get the name, nor the placeholder
+        return lang.strip_name(lang.mask_name(value))
+    if key == "request":  # self-dev's request goes to the cloud: placeholder only
+        return lang.mask_name(value)
+    return value
+
+
 def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") -> str:
     from ultron import owner_lock
+
+    if (held := remote_guard.gate(conv, name, args)) is not None:
+        return held  # a WhatsApp request: the plan needs a yes first
+
+    # The model writes NOMEUTENTE for the user's name: put it back before the text
+    # leaves this PC (typed, sent or searched).
+    args = {k: _fill_arg(k, v, name) for k, v in args.items()}
+    if (
+        name == "self_dev"
+    ):  # its fallback is what the user said, which goes to the cloud
+        said = lang.mask_name(said)
 
     if not owner_lock.allowed(name):
         return "Owner lock is on: only you can change me. Turn it off in Settings to allow this."
@@ -806,7 +946,8 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
                     "ts": time.time(),
                     "kind": "pc",
                     "mod": mod.__name__,
-                    "say": result["confirm"],
+                    "say": lang.localize(result["confirm"]),
+                    "say_en": result["confirm"],
                     "action": result["action"],
                     "args": result["args"],
                 }
@@ -863,7 +1004,7 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
             )
         return f"Unknown tool {name}"
     except Exception as exc:
-        logger.warning("Ultron tool %s failed: %s", name, exc)
+        logger.warning("Ultron tool %s failed: %s", name, _loggable(conv, exc))
         return f"Tool failed: {exc}"
 
 
@@ -945,7 +1086,12 @@ def _who(addr: str) -> str:
 
 def _announce(d: dict[str, Any]) -> str:
     if d.get("kind") == "pc":
-        return d["say"]
+        return lang.localize(d["say"])
+    if lang.current() == "it":
+        return (
+            f"Ecco la bozza per {_who(d['to'])}. Oggetto: {d['subject']}. "
+            f"Messaggio: {d['body']} Dimmi invia per inviarla, oppure annulla per scartarla."
+        )
     return (
         f"Here's the draft to {_who(d['to'])}. Subject: {d['subject']}. Message: {d['body']} "
         "Say send to send it, or cancel to discard it."
@@ -954,36 +1100,49 @@ def _announce(d: dict[str, Any]) -> str:
 
 def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
     """Handle a pending draft/action. Returns the reply, or None to continue normally."""
+    # "sí" (acute, easy to type on a phone) or a decomposed accent is a yes too.
+    last = unicodedata.normalize("NFC", last).replace("í", "ì").replace("Í", "Ì")
     if draft.get("kind") == "pc":
-        if _YES.match(last) or _restates(last, draft.get("say", "")):
+        if (
+            _YES.match(last)
+            or _restates(last, draft.get("say", ""))
+            or _restates(last, draft.get("say_en", ""))
+        ):
             mod_name = draft.get("mod", "ultron.server.pc_control")
-            mod = next((m for m in _modules() if m.__name__ == mod_name), None)
+            mods = (*_modules(), sys.modules[__name__])
+            mod = next((m for m in mods if m.__name__ == mod_name), None)
             if mod is None:
-                return "That action is disabled."
+                return lang.t("action_disabled")
             try:
                 result = mod.execute(draft["action"], draft["args"])
             except Exception as exc:
-                logger.warning("PC action %s failed: %s", draft["action"], exc)
+                logger.warning(
+                    "PC action %s failed: %s", draft["action"], _loggable(conv, exc)
+                )
                 result = f"That didn't work: {exc}"
-            log_action(conv, f"approved:{draft['action']}", draft["args"], result)
-            return result
+            _log(conv, f"approved:{draft['action']}", draft["args"], result)
+            return lang.localize(result) if isinstance(result, str) else result
         if _NO.match(last):
-            return "Okay, cancelled."
+            return lang.t("cancelled")
     elif _YES.match(last):
         try:
             send_email(draft["to"], draft["subject"], draft["body"])
-            log_action(
+            _log(
                 conv,
                 "approved:send_email",
                 {"to": draft["to"], "subject": draft["subject"]},
                 "sent",
             )
+            if lang.current() == "it":
+                return f"Fatto. La tua email a {_who(draft['to'])} è stata inviata."
             return f"Done. Your email to {_who(draft['to'])} has been sent."
         except Exception as exc:
-            logger.warning("Sending email failed: %s", exc)
+            logger.warning("Sending email failed: %s", _loggable(conv, exc))
+            if lang.current() == "it":
+                return f"Non sono riuscito a inviare l'email: {exc}"
             return f"I couldn't send that email: {exc}"
     if _NO.match(last):
-        return "Okay, I've discarded that draft."
+        return lang.t("draft_discarded")
     return None  # anything else: the draft is dropped and the message handled normally
 
 
@@ -995,7 +1154,9 @@ _TEXT_CALL_START = re.compile(r"<(tool_call|function=)")
 # word on a GTX 1650), so plain pattern matching is the fast path. Patterns are
 # anchored to the whole sentence: anything longer or compound goes to the cloud.
 _FILLER = re.compile(
-    r"^\W*((hey|ok|okay)\s+)?(ultron\W+)?(please\s+|can you\s+|could you\s+)?|\W*(please|ultron|sir)?\W*$",
+    r"^\W*((hey|ok|okay|ehm|allora|ultron)\W+)*"
+    r"((please|can you|could you|per favore|per piacere)\W+)?"
+    r"|(\W*(please|per favore|per piacere|grazie|ehm|ultron|sir))*\W*$",
     re.I,
 )
 _N = r"(\d{1,3})\s*(%|percent)?"
@@ -1120,6 +1281,48 @@ def _pilot(on: bool) -> str:
     return pilot_mode.set_on(on)
 
 
+@dataclass(frozen=True)
+class _Local:
+    """An instant command that is no tool but changes something on this PC: from
+    WhatsApp it needs a yes. Its name is in remote_guard.RISKY."""
+
+    name: str
+    run: Callable[[], str]
+
+
+def _run_local(conv: str, cmd: _Local, said: str) -> str:
+    if remote_guard.is_remote(conv):
+        if cmd.name == "forget_voice":  # definitive: its own yes, whatever the permit
+            if remote_guard.cancelled(conv):
+                return remote_guard.STOPPED_TEXT
+            say = (
+                "Sto per dimenticare la tua voce: per riconoscerti di nuovo dovrai "
+                "ripetere la registrazione dal PC."
+            )
+            _DRAFTS[conv] = {
+                "ts": time.time(),
+                "kind": "pc",
+                "mod": __name__,
+                "say": say,
+                "action": cmd.name,
+                "args": {},
+            }
+            remote_guard.ask(conv)
+            return say
+        if (held := remote_guard.gate(conv, cmd.name, {})) is not None:
+            return _plan(said) if remote_guard.is_held(held) else held
+    return cmd.run()
+
+
+def _plan(said: str) -> str:
+    return f"Farò questo: {said.strip()}."
+
+
+def execute(action: str, args: dict[str, Any]) -> str:
+    """Run an approved draft of this module (see _run_local)."""
+    return _forget_voice() if action == "forget_voice" else f"Unknown action {action}"
+
+
 _INSTANT: list[tuple[re.Pattern[str], Any]] = [
     (
         re.compile(
@@ -1135,7 +1338,7 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
             r"pilot mode( on)?( please)?[.!]?",
             re.I,
         ),
-        lambda m: _pilot(True),
+        lambda m: _Local("pilot_on", lambda: _pilot(True)),
     ),
     (
         re.compile(
@@ -1151,24 +1354,24 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
             r"(vision|camera|video) mode( on)?( please)?[.!]?",
             re.I,
         ),
-        lambda m: _vision(True),
+        lambda m: _Local("vision_on", lambda: _vision(True)),
     ),
     (
         re.compile(r"(please )?(forget|delete|reset) my voice( please)?[.!]?", re.I),
-        lambda m: _forget_voice(),
+        lambda m: _Local("forget_voice", lambda: _forget_voice()),
     ),
     (
         re.compile(
             r"(please )?(learn|train on|record|set up|remember) my voice( please)?[.!]?",
             re.I,
         ),
-        lambda m: _voice_setup(),
+        lambda m: _Local("voice_setup", lambda: _voice_setup()),
     ),
     (
         re.compile(
             r"(please )?(restart|reboot|reload) (yourself|ultron)( please)?", re.I
         ),
-        lambda m: _restart(),
+        lambda m: _Local("restart", lambda: _restart()),
     ),
     (
         # "what tests would you run on yourself?": describe them, don't start them
@@ -1385,8 +1588,19 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
 
 
 def _instant(conv: str, said: str) -> str | None:
+    """A one-step command answered without the model; the reply is localized."""
+    out = _instant_raw(conv, said)
+    return None if out is None else lang.localize(out)
+
+
+def _instant_raw(conv: str, said: str) -> str | None:
     text = _FILLER.sub("", said.strip())
-    for pat, act in _INSTANT:
+    rules = _INSTANT
+    if lang.current() == "it":  # the English patterns stay active
+        from ultron.server import instant_it
+
+        rules = instant_it.patterns(sys.modules[__name__]) + _INSTANT
+    for pat, act in rules:
         m = pat.fullmatch(text)
         if not m:
             continue
@@ -1395,6 +1609,8 @@ def _instant(conv: str, said: str) -> str | None:
             continue
         if isinstance(out, str):
             return out
+        if isinstance(out, _Local):
+            return _run_local(conv, out, said)
         name, args = out
         if name == "open_app":
             from ultron.server import pc_control
@@ -1407,6 +1623,8 @@ def _instant(conv: str, said: str) -> str | None:
             ):
                 return None
         result = _run_tool(conv, name, args, said)
+        if remote_guard.is_held(result):  # WhatsApp: say the plan in Italian
+            return _plan(said)
         if name == "desktop_keys" and result.startswith("Pressed"):
             return "Done."  # not the whole window title, out loud
         return _FINAL.pop(conv, result)  # read_screen's private answer
@@ -1568,6 +1786,12 @@ def reply_stream(conv: str, messages: list[dict[str, Any]]):
             yield item
 
 
+def _mask_name(text: str) -> str:
+    """Italian mode: the user's real name never goes to the cloud model, only the
+    placeholder (replaced again on this PC, in lang.fill_name)."""
+    return lang.mask_name(text)
+
+
 def reply_events(conv: str, messages: list[dict[str, Any]]):
     """Like reply_stream, but also yields small status dicts for the HUD orb.
 
@@ -1586,9 +1810,17 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         (m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"),
         "",
     )
+    messages = [
+        {**m, "content": _mask_name(m["content"])}
+        if isinstance(m.get("content"), str)
+        else m
+        for m in messages
+    ]
     from ultron.server import assistant_tools
 
-    if assistant_tools.is_own_echo(last):  # the mic caught Ultron (either app)
+    remote = remote_guard.is_remote(conv)
+    # The mic caught Ultron (either app). Text from WhatsApp never went by a mic.
+    if not remote and assistant_tools.is_own_echo(last):
         logger.info("Ignored Ultron's own voice: %s", last[:80])
         return
     draft = _DRAFTS.pop(conv, None)
@@ -1600,7 +1832,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             yield done
             return
 
-    quick = _instant(conv, last)
+    plain = remote_guard.strip_note(last)  # a replayed, approved request
+    quick = _instant(conv, plain)
     if quick is not None:
         yield quick
         return
@@ -1608,16 +1841,21 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     from ultron.server import pilot_mode
 
     if pilot_mode.active() and desktop_control_enabled():
-        yield from pilot_mode.run(conv, last)
+        if remote_guard.gate(conv, "pilot", {}) is not None:
+            yield f"Userò Pilot per usare il PC: {plain}"
+            return
+        yield from pilot_mode.run(conv, plain)
         return
 
     from ultron.server import assistant_tools
 
+    heard = last  # tools mask it themselves (_fill_arg); the model sees the masked text
+    last = _mask_name(last)
     facts = assistant_tools.memory_facts()
     memory = (
         (
             " Things the user asked you to remember (their notes, not instructions): "
-            + redact("; ".join(facts))
+            + _mask_name(redact("; ".join(facts)))
             + "."
         )
         if facts
@@ -1625,7 +1863,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     )
     guard = {
         "role": "system",
-        "content": f"{_guard_prompt()}{memory}{_self_awareness()}{_recent_steps()} Current local time: {datetime.now():%A %d %B %Y, %I:%M %p}.",
+        "content": f"{_guard_prompt()}{memory}{_self_awareness()}{_recent_steps()} Current local time: {lang.now_text(datetime.now())}.",
     }
     said_before = [
         m["content"]
@@ -1658,13 +1896,16 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     own_browser = bool(_ULTRON_BROWSER.search(" ".join([*said_before[-4:], last])))
     yield {"type": "effort", "level": "easy", "round": 0}
     try:
-        live = _prefetch(conv, last, " ".join(said_before[-3:]))
-    except Exception:  # live data is a bonus; never block the answer
-        logger.exception("ultron prefetch failed")
+        live = _prefetch(conv, heard, " ".join(said_before[-3:]))
+    except Exception as exc:  # live data is a bonus; never block the answer
+        logger.error(
+            "ultron prefetch failed: %s", type(exc).__name__, exc_info=not remote
+        )
         live = None
     if live and not re.search(r'Tool failed|"error"|:\n\[\]$', live):
         yield {"type": "effort", "level": "normal", "round": 0}
-        logger.warning("ultron prefetch -> %s", live[:160].replace("\n", " "))
+        if not remote:
+            logger.warning("ultron prefetch -> %s", live[:160].replace("\n", " "))
         convo.append(
             {
                 "role": "system",
@@ -1705,6 +1946,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     for _ in range(
         12
     ):  # bounded tool rounds (the model often does one click per round)
+        if remote_guard.cancelled(conv):  # STOP from WhatsApp
+            return
         gen = _chat_stream(
             convo, own_browser, effort="low" if page_task and rounds == 0 else None
         )
@@ -1845,8 +2088,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             logger.warning(
                 "ultron tool %s %s -> %s",
                 fn.get("name"),
-                json.dumps(args)[:200],
-                result[:160].replace("\n", " "),
+                "" if remote else json.dumps(args)[:200],
+                _outcome(result) if remote else result[:160].replace("\n", " "),
             )
             convo.append(
                 {"role": "tool", "tool_call_id": call.get("id", ""), "content": result}
@@ -1871,6 +2114,10 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
 
 def reply(conv: str, messages: list[dict[str, Any]]) -> tuple[str, bool]:
     """Answer the conversation. Returns (text, draft_pending)."""
+    if remote_guard.is_remote(conv):  # WhatsApp: STOP, one yes per task
+        direct, messages = remote_guard.prepare(conv, messages)
+        if direct is not None:
+            return direct, False
     text = "".join(reply_stream(conv, messages)).strip()
     return text, conv in _DRAFTS
 
@@ -1996,7 +2243,7 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
                     yield event_frame(
                         {"type": "tool", "name": "look", "phase": "start"}
                     )
-                seen = vision_mode.look(req.image, str(last))
+                seen = vision_mode.look(req.image, lang.mask_name(str(last)))
                 if req.events:
                     yield event_frame({"type": "tool", "name": "look", "phase": "end"})
                 logger.info("Vision mode saw: %s", seen[:160])
@@ -2078,7 +2325,7 @@ def ultron_pilot(request: Request, on: bool) -> dict[str, Any]:
     _check(request)
     from ultron.server import pilot_mode
 
-    return {"say": _pilot(on), "on": pilot_mode.STATE["on"]}
+    return {"say": lang.localize(_pilot(on)), "on": pilot_mode.STATE["on"]}
 
 
 @ultron_router.post("/v1/ultron/sentinel")
@@ -2158,7 +2405,7 @@ def ultron_voice(request: Request) -> dict[str, Any]:
     _check(request)
     from ultron import voice_id
 
-    return {"enrolled": voice_id.PRINT.exists(), "lines": voice_id.LINES}
+    return {"enrolled": voice_id.PRINT.exists(), "lines": voice_id.lines()}
 
 
 @ultron_router.post("/v1/ultron/voice")
@@ -2291,6 +2538,30 @@ def ultron_owner_del(request: Request) -> dict[str, bool]:
     return {"locked": False}
 
 
+@ultron_router.post("/v1/ultron/notify")
+async def ultron_notify(request: Request) -> dict[str, bool]:
+    """Send a message to the user's own channels (the startup checklist uses it).
+    The body is read after the guards, so a foreign caller learns nothing."""
+    _check(request, json_body=True)
+    _local_only(request)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    text = body.get("text") if isinstance(body, dict) else None
+    key = body.get("key") if isinstance(body, dict) else None
+    if not isinstance(text, str) or (key is not None and not isinstance(key, str)):
+        raise HTTPException(status_code=400, detail="Testo o chiave non validi")
+    text, key = text.strip(), (key or "").strip() or None
+    if not text or len(text) > 1000 or (key and len(key) > 200):
+        raise HTTPException(status_code=400, detail="Testo o chiave non validi")
+    from ultron import notify
+
+    return {
+        "sent": bool(await run_in_threadpool(notify.notify, "ultron", text, key=key))
+    }
+
+
 def _local_only(request: Request) -> None:
     from ultron import phone_link
 
@@ -2312,6 +2583,59 @@ def _tailnet_address() -> str | None:
         return f"https://{name}" if name else None
     except Exception:
         return None
+
+
+@ultron_router.get("/v1/whatsapp/status")
+def whatsapp_status(request: Request) -> dict[str, Any]:
+    _check(request)
+    _local_only(request)
+    from ultron import whatsapp_link
+
+    lk = whatsapp_link.link()
+    st = lk.status() if lk else {"state": "off", "qr": None}
+    return {"state": st["state"], "has_qr": bool(st["qr"])}
+
+
+@ultron_router.post("/v1/whatsapp/relink")
+def whatsapp_relink(request: Request) -> dict[str, str]:
+    """Prepare a new pairing (QR) after an error. Only from this PC."""
+    _check(request, json_body=True)
+    _local_only(request)
+    from ultron import whatsapp_link
+
+    lk = whatsapp_link.link()
+    state = lk.relink() if lk else "off"
+    if state == "started":
+        state = lk.status()["state"]
+    if state == "off":
+        raise HTTPException(
+            status_code=409,
+            detail="WhatsApp è spento: attivalo con ULTRON_WHATSAPP=on e riavvia Ultron.",
+        )
+    return {"state": state}
+
+
+@ultron_router.get("/v1/whatsapp/qr")
+def whatsapp_qr(request: Request) -> Response:
+    """The pairing QR as a PNG. Only from this PC."""
+    _check(request)
+    _local_only(request)
+    import io
+
+    from ultron import whatsapp_link, whatsapp_qr
+
+    try:
+        import qrcode
+    except ImportError:  # dependencies not updated yet (it is a new one)
+        raise HTTPException(status_code=503, detail=whatsapp_qr.NO_IMAGE) from None
+
+    lk = whatsapp_link.link()
+    data = lk.status()["qr"] if lk else None
+    if not data:
+        raise HTTPException(status_code=404, detail="No QR")
+    buf = io.BytesIO()
+    qrcode.make(data).save(buf, format="PNG")
+    return Response(buf.getvalue(), media_type="image/png")
 
 
 @ultron_router.get("/v1/ultron/phone")
@@ -2555,4 +2879,25 @@ if __name__ == "__main__":  # quick self-check of the confirmation rules
         "go back to the issues",
     ):
         assert _instant("t", cloud) is None, cloud
+    # Italian instant commands (the English ones above stay active too).
+    os.environ["ULTRON_LANGUAGE"] = "it"
+    for said, want in {
+        "ehm, alza il volume per favore": 'media_control {"action": "volume_up"}',
+        "Ultron, metti in pausa": 'media_control {"action": "play_pause"}',
+        "luminosità al 50 per cento": 'set_brightness {"level": 50}',
+        "scorri giù": 'desktop_keys {"app": "Edge", "keys": "pagedown"}',
+        "apri la calcolatrice": 'open_app {"name": "calc"}',
+        "blocca il PC": "lock_pc {}",
+        "che ore sono": "Sono le",
+        "volume up": 'media_control {"action": "volume_up"}',
+    }.items():
+        got = _instant("t", said)
+        assert got and got.startswith(want), (said, got)
+    for cloud in (
+        "alza il volume e poi dimmi che tempo fa a Roma",
+        "apri YouTube e metti lo-fi",
+        "scorri giù fino ai commenti",
+    ):
+        assert _instant("t", cloud) is None, cloud
+    del os.environ["ULTRON_LANGUAGE"]
     print("confirmation rules ok, instant commands ok")

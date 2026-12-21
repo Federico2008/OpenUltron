@@ -664,6 +664,38 @@ def _snapshot(win: Any, fresh: bool = False, unnamed: bool = False) -> list[_El]
     return els
 
 
+def password_on_screen() -> bool:
+    """Does the active window show a password field? (same detection as _point)"""
+    try:
+        win = _window("")
+        return win is None or any(e.password for e in _snapshot(win, fresh=True))
+    except Exception:  # noqa: BLE001 - unsure counts as yes: no picture
+        return True
+
+
+def window_shot():  # noqa: ANN201 - a Path, or None
+    """JPEG of the active window in a private temp file, for WhatsApp."""
+    import tempfile
+    from pathlib import Path
+
+    from PIL import ImageGrab
+
+    win = _window("")
+    if win is None:
+        return None
+    r = win.BoundingRectangle
+    sw, sh = _user32.GetSystemMetrics(0), _user32.GetSystemMetrics(1)
+    box = (max(r.left, 0), max(r.top, 0), min(r.right, sw), min(r.bottom, sh))
+    img = ImageGrab.grab(bbox=box).convert("RGB")
+    k = min(1.0, 1280 / img.width)
+    if k < 1:
+        img = img.resize((round(img.width * k), round(img.height * k)))
+    folder = Path(tempfile.mkdtemp(prefix="ultron-pilot-"))  # private (0700)
+    name = folder / "window.jpg"
+    img.save(name, "JPEG", quality=80)
+    return name
+
+
 def _texts(win: Any, limit: int = 15) -> list[str]:
     """Short text the window shows (Calculator's "Display is 42", a dialog's message):
     the controls list only has things to click, so results would be invisible."""

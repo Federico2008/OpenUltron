@@ -37,7 +37,7 @@ from urllib.parse import urlparse
 import httpx
 import numpy as np
 
-from ultron import voice_id
+from ultron import lang, stt_fast, voice_id
 from ultron.core.paths import get_config_dir
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,18 +64,22 @@ _DEFAULTS = {
     "pause_s": 1.1,
 }
 _HALLUCINATION = re.compile(
-    r"^\W*(thank you|thanks for watching|you|bye|\.+|okay)\W*$", re.I
+    r"^\W*(thank you|thanks for watching|you|bye|\.+|okay"
+    r"|sottotitoli (creati|a cura|e revisione)\b.*|grazie per (la visione|aver guardato)|grazie a tutti)\W*$",
+    re.I,
 )
 _STOP = re.compile(
-    r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup)\b\W*$", re.I
+    r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup|basta|fermati|zitto|zitta|silenzio)\b\W*$",
+    re.I,
 )
 # ponytail: speech-to-text spellings of "Ultron"; add more here if it misses you.
-_ULTRON = r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultrón)"
-_WAKE_PREFIX = re.compile(r"^\W*(hey|hi|he|okay|ok)?\W*" + _ULTRON + r"\b\W*", re.I)
+_ULTRON = r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultrón|ultròn)"
+_WAKE_PREFIX = re.compile(
+    r"^\W*(hey|hi|he|okay|ok|ehi|ciao)?\W*" + _ULTRON + r"\b\W*", re.I
+)
 _WAKE_ANY = re.compile(
     r"\b" + _ULTRON + r"\b", re.I
 )  # detection: "Ultron" anywhere in the burst
-_STT_HINTS = "Ultron, bug bounty, recon, scope, findings, Telegram, Gmail, calendar, reminder, YouTube, Chrome."
 _VIRTUAL = re.compile(
     r"virtual|oculus|vad|stereo mix|sound mapper|hands-free|cable|voicemeeter", re.I
 )
@@ -176,6 +180,8 @@ def _uses_local_omniroute() -> bool:
 
 
 def _stt_language() -> str:
+    if lang.current() == "it":
+        return "it"
     return os.environ.get("ULTRON_STT_LANGUAGE", "").strip().lower() or "en"
 
 
@@ -451,6 +457,7 @@ def _persona(text: str) -> str:
     from ultron.engine.openai_compat_engines import OmniRouteEngine
 
     text = OmniRouteEngine._persona(text)
+    text = lang.fill_name(text)
     creator = os.environ.get("ULTRON_CREATOR", "").strip()
     if creator:  # swapped in on this PC only, right before speaking
         text = re.sub(
@@ -463,22 +470,18 @@ def _persona(text: str) -> str:
 
 
 class Brain:
-    SYSTEM = (
-        "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
-        "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
-        "You are speaking out loud: answer in one to three short sentences, no lists or markdown."
-    )
-
     def __init__(self, mouth: Mouth):
         self.mouth = mouth
         self.history: list[dict] = []
 
-    @classmethod
-    def system_prompt(cls) -> str:
+    @staticmethod
+    def system_prompt() -> str:
+        system = lang.t("desktop_system")
         reply_language = os.environ.get("ULTRON_REPLY_LANGUAGE", "").strip()
-        if not reply_language:
-            return cls.SYSTEM
-        return f"{cls.SYSTEM} Always reply in {reply_language}, whatever language the request is in."
+        # ULTRON_LANGUAGE=it already says "always in Italian": never add a second language.
+        if not reply_language or lang.current() == "it":
+            return system
+        return f"{system} Always reply in {reply_language}, whatever language the request is in."
 
     def ask(self, text: str, on_text=None) -> str:
         self.history.append({"role": "user", "content": text})
@@ -487,7 +490,7 @@ class Brain:
             {"role": "user", "content": "Who are you, and are you made by NVIDIA?"},
             {
                 "role": "assistant",
-                "content": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
+                "content": lang.t("who_am_i"),
             },
             *self.history[-12:],
         ]
@@ -511,7 +514,7 @@ class Brain:
                         pending = pending[m.end() :]
         except Exception as exc:
             log.warning("Brain request failed: %s", exc)
-            full = full or "Sorry sir, I can't reach my brain right now."
+            full = full or lang.t("brain_down")
             pending = pending or full
         if gen == self.mouth.gen:
             self.mouth.say(_persona(pending))
@@ -574,19 +577,29 @@ class Ears:
 
         # No ready-made offline "Ultron" detector exists, so a tiny Whisper model checks the
         # first moment of every burst of speech (~0.3 s on an idle CPU), then base.en hears the rest.
-        wake = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=2)
-        stt = WhisperModel(
-            os.environ.get("ULTRON_DESKTOP_STT", "base.en"),
-            device="cpu",
-            compute_type="int8",
+        cfg = stt_fast.stt_config()
+        if lang.current() != "it":  # English: exactly as before the Italian work
+            wake = WhisperModel(
+                cfg.wake_model, device="cpu", compute_type="int8", cpu_threads=2
+            )
+            stt = WhisperModel(cfg.stt_model, device="cpu", compute_type="int8")
+            return wake, stt
+        threads = stt_fast.cpu_threads()
+        wake = WhisperModel(
+            cfg.wake_model, device="cpu", compute_type="int8", cpu_threads=threads
         )
+        stt = WhisperModel(
+            cfg.stt_model, device="cpu", compute_type="int8", cpu_threads=threads
+        )
+        stt_fast.warm(wake)
+        stt_fast.warm(stt)
         return wake, stt
 
     @staticmethod
     def burst_text(wake, audio: np.ndarray) -> str:
         segs, _ = wake.transcribe(
             audio,
-            language="en",
+            language=stt_fast.stt_config().language,
             beam_size=1,
             hotwords="Ultron",
             without_timestamps=True,
@@ -704,43 +717,74 @@ class Ears:
                     "speaking" if mouth.speaking else "follow" if follow else "idle"
                 )
 
+    @staticmethod
+    def _transcribe(stt, audio: np.ndarray, should_stop=None) -> str:
+        # beam 5 + the words Ultron hears most: as fast as greedy here, fewer mishearings
+        # ("bug boundary"). For more accuracy set ULTRON_DESKTOP_STT=small (about 4x slower on CPU).
+        cfg = stt_fast.stt_config()
+        segs, _ = stt.transcribe(
+            audio,
+            language=_stt_language(),
+            beam_size=stt_fast.beam_for(len(audio) / SR),
+            vad_filter=True,
+            initial_prompt=cfg.hints,
+            hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None,
+        )
+        parts = []
+        for (
+            seg
+        ) in segs:  # lazy generator: a stale speculation can stop between segments
+            if should_stop is not None and should_stop():
+                break
+            parts.append(seg.text)
+        return " ".join(parts).strip()
+
     def _hear(self, stream, stt, frames, noise, wake_word: bool) -> None:
         s = self.app.s
         start = last_voice = time.time()
         voiced = bool(frames)
+        spec = (
+            stt_fast.Speculative(
+                lambda a: self._transcribe(stt, a),
+                abortable=lambda a, stop: self._transcribe(stt, a, stop),
+            )
+            if lang.current() == "it"
+            else None
+        )
         while time.time() - start < 20:
             chunk = stream.read(CHUNK)[0][:, 0]
             frames.append(chunk)
-            if float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) > max(
+            loud = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) > max(
                 noise * 2.5, 400
-            ):
+            )
+            if loud:
                 last_voice, voiced = time.time(), True
-            if voiced and time.time() - last_voice > s["pause_s"]:
+            silent = time.time() - last_voice
+            if voiced and silent > s["pause_s"]:
                 break
+            if spec is not None and voiced:
+                spec.tick(loud, silent, frames)
             if not voiced and time.time() - start > 5:
                 self.app.set_state("idle")
                 if wake_word:
-                    self.app.mouth.say("Yes, sir?")
+                    self.app.mouth.say(lang.fill_name(lang.t("yes_name")))
                     self.app.conversing = True
                 return
-        audio = np.concatenate(frames).astype(np.float32) / 32768.0
-        self.app.set_state("thinking")
-        # beam 5 + the words Ultron hears most: as fast as greedy here, fewer mishearings
-        # ("bug boundary"). For more accuracy set ULTRON_DESKTOP_STT=small (about 4x slower on CPU).
-        segs, _ = stt.transcribe(
-            audio,
-            language=_stt_language(),
-            beam_size=5,
-            vad_filter=True,
-            initial_prompt=_STT_HINTS,
-            hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None,
+        # No new speech since the speculation: reuse exactly the audio it covers. The
+        # sub-threshold trailing frames are dropped, same as endpointing would trim them.
+        covered = spec.covered if spec else None
+        audio = (
+            covered
+            if covered is not None
+            else np.concatenate(frames).astype(np.float32) / 32768.0
         )
-        text = " ".join(seg.text for seg in segs).strip()
+        self.app.set_state("thinking")
+        text = spec.result(audio) if spec else self._transcribe(stt, audio)
         text = _WAKE_PREFIX.sub("", text).strip()
         log.info("Heard: %s", text[:200])
         if not text or _HALLUCINATION.match(text):
             if wake_word:
-                self.app.mouth.say("Yes, sir?")
+                self.app.mouth.say(lang.fill_name(lang.t("yes_name")))
                 self.app.conversing = True
             return
         if not voice_id.is_owner(audio):
@@ -1176,7 +1220,7 @@ class UltronApp:
                     ):  # don't read out stale reminders
                         self.mouth.say(_persona(ev["text"]))
                         if self.icon is not None:
-                            self.icon.notify(ev["text"][:250], "Ultron")
+                            self.icon.notify(lang.fill_name(ev["text"])[:250], "Ultron")
             except Exception:
                 pass
             # the float and Pilot's pill follow quickly
@@ -1287,7 +1331,7 @@ class UltronApp:
         self.set_state("idle")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
         threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
-        self.mouth.say("Ultron online.")
+        self.mouth.say(lang.fill_name(lang.t("online")))
 
     def run(self) -> None:
         import pystray
@@ -1372,6 +1416,16 @@ if __name__ == "__main__":
             "thank you for the help"
         )
         assert _STOP.match("stop") and not _STOP.match("stop the music")
+        assert (
+            _WAKE_PREFIX.sub("", "Ehi Ultron, che ore sono?").strip() == "che ore sono?"
+            and _WAKE_PREFIX.sub("", "Ok Ultròn apri Chrome").strip() == "apri Chrome"
+            and _WAKE_PREFIX.sub("", "Ciao Altron, alza il volume").strip()
+            == "alza il volume"
+        )
+        assert _HALLUCINATION.match("Sottotitoli creati dalla comunità Amara.org")
+        assert _HALLUCINATION.match("Grazie per la visione.")
+        assert all(_STOP.match(w) for w in ("basta", "fermati", "zitto", "silenzio"))
+        assert not _STOP.match("basta con la musica rock domani")
         print("mic:", pick_mic(""), list_mics())
         print("desktop checks ok")
     else:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,6 +10,75 @@ from pathlib import Path
 from ultron.core.events import EventBus, EventType
 from ultron.core.types import TelemetryRecord
 from ultron.telemetry.store import TelemetryStore
+
+# Schema written by releases that still shipped Pearl mining (commit 3fd7ad9):
+# the telemetry table carries mining_session_id and a mining_stats table exists.
+_LEGACY_TELEMETRY_DDL = """\
+CREATE TABLE IF NOT EXISTS telemetry (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp       REAL    NOT NULL,
+    model_id        TEXT    NOT NULL,
+    engine          TEXT    NOT NULL DEFAULT '',
+    agent           TEXT    NOT NULL DEFAULT '',
+    prompt_tokens   INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens_evaluated INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens    INTEGER NOT NULL DEFAULT 0,
+    latency_seconds REAL    NOT NULL DEFAULT 0.0,
+    ttft            REAL    NOT NULL DEFAULT 0.0,
+    cost_usd        REAL    NOT NULL DEFAULT 0.0,
+    energy_joules   REAL    NOT NULL DEFAULT 0.0,
+    power_watts     REAL    NOT NULL DEFAULT 0.0,
+    gpu_utilization_pct  REAL NOT NULL DEFAULT 0.0,
+    gpu_memory_used_gb   REAL NOT NULL DEFAULT 0.0,
+    gpu_temperature_c    REAL NOT NULL DEFAULT 0.0,
+    throughput_tok_per_sec REAL NOT NULL DEFAULT 0.0,
+    prefill_latency_seconds REAL NOT NULL DEFAULT 0.0,
+    decode_latency_seconds  REAL NOT NULL DEFAULT 0.0,
+    energy_method   TEXT    NOT NULL DEFAULT '',
+    energy_vendor   TEXT    NOT NULL DEFAULT '',
+    batch_id        TEXT    NOT NULL DEFAULT '',
+    is_warmup       INTEGER NOT NULL DEFAULT 0,
+    cpu_energy_joules    REAL NOT NULL DEFAULT 0.0,
+    gpu_energy_joules    REAL NOT NULL DEFAULT 0.0,
+    dram_energy_joules   REAL NOT NULL DEFAULT 0.0,
+    ane_energy_joules    REAL NOT NULL DEFAULT 0.0,
+    soc_energy_joules    REAL NOT NULL DEFAULT 0.0,
+    energy_basis    TEXT    NOT NULL DEFAULT '',
+    tokens_per_joule     REAL NOT NULL DEFAULT 0.0,
+    energy_per_output_token_joules REAL NOT NULL DEFAULT 0.0,
+    throughput_per_watt  REAL NOT NULL DEFAULT 0.0,
+    prefill_energy_joules REAL NOT NULL DEFAULT 0.0,
+    decode_energy_joules REAL NOT NULL DEFAULT 0.0,
+    mean_itl_ms          REAL NOT NULL DEFAULT 0.0,
+    median_itl_ms        REAL NOT NULL DEFAULT 0.0,
+    p90_itl_ms           REAL NOT NULL DEFAULT 0.0,
+    p95_itl_ms           REAL NOT NULL DEFAULT 0.0,
+    p99_itl_ms           REAL NOT NULL DEFAULT 0.0,
+    std_itl_ms           REAL NOT NULL DEFAULT 0.0,
+    is_streaming         INTEGER NOT NULL DEFAULT 0,
+    token_counting_version INTEGER,
+    mining_session_id    TEXT,
+    metadata        TEXT    NOT NULL DEFAULT '{}'
+);
+"""
+
+_LEGACY_MINING_STATS_DDL = """\
+CREATE TABLE IF NOT EXISTS mining_stats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at REAL NOT NULL,
+    provider_id TEXT NOT NULL,
+    shares_submitted INTEGER NOT NULL DEFAULT 0,
+    shares_accepted INTEGER NOT NULL DEFAULT 0,
+    blocks_found INTEGER NOT NULL DEFAULT 0,
+    hashrate REAL NOT NULL DEFAULT 0,
+    uptime_seconds REAL NOT NULL DEFAULT 0,
+    last_share_at REAL,
+    last_error TEXT,
+    payout_target TEXT NOT NULL DEFAULT 'solo',
+    fees_owed INTEGER NOT NULL DEFAULT 0
+);
+"""
 
 
 class TestTelemetryStore:
@@ -169,61 +239,39 @@ class TestTelemetryStore:
         assert meta["nested"] == [1, 2, 3]
         store.close()
 
-    def test_recent_row_has_mining_session_id_column(self, tmp_path: Path) -> None:
-        store = TelemetryStore(tmp_path / "test.db")
-        rec = TelemetryRecord(
-            timestamp=time.time(),
-            model_id="test-model",
-            engine="test-engine",
-            prompt_tokens=10,
-            completion_tokens=5,
-            latency_seconds=0.1,
+    def test_opens_db_created_with_mining_tables(self, tmp_path: Path) -> None:
+        import json
+
+        db = tmp_path / "telemetry.db"
+        con = sqlite3.connect(db)
+        con.executescript(_LEGACY_TELEMETRY_DDL + _LEGACY_MINING_STATS_DDL)
+        con.execute(
+            "INSERT INTO telemetry (timestamp, model_id, mining_session_id, metadata)"
+            " VALUES (?, ?, ?, ?)",
+            (1.0, "old-model", "abc", '{"legacy": true}'),
         )
-        store.record(rec)
+        con.commit()
+        con.close()
 
-        rows = store.list_recent(limit=1)
-
-        assert rows[0]["mining_session_id"] is None
-        store.close()
-
-    def test_recent_row_can_be_tagged_with_mining_session_id(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        store = TelemetryStore(tmp_path / "test.db")
-        rec = TelemetryRecord(
-            timestamp=time.time(),
-            model_id="test-model",
-            engine="vllm-pearl-mining",
-            prompt_tokens=10,
-            completion_tokens=5,
-            latency_seconds=0.1,
-            mining_session_id="abc123",
-        )
-        store.record(rec)
-
-        rows = store.list_recent(limit=1)
-
-        assert rows[0]["mining_session_id"] == "abc123"
-        store.close()
-
-    def test_record_mining_stats_persists(self, tmp_path: Path) -> None:
-        from ultron.mining._stubs import MiningStats
-
-        store = TelemetryStore(tmp_path / "test.db")
-        store.record_mining_stats(
-            MiningStats(
-                provider_id="vllm-pearl",
-                shares_submitted=42,
-                shares_accepted=40,
+        store = TelemetryStore(db)
+        store.record(
+            TelemetryRecord(
+                timestamp=time.time(),
+                model_id="test-model",
+                engine="test-engine",
+                prompt_tokens=10,
+                completion_tokens=5,
+                latency_seconds=0.1,
+                metadata={"key": "value"},
             )
         )
-
-        snapshots = store.list_recent_mining_stats(limit=1)
-
-        assert snapshots[0]["provider_id"] == "vllm-pearl"
-        assert snapshots[0]["shares_submitted"] == 42
-        assert snapshots[0]["shares_accepted"] == 40
+        rows = store.list_recent(limit=10)
+        assert len(rows) == 2
+        new_row, old_row = rows  # ordered by timestamp DESC
+        assert new_row["model_id"] == "test-model"
+        assert json.loads(new_row["metadata"]) == {"key": "value"}
+        assert old_row["model_id"] == "old-model"
+        assert old_row["mining_session_id"] == "abc"
         store.close()
 
 

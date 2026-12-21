@@ -35,6 +35,17 @@ LINES = [
     "Ultron, open my email and read the latest message.",
     "Ultron, set a timer for ten minutes and remind me to stretch.",
 ]
+LINES_IT = [
+    "Ultron, che tempo fa oggi in città?",
+    "Ultron, apri la posta e leggimi l'ultimo messaggio.",
+    "Ultron, imposta un timer di dieci minuti e ricordami di fare stretching.",
+]
+
+
+def lines() -> list[str]:
+    from ultron import lang
+
+    return list(LINES_IT) if lang.current() == "it" else LINES
 
 
 @lru_cache(maxsize=1)
