@@ -92,3 +92,26 @@ def test_localize(monkeypatch, en, it):
 def test_localize_unknown_text_unchanged(monkeypatch):
     monkeypatch.setenv("ULTRON_LANGUAGE", "it")
     assert lang.localize("Il meteo è bello.") == "Il meteo è bello."
+
+
+def test_localize_single_process(monkeypatch):
+    monkeypatch.setenv("ULTRON_LANGUAGE", "it")
+    assert lang.localize(
+        "I'm about to close a.exe (1 process). Say yes to close it, or cancel."
+    ) == (
+        "Sto per chiudere a.exe (1 processo). Dimmi sì per confermare, oppure annulla."
+    )
+
+
+def test_fill_name_multiline_and_untouched_elsewhere(monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "")
+    out = lang.fill_name("ok , vedi\n\nCerto NOMEUTENTE, fatto.\n  due  spazi")
+    assert out == "ok , vedi\n\nCerto, fatto.\n  due  spazi"
+
+
+def test_fill_name_capitalisation_and_boundary(monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "")
+    assert lang.fill_name("va bene, NOMEUTENTE, ok") == "va bene, ok"
+    assert lang.fill_name("ciao NOMEUTENTE?") == "ciao?"
+    assert lang.fill_name("NOMEUTENTEX resta") == "NOMEUTENTEX resta"
+    assert lang.fill_name("Riga\nNOMEUTENTE, dimmi") == "Riga\ndimmi"

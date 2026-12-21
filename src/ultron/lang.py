@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from datetime import datetime
 from typing import Literal
 
@@ -35,16 +36,19 @@ _MONTHS = [
 ]  # fmt: skip
 
 # Ordered (anchored pattern, replacement) list; first match wins. Extend here.
-_LOCALIZE: list[tuple[re.Pattern[str], str]] = [
+_LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     (re.compile(r"Okay, cancelled\."), "Va bene, annullato."),
     (re.compile(r"Done\."), "Fatto."),
     (
         re.compile(
-            r"I'm about to close (?P<name>.+?) \((?P<n>\d+) processes\)\. "
+            r"I'm about to close (?P<name>.+?) \((?P<n>\d+) process(?:es)?\)\. "
             r"Say yes to close it, or cancel\."
         ),
-        r"Sto per chiudere \g<name> (\g<n> processi). "
-        r"Dimmi sì per confermare, oppure annulla.",
+        lambda m: (
+            f"Sto per chiudere {m['name']} ({m['n']} "
+            f"{'processo' if m['n'] == '1' else 'processi'}). "
+            "Dimmi sì per confermare, oppure annulla."
+        ),
     ),
 ]
 
@@ -67,15 +71,16 @@ def fill_name(text: str) -> str:
     name = user_name()
     if name:
         return text.replace(PLACEHOLDER, name)
-    if PLACEHOLDER not in text:
-        return text
-    # Drop the placeholder with a preceding ", " or " ", else with a following ", ".
-    text = re.sub(rf"(?:,\s*|\s+){PLACEHOLDER}", "", text)
-    text = re.sub(rf"{PLACEHOLDER}\s*,\s*", "", text)
-    text = text.replace(PLACEHOLDER, "")
-    text = re.sub(r"\s{2,}", " ", text)
-    text = re.sub(r"\s+([,.;:!?])", r"\1", text).strip()
-    return text[:1].upper() + text[1:] if text else text
+    ph = rf"{PLACEHOLDER}\b"
+    # Leading placeholder: drop it with a following comma, capitalise the rest.
+    m = re.match(rf"{ph}[ \t]*,?[ \t]*", text)
+    if m:
+        text = text[m.end() :]
+        return text[:1].upper() + text[1:]
+    # Mid-text: drop it with the preceding ", " or " ".
+    text = re.sub(rf"(?:[ \t]*,[ \t]+|[ \t]+){ph}", "", text)
+    # Any other occurrence (e.g. start of a later line).
+    return re.sub(rf"{ph}[ \t]*,?[ \t]*", "", text)
 
 
 def now_text(dt: datetime) -> str:
