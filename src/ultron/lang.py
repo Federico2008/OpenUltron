@@ -213,7 +213,15 @@ def t(key: str) -> str:
 
 
 def fill_name(text: str) -> str:
-    name = user_name()
+    return _fill(text, user_name())
+
+
+def strip_name(text: str) -> str:
+    """Drop the placeholder (and its comma), e.g. from web-search queries."""
+    return _fill(text, "")
+
+
+def _fill(text: str, name: str) -> str:
     if name:
         return text.replace(PLACEHOLDER, name)
     ph = rf"{PLACEHOLDER}\b"
@@ -244,15 +252,29 @@ def localize(text: str) -> str:
     return text
 
 
+_PARTICLES = set(
+    "del dal dei della dello delle degli di da de la lo le il san santo van von der "
+    "du dell".split()
+)
+
+
 def mask_name(text: str) -> str:
     """Italian mode: the real name (whole, and each part of 3+ letters) becomes the
     placeholder before anything goes to the cloud (English never had it in prompts)."""
     name = user_name()
     if current() != "it" or not name:
         return text
-    parts = [name, *(p for p in re.split(r"\W+", name) if len(p) >= 3)]
-    pattern = "|".join(re.escape(p) for p in sorted(set(parts), key=len, reverse=True))
-    return re.sub(rf"(?<!\w)(?:{pattern})(?!\w)", PLACEHOLDER, text, flags=re.I)
+    out = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", PLACEHOLDER, text, flags=re.I)
+    # Single parts only when capitalised and not a particle ("della" stays a word).
+    parts = {
+        p.capitalize()
+        for p in re.split(r"\W+", name)
+        if len(p) >= 3 and p.lower() not in _PARTICLES
+    }
+    if parts:
+        alt = "|".join(re.escape(p) for p in sorted(parts, key=len, reverse=True))
+        out = re.sub(rf"(?<!\w)(?:{alt})(?!\w)", PLACEHOLDER, out)
+    return out
 
 
 def mask_messages(messages: list) -> list:

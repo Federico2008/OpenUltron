@@ -719,7 +719,17 @@ def _run_tool(conv: str, name: str, args: dict[str, Any], said: str = "") -> str
     return result
 
 
-_TEXT_ARGS = ("text", "body", "message", "subject", "content", "query")
+_TEXT_ARGS = ("text", "body", "message", "subject", "content")
+
+
+def _fill_arg(key: str, value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    if key in _TEXT_ARGS:
+        return lang.fill_name(value)
+    if key == "query":  # searches never get the name, nor the placeholder
+        return lang.strip_name(value)
+    return value
 
 
 def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") -> str:
@@ -727,10 +737,7 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
 
     # The model writes NOMEUTENTE for the user's name: put it back before the text
     # leaves this PC (typed, sent or searched).
-    args = {
-        k: lang.fill_name(v) if k in _TEXT_ARGS and isinstance(v, str) else v
-        for k, v in args.items()
-    }
+    args = {k: _fill_arg(k, v) for k, v in args.items()}
 
     if not owner_lock.allowed(name):
         return "Owner lock is on: only you can change me. Turn it off in Settings to allow this."

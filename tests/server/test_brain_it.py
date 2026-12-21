@@ -324,7 +324,7 @@ def test_mask_name_word_boundaries(it, monkeypatch):
     assert lang.mask_name("Credo che Edoardo e Ed") == "Credo che Edoardo e NOMEUTENTE"
     monkeypatch.setenv("ULTRON_CREATOR", "Federico Rossi")
     assert lang.mask_name("Ciao federico, signor Rossi, Federico Rossi") == (
-        "Ciao NOMEUTENTE, signor NOMEUTENTE, NOMEUTENTE"
+        "Ciao federico, signor NOMEUTENTE, NOMEUTENTE"
     )
 
 
@@ -430,3 +430,30 @@ def test_run_tool_fills_text_args(it, monkeypatch):
 def test_desktop_canned_turn_has_no_sir(it):
     assert "sir" not in lang.t("who_am_i").lower()
     assert "signore" not in lang.t("who_am_i").lower()
+
+
+def test_mask_name_particles_and_capitals(it, monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "Marco Della Valle")
+    assert lang.mask_name("Il colore della casa") == "Il colore della casa"
+    assert lang.mask_name("Ciao Marco") == "Ciao NOMEUTENTE"
+    assert lang.mask_name("Ciao Marco Della Valle") == "Ciao NOMEUTENTE"
+    monkeypatch.setenv("ULTRON_CREATOR", "Rosa Bianchi")
+    assert lang.mask_name("la rosa è rossa") == "la rosa è rossa"
+    assert lang.mask_name("Rosa ha chiamato") == "NOMEUTENTE ha chiamato"
+
+
+def test_query_arg_never_gets_name(it, monkeypatch):
+    from types import SimpleNamespace
+
+    from ultron import owner_lock
+
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    seen = {}
+    mod = SimpleNamespace(
+        NAMES={"web_search"}, run=lambda n, a, said: seen.update(a) or "ok", TOOLS=[]
+    )
+    monkeypatch.setattr(owner_lock, "allowed", lambda name: True)
+    monkeypatch.setattr(ultron_brain, "_modules", lambda: (mod,))
+    ultron_brain._run_tool_raw("c", "web_search", {"query": "meteo, NOMEUTENTE"})
+    assert seen == {"query": "meteo"}
+    assert "Federico" not in str(seen) and "NOMEUTENTE" not in str(seen)
