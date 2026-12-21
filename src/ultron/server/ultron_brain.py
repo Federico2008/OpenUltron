@@ -467,7 +467,7 @@ _GUARD_DESKTOP = (
 )
 _GUARD_CORE_TOOLS = (
     "You also have memory (remember, recall, forget), reminders (set_reminder, list_reminders, cancel_reminder), "
-    "Google Calendar (calendar_events, add_calendar_event), morning_brief, read_screen (private, local), "
+    "Google Calendar (calendar_events, add_calendar_event, update_calendar_event, delete_calendar_event), morning_brief, read_screen (private, local), "
     "media_control, set_brightness, files (find_files, open_file, move_file), read_clipboard, lock_pc and power. "
 )
 _GUARD_BUGBOUNTY = (

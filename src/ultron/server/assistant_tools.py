@@ -132,8 +132,8 @@ TOOLS = [
     _fn(
         "delete_calendar_event",
         "Delete a Google Calendar event (id and calendar from calendar_events). "
-        "The user must confirm first. Pass its title and when too.",
-        {"event_id": _S, "calendar_id": _S, "title": _S, "when": _S},
+        "The user must confirm first.",
+        {"event_id": _S, "calendar_id": _S},
         ["event_id"],
     ),
     _fn(
@@ -475,13 +475,22 @@ def _gcal_events(start: datetime, end: datetime) -> list[dict[str, str]]:
     return out
 
 
-def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, str]]:
-    start = datetime.combine(_day(day), datetime.min.time()).astimezone()
-    end = start + timedelta(days=max(1, min(int(days or 1), 7)))
+def calendar_events(
+    day: str | None = "today", days: int = 1
+) -> list[dict[str, str]] | str:
+    first = _day(day)
+    start = datetime.combine(first, datetime.min.time()).astimezone()
+    # mezzanotte locale del giorno dopo (un giorno con cambio d'ora non dura 24 ore)
+    end = datetime.combine(
+        first + timedelta(days=max(1, min(int(days or 1), 7))), datetime.min.time()
+    ).astimezone()
     from ultron import gcal_link
 
     if gcal_link.connected():
-        return _gcal_events(start, end)
+        try:
+            return _gcal_events(start, end)
+        except gcal_link.GcalError as e:
+            return str(e)  # testo italiano per l'utente, mai l'eccezione
     import recurring_ical_events
 
     out = []
@@ -935,7 +944,7 @@ def _calendar_write(name: str, args: dict[str, Any]) -> Any:
     from ultron import gcal_link
 
     if not gcal_link.connected():
-        return f"Google Calendar non e' collegato. {gcal_link.CONNECT_HINT}"
+        return f"Google Calendar non è collegato. {gcal_link.CONNECT_HINT}"
     try:
         if name == "add_calendar_event":
             title = str(args.get("title", "")).strip()[:150]
@@ -958,9 +967,14 @@ def _calendar_write(name: str, args: dict[str, Any]) -> Any:
                 event_id, title=title, start=start, minutes=minutes, calendar_id=cal
             )
             return f"Ho aggiornato «{ev.title}»: {_quando(ev.start)}."
-        title = str(args.get("title") or "this")[:150]
-        when = str(args.get("when") or "").strip()[:60]
-        part = f" ({when})" if when else ""
+        # titolo e orario veri dall'evento, non quelli detti dal modello
+        real = gcal_link.get_event(event_id, cal)
+        title = real.title[:150]
+        if real.all_day:
+            when = _quando(real.start).split(" alle ")[0] + ", tutto il giorno"
+        else:
+            when = _quando(real.start)
+        part = f" ({when})"
         return {
             "confirm": f"I'm about to delete the calendar event “{title}”{part}. Say yes to delete it, or cancel.",
             "action": "delete_calendar_event",

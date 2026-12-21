@@ -1,7 +1,7 @@
 """Google Calendar per Ultron: accesso solo agli eventi, lettura e scrittura.
 
 Flusso OAuth minimo (app desktop, loopback 127.0.0.1, PKCE S256) con un token
-tutto suo, cosi' non tocca i file di credenziali condivisi del connettore.
+tutto suo, così non tocca i file di credenziali condivisi del connettore.
 Ogni chiamata HTTP passa dal parametro ``http`` (httpx o un finto nei test).
 Nei log finiscono solo i nomi delle eccezioni, mai token, segreti o eventi.
 """
@@ -13,12 +13,13 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import tempfile
 import time
 import webbrowser
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, tzinfo
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -37,6 +38,7 @@ API = "https://www.googleapis.com/calendar/v3"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 RECONNECT_TEXT = "Ricollega Google Calendar"
+UNREACHABLE_TEXT = "Google Calendar non è raggiungibile ora."
 CONNECT_HINT = "Collega Google Calendar con: uv run python -m ultron.gcal_link connect"
 
 
@@ -53,11 +55,6 @@ class Event:
     end: datetime
     all_day: bool
     location: str
-
-
-def local_tz() -> tzinfo:
-    """Fuso del sistema; i test lo sostituiscono."""
-    return datetime.now().astimezone().tzinfo  # type: ignore[return-value]
 
 
 # -- token -------------------------------------------------------------------------
@@ -113,7 +110,7 @@ def _client() -> dict[str, Any]:
         ) from e
     c = raw.get("installed") or raw.get("web") or raw
     if not c.get("client_id"):
-        raise GcalError("Il file google_client.json non e' valido.")
+        raise GcalError("Il file google_client.json non è valido.")
     return c
 
 
@@ -160,13 +157,20 @@ def exchange_code(
     }
     if c.get("client_secret"):
         data["client_secret"] = c["client_secret"]
-    r = http.request("POST", c.get("token_uri", TOKEN_URL), data=data, timeout=20)
+    try:
+        r = http.request("POST", c.get("token_uri", TOKEN_URL), data=data, timeout=20)
+    except httpx.HTTPError as e:
+        logger.warning("Scambio codice Google fallito: %s", type(e).__name__)
+        raise GcalError(UNREACHABLE_TEXT) from None
     if r.status_code != 200:
         raise GcalError(
             "Google ha rifiutato il consenso. Riprova a collegare il calendario."
         )
-    body = r.json()
-    if not body.get("refresh_token"):
+    try:
+        body = r.json()
+    except ValueError:
+        raise GcalError(UNREACHABLE_TEXT) from None
+    if not isinstance(body, dict) or not body.get("refresh_token"):
         raise GcalError(
             "Google non ha dato il permesso permanente. "
             "Riprova a collegare il calendario."
@@ -184,11 +188,17 @@ def _wait_for_code(server: HTTPServer, state: str, timeout: float) -> str | None
     result: dict[str, str] = {}
 
     class _H(BaseHTTPRequestHandler):
+        timeout = 5  # una connessione ferma non deve bloccare il ciclo
+
         def do_GET(self) -> None:  # noqa: N802
             q = parse_qs(urlparse(self.path).query)
-            if q.get("state", [""])[0] == state and q.get("code"):
+            right_state = q.get("state", [""])[0] == state
+            if right_state and q.get("code"):
                 result["code"] = q["code"][0]
                 msg = "Fatto! Puoi chiudere questa pagina e tornare a Ultron."
+            elif right_state and q.get("error"):
+                result["error"] = q["error"][0]
+                msg = "Consenso negato. Puoi chiudere questa pagina."
             else:
                 msg = "Collegamento non riuscito. Riprova da Ultron."
             body = f"<html><body><p>{msg}</p></body></html>".encode()
@@ -204,8 +214,17 @@ def _wait_for_code(server: HTTPServer, state: str, timeout: float) -> str | None
     server.RequestHandlerClass = _H
     server.timeout = 1
     deadline = time.time() + timeout
-    while "code" not in result and time.time() < deadline:
+    while "code" not in result and "error" not in result and time.time() < deadline:
         server.handle_request()
+    if "error" in result:
+        if result["error"] == "access_denied":
+            raise GcalError(
+                "Hai negato il consenso: Google Calendar non è stato collegato. "
+                "Riprova e premi Consenti."
+            )
+        raise GcalError(
+            "Google ha interrotto il collegamento. Riprova a collegare il calendario."
+        )
     return result.get("code")
 
 
@@ -237,25 +256,34 @@ def _refresh(http: Any) -> str:
     t = _load_token()
     if not t or not t.get("refresh_token"):
         raise GcalError(RECONNECT_TEXT)
+    c = _client()  # se manca o non è valido, errore suo e il token resta
+    data = {
+        "grant_type": "refresh_token",
+        "refresh_token": t["refresh_token"],
+        "client_id": c["client_id"],
+    }
+    if c.get("client_secret"):
+        data["client_secret"] = c["client_secret"]
     try:
-        c = _client()
-        data = {
-            "grant_type": "refresh_token",
-            "refresh_token": t["refresh_token"],
-            "client_id": c["client_id"],
-        }
-        if c.get("client_secret"):
-            data["client_secret"] = c["client_secret"]
         r = http.request("POST", c.get("token_uri", TOKEN_URL), data=data, timeout=20)
-        ok = r.status_code == 200 and r.json().get("access_token")
-    except Exception as e:  # noqa: BLE001
+    except httpx.HTTPError as e:
         logger.warning("Rinnovo token Google fallito: %s", type(e).__name__)
-        ok = False
-        r = None
-    if not ok:
-        _disconnect()
+        raise GcalError(UNREACHABLE_TEXT) from None
+    try:
+        body = r.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        body = {}
+    if r.status_code in (400, 401) and body.get("error") in (
+        "invalid_grant",
+        "invalid_client",
+    ):
+        _disconnect()  # Google ha detto che il permesso non vale più
         raise GcalError(RECONNECT_TEXT)
-    body = r.json()
+    if r.status_code != 200 or not body.get("access_token"):
+        logger.warning("Rinnovo token Google: risposta %s", r.status_code)
+        raise GcalError(UNREACHABLE_TEXT)
     t["access_token"] = body["access_token"]
     t["expires_at"] = time.time() + int(body.get("expires_in", 3600)) - 60
     _save_token(t)
@@ -280,19 +308,24 @@ def _call(
 ) -> Any:
     token = _access(http)
     for attempt in (0, 1):
-        r = http.request(
-            method,
-            API + path,
-            headers={"Authorization": f"Bearer {token}"},
-            params=params,
-            json=body,
-            timeout=20,
-        )
+        try:
+            r = http.request(
+                method,
+                API + path,
+                headers={"Authorization": f"Bearer {token}"},
+                params=params,
+                json=body,
+                timeout=20,
+            )
+        except httpx.HTTPError as e:
+            logger.warning("Chiamata Google Calendar fallita: %s", type(e).__name__)
+            raise GcalError(UNREACHABLE_TEXT) from None
         if r.status_code != 401:
             break
         if attempt == 1:
-            _disconnect()
-            raise GcalError(RECONNECT_TEXT)
+            # Google ha appena accettato il rinnovo: il permesso vale ancora,
+            # quindi il token non si tocca (solo invalid_grant lo cancella).
+            raise GcalError("Google Calendar ha rifiutato l'accesso. Riprova tra poco.")
         token = _refresh(http)
     if r.status_code >= 400:
         raise GcalError(f"Google Calendar ha risposto con errore {r.status_code}.")
@@ -307,27 +340,28 @@ def calendars() -> list[str]:
         for c in os.environ.get("ULTRON_CALENDARS", "").split(",")
         if c.strip()
     ]
-    return ["primary", *[c for c in extra if c != "primary"]]
+    return list(dict.fromkeys(["primary", *extra]))
 
 
 def _aware(dt: datetime) -> datetime:
-    return dt if dt.tzinfo else dt.replace(tzinfo=local_tz())
+    return dt if dt.tzinfo else dt.astimezone()  # ora locale, con l'ora legale giusta
 
 
 def _parse(item: dict[str, Any], cal: str) -> Event:
-    tz = local_tz()
     s, e = item.get("start", {}), item.get("end", {})
     if "date" in s:
-        start = datetime.combine(date.fromisoformat(s["date"]), datetime.min.time(), tz)
+        start = datetime.combine(
+            date.fromisoformat(s["date"]), datetime.min.time()
+        ).astimezone()
         end = datetime.combine(
-            date.fromisoformat(e.get("date", s["date"])), datetime.min.time(), tz
-        )
+            date.fromisoformat(e.get("date", s["date"])), datetime.min.time()
+        ).astimezone()
         all_day = True
     else:
-        start = _aware(datetime.fromisoformat(s["dateTime"])).astimezone(tz)
+        start = _aware(datetime.fromisoformat(s["dateTime"])).astimezone()
         end = _aware(
             datetime.fromisoformat(e.get("dateTime", s["dateTime"]))
-        ).astimezone(tz)
+        ).astimezone()
         all_day = False
     return Event(
         id=item.get("id", ""),
@@ -405,11 +439,28 @@ def update_event(
     if start is not None or minutes is not None:
         cur = get_event(event_id, calendar_id, http)
         new_start = _aware(start) if start is not None else cur.start
-        length = (
-            timedelta(minutes=minutes) if minutes is not None else cur.end - cur.start
-        )
-        body["start"] = {"dateTime": new_start.isoformat()}
-        body["end"] = {"dateTime": (new_start + length).isoformat()}
+        midnight = new_start.hour == new_start.minute == new_start.second == 0
+        if cur.all_day and minutes is None and midnight:
+            # resta una giornata intera: solo campi `date`, `dateTime` azzerato
+            days = max(1, (cur.end.date() - cur.start.date()).days)
+            first = new_start.date()
+            body["start"] = {"date": first.isoformat(), "dateTime": None}
+            body["end"] = {
+                "date": (first + timedelta(days=days)).isoformat(),
+                "dateTime": None,
+            }
+        else:
+            if cur.all_day:
+                length = timedelta(minutes=minutes if minutes is not None else 60)
+            elif minutes is not None:
+                length = timedelta(minutes=minutes)
+            else:
+                length = cur.end - cur.start  # durata reale, anche oltre l'ora legale
+            body["start"] = {"dateTime": new_start.isoformat()}
+            body["end"] = {"dateTime": (new_start + length).isoformat()}
+            if cur.all_day:  # da giornata intera a evento con orario
+                body["start"]["date"] = None
+                body["end"]["date"] = None
     path = f"{_cal_path(calendar_id)}/{quote(event_id, safe='')}"
     return _parse(_call("PATCH", path, http, body=body), calendar_id)
 
@@ -417,7 +468,11 @@ def update_event(
 def delete_event(
     event_id: str, calendar_id: str = "primary", http: Any = httpx
 ) -> None:
-    _call("DELETE", f"{_cal_path(calendar_id)}/{quote(event_id, safe='')}", http)
+    try:
+        _call("DELETE", f"{_cal_path(calendar_id)}/{quote(event_id, safe='')}", http)
+    except GcalError as e:
+        if not re.search(r"errore (404|410)\.", str(e)):  # già cancellato: va bene
+            raise
 
 
 if __name__ == "__main__":
