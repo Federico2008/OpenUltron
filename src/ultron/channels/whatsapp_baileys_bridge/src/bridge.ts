@@ -16,11 +16,21 @@
 
 import makeWASocket, {
   DisconnectReason,
+  downloadMediaMessage,
   useMultiFileAuthState,
   WASocket,
 } from "@whiskeysockets/baileys";
 import * as readline from "readline";
 import * as qrcodeTerminal from "qrcode-terminal";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { isSelfChat, normalizeJid } from "./filter";
+
+// Self-chat mode (opt-in): only the user's own chat is read, and Ultron only
+// ever writes to the user's own ids (or ULTRON_TARGET_JID).
+const SELF_CHAT = process.env.ULTRON_SELF_CHAT === "1";
+const TARGET_JID = process.env.ULTRON_TARGET_JID || "";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -28,6 +38,17 @@ import * as qrcodeTerminal from "qrcode-terminal";
 
 function emit(event: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(event) + "\n");
+}
+
+function currentSelfIds(sock: WASocket | null): string[] {
+  const u: any = sock?.user;
+  return [u?.id, u?.lid].filter((x): x is string => !!x);
+}
+
+function recipientAllowed(jid: string, selfIds: string[]): boolean {
+  if (!SELF_CHAT) return true;
+  if (TARGET_JID && normalizeJid(jid) === normalizeJid(TARGET_JID)) return true;
+  return isSelfChat(jid, selfIds);
 }
 
 function parseArgs(): { authDir: string } {
@@ -87,11 +108,57 @@ async function main(): Promise<void> {
           startSocket();
         }
       } else if (connection === "open") {
-        emit({ type: "status", status: "connected" });
+        if (SELF_CHAT) {
+          emit({
+            type: "status",
+            status: "connected",
+            self_ids: currentSelfIds(sock),
+          });
+        } else {
+          emit({ type: "status", status: "connected" });
+        }
       }
     });
 
-    sock.ev.on("messages.upsert", (m) => {
+    sock.ev.on("messages.upsert", async (m) => {
+      if (SELF_CHAT) {
+        const selfIds = currentSelfIds(sock);
+        for (const msg of m.messages) {
+          try {
+            // Anything not from the self chat is dropped silently: no log,
+            // no event, nothing ever reaches the model.
+            if (!msg.message) continue;
+            if (!isSelfChat(msg.key.remoteJid || "", selfIds)) continue;
+            const jid = msg.key.remoteJid || "";
+            const ts = Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000);
+            const base = {
+              type: "message",
+              jid,
+              message_id: msg.key.id || "",
+              ts,
+              from_me: !!msg.key.fromMe,
+            };
+            const text =
+              msg.message.conversation ||
+              msg.message.extendedTextMessage?.text ||
+              "";
+            if (text) {
+              emit({ ...base, kind: "text", text });
+            } else if (msg.message.audioMessage) {
+              const buf = (await downloadMediaMessage(msg, "buffer", {})) as Buffer;
+              const file = path.join(
+                os.tmpdir(),
+                `ultron-wa-${msg.key.id || Date.now()}.ogg`,
+              );
+              fs.writeFileSync(file, buf);
+              emit({ ...base, kind: "audio", path: file });
+            }
+          } catch (err: any) {
+            emit({ type: "error", message: `Message handling failed: ${err.message}` });
+          }
+        }
+        return;
+      }
       for (const msg of m.messages) {
         if (!msg.message || msg.key.fromMe) continue;
         const text =
@@ -128,9 +195,24 @@ async function main(): Promise<void> {
       return;
     }
 
-    if (cmd.type === "send" && sock) {
+    if ((cmd.type === "send" || cmd.type === "send_image") && sock) {
+      const jid = cmd.jid as string;
+      if (!recipientAllowed(jid, currentSelfIds(sock))) {
+        emit({ type: "error", message: "Destinatario non consentito" });
+        return;
+      }
       try {
-        await sock.sendMessage(cmd.jid as string, { text: cmd.text as string });
+        const content =
+          cmd.type === "send"
+            ? { text: cmd.text as string }
+            : {
+                image: fs.readFileSync(cmd.path as string),
+                caption: (cmd.caption as string) || "",
+              };
+        const sent = await sock.sendMessage(jid, content);
+        if (SELF_CHAT) {
+          emit({ type: "sent", message_id: sent?.key?.id || "" });
+        }
       } catch (err: any) {
         emit({ type: "error", message: `Send failed: ${err.message}` });
       }

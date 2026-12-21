@@ -72,7 +72,9 @@ class WhatsAppBaileysChannel(BaseChannel):
         assistant_name: str = "Ultron",
         assistant_has_own_number: bool = False,
         bus: Optional[EventBus] = None,
+        extra_env: Optional[Dict[str, str]] = None,
     ) -> None:
+        self._extra_env = extra_env
         self._auth_dir = auth_dir
         self._assistant_name = assistant_name
         self._assistant_has_own_number = assistant_has_own_number
@@ -171,6 +173,11 @@ class WhatsAppBaileysChannel(BaseChannel):
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                **(
+                    {"env": {**os.environ, **self._extra_env}}
+                    if self._extra_env
+                    else {}
+                ),
             )
             self._reader_thread = threading.Thread(
                 target=self._reader_loop,

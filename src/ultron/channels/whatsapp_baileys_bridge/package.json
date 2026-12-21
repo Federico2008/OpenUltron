@@ -5,6 +5,7 @@
   "main": "dist/bridge.js",
   "scripts": {
     "build": "tsc",
+    "test": "tsc && node --test dist/filter.test.js",
     "start": "node dist/bridge.js"
   },
   "dependencies": {
