@@ -23,6 +23,11 @@ _PHRASES: dict[str, dict[str, str]] = {
         "en": "Okay, I've discarded that draft.",
     },
     "done": {"it": "Fatto.", "en": "Done."},
+    "who_am_i": {
+        "it": f"Sono Ultron, {PLACEHOLDER}, un'intelligenza artificiale "
+        "creata dal tuo creatore.",
+        "en": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
+    },
     "action_disabled": {
         "it": "Quell'azione è disattivata.",
         "en": "That action is disabled.",
@@ -237,3 +242,37 @@ def localize(text: str) -> str:
         if pattern.fullmatch(text):
             return pattern.sub(repl, text)
     return text
+
+
+def mask_name(text: str) -> str:
+    """Italian mode: the real name (whole, and each part of 3+ letters) becomes the
+    placeholder before anything goes to the cloud (English never had it in prompts)."""
+    name = user_name()
+    if current() != "it" or not name:
+        return text
+    parts = [name, *(p for p in re.split(r"\W+", name) if len(p) >= 3)]
+    pattern = "|".join(re.escape(p) for p in sorted(set(parts), key=len, reverse=True))
+    return re.sub(rf"(?<!\w)(?:{pattern})(?!\w)", PLACEHOLDER, text, flags=re.I)
+
+
+def mask_messages(messages: list) -> list:
+    """Copy of chat messages with every string (content, text parts) masked."""
+    if current() != "it" or not user_name():
+        return messages
+    out = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            m = {**m, "content": mask_name(c)}
+        elif isinstance(c, list):
+            m = {
+                **m,
+                "content": [
+                    {**p, "text": mask_name(p["text"])}
+                    if isinstance(p, dict) and isinstance(p.get("text"), str)
+                    else p
+                    for p in c
+                ],
+            }
+        out.append(m)
+    return out

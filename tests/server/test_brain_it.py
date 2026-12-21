@@ -41,22 +41,46 @@ CONFIRM_SAMPLES = [
 ]
 
 
-def _confirm_entries() -> int:
-    n = 0
+def _confirm_entries() -> list[list[str]]:
+    """For every "confirm" template in the server tools: its literal text chunks."""
+    found = []
     for path in SERVER.glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Dict):
-                n += sum(
-                    isinstance(k, ast.Constant)
-                    and k.value == "confirm"
-                    and isinstance(v, (ast.JoinedStr, ast.Constant, ast.BinOp))
-                    for k, v in zip(node.keys, node.values, strict=True)
-                )
-    return n
+                for k, v in zip(node.keys, node.values, strict=True):
+                    if isinstance(k, ast.Constant) and k.value == "confirm":
+                        specs = {
+                            id(c)
+                            for f in ast.walk(v)
+                            if isinstance(f, ast.FormattedValue)
+                            for c in ast.walk(f)  # expressions and format specs
+                        }
+                        found.append(
+                            [
+                                c.value.strip()
+                                for c in ast.walk(v)
+                                if isinstance(c, ast.Constant)
+                                and isinstance(c.value, str)
+                                and c.value.strip()
+                                and id(c) not in specs
+                            ]
+                        )
+    return found
 
 
 def test_confirm_samples_cover_every_template():
-    assert _confirm_entries() == len(CONFIRM_SAMPLES)
+    entries = _confirm_entries()
+    assert len(entries) == len(CONFIRM_SAMPLES)
+    # Each template's literal parts are in some sample, and each sample has a template:
+    # a reworded template (or a stale sample) fails here.
+    used = set()
+    for chunks in entries:
+        hits = [
+            i for i, smp in enumerate(CONFIRM_SAMPLES) if all(c in smp for c in chunks)
+        ]
+        assert hits, chunks
+        used.update(hits)
+    assert used == set(range(len(CONFIRM_SAMPLES)))
 
 
 @pytest.fixture
@@ -92,21 +116,42 @@ def test_confirm_untouched_in_english(monkeypatch):
     "s",
     [
         "sì", "si", "Sì sì", "certo", "vai", "conferma", "confermo", "fallo",
-        "procedi", "va bene", "ok", "sì, chiudilo", "sì per favore", "Sì, Ultron.",
-        "yes", "ok",
+        "procedi", "va bene", "ok", "sì per favore", "Sì, Ultron.", "yes",
     ],
 )  # fmt: skip
 def test_italian_yes(s):
-    assert ultron_brain._YES.match(s) or ultron_brain._restates(
-        s, "Chiudo Calcolatrice?"
-    )
+    assert ultron_brain._YES.match(s)
+
+
+CLOSE_Q = (
+    "Sto per chiudere chrome.exe (3 processi). Dimmi sì per confermare, oppure annulla."
+)
+POWER_Q = "Sto per spegnere il PC. Dimmi sì per spegnerlo, oppure annulla."
+
+
+@pytest.mark.parametrize("s", ["sì, chiudilo", "si, chiudilo", "sì, chiudi chrome.exe"])
+def test_italian_restated_yes(it, s):
+    assert ultron_brain._restates(s, CLOSE_Q)
+
+
+@pytest.mark.parametrize(
+    "s",
+    [
+        "si chiude?", "si spegne?", "si sposta?", "sì?", "sì, però", "Sì, però.",
+        "va bene, però", "sì anzi no", "sì, chiudilo?", "sì ma non chiuderlo",
+    ],
+)  # fmt: skip
+def test_italian_not_approved(it, s):
+    assert not ultron_brain._restates(s, CLOSE_Q)
+    assert not ultron_brain._restates(s, POWER_Q)
+    assert not ultron_brain._YES.match(s)
 
 
 @pytest.mark.parametrize(
     "s",
     [
         "no", "no grazie", "annulla", "lascia stare", "lascia perdere", "fermati",
-        "non farlo", "cancel",
+        "cancel",
     ],
 )  # fmt: skip
 def test_italian_no(s):
@@ -212,7 +257,13 @@ def test_name_never_in_cloud_messages(it, monkeypatch):
     assert sent
     blob = json.dumps(sent)
     assert "Federico" not in blob, blob[blob.index("Federico") - 200 :][:400]
-    assert "NOMEUTENTE" in json.dumps(sent)
+    msgs = sent[0]["messages"]
+    assert any(
+        m["role"] == "user" and "chiamami NOMEUTENTE" in m["content"] for m in msgs
+    )
+    assert any(
+        m["role"] == "assistant" and m["content"] == "Sì, NOMEUTENTE?" for m in msgs
+    )
     assert text == "Certo, NOMEUTENTE."
     assert lang.fill_name(text) == "Certo, Federico."
 
@@ -266,3 +317,116 @@ def test_voice_lines(monkeypatch):
     ]
     monkeypatch.setenv("ULTRON_LANGUAGE", "en")
     assert voice_id.lines() == voice_id.LINES
+
+
+def test_mask_name_word_boundaries(it, monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "Ed")
+    assert lang.mask_name("Credo che Edoardo e Ed") == "Credo che Edoardo e NOMEUTENTE"
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico Rossi")
+    assert lang.mask_name("Ciao federico, signor Rossi, Federico Rossi") == (
+        "Ciao NOMEUTENTE, signor NOMEUTENTE, NOMEUTENTE"
+    )
+
+
+def test_mask_only_in_italian(monkeypatch):
+    monkeypatch.setenv("ULTRON_LANGUAGE", "en")
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    assert lang.mask_name("Federico") == "Federico"
+
+
+def test_tool_result_masked_in_cloud(it, monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    ultron_brain._DRAFTS.clear()
+    ultron_brain._FINAL.clear()
+    sent = capture_cloud_requests(monkeypatch, reply_text="Fatto.")
+    monkeypatch.setattr(ultron_brain, "_instant", lambda *a, **k: None)
+    monkeypatch.setattr(ultron_brain, "_prefetch", lambda *a, **k: None)
+    monkeypatch.setattr(assistant_tools, "memory_facts", lambda: [])
+    monkeypatch.setattr(
+        ultron_brain, "_recent_steps", lambda *a, **k: " Aperto per Federico Rossi."
+    )
+    ultron_brain.reply("tm", [{"role": "user", "content": "ciao"}])
+    blob = json.dumps(sent)
+    assert "Federico" not in blob and "NOMEUTENTE" in blob
+
+
+def test_chat_stream_masks_everything(it, monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    sent = capture_cloud_requests(monkeypatch, reply_text="Ok")
+    msgs = [
+        {"role": "system", "content": "recent: aperto da Federico"},
+        {"role": "tool", "content": "risultato per Federico"},
+        {"role": "user", "content": [{"type": "text", "text": "ciao Federico"}]},
+    ]
+    for _ in ultron_brain._chat_stream(msgs):
+        pass
+    assert "Federico" not in json.dumps(sent) and "NOMEUTENTE" in json.dumps(sent)
+
+
+def test_pilot_stream_masks(it, monkeypatch):
+    from ultron.server import pilot_mode
+
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    sent = []
+    monkeypatch.setattr(
+        pilot_mode,
+        "_post",
+        lambda httpx, url, body, headers: sent.append(body) or iter(()),
+    )
+    list(pilot_mode._stream([{"role": "user", "content": "scrivi a Federico"}]))
+    assert sent and "Federico" not in json.dumps(sent)
+
+
+def test_placeholder_filled_in_outgoing_email(it, monkeypatch):
+    import smtplib
+
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    got = {}
+
+    class FakeSMTP:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def login(self, *a):
+            pass
+
+        def send_message(self, msg):
+            got["subject"], got["body"] = msg["Subject"], msg.get_content()
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", FakeSMTP)
+    monkeypatch.setattr(ultron_brain, "_creds", lambda: ("a@b.it", "pw"))
+    ultron_brain.send_email("x@y.it", "Per NOMEUTENTE", "Grazie, NOMEUTENTE")
+    assert got["subject"] == "Per Federico"
+    assert got["body"].strip() == "Grazie, Federico"
+
+
+def test_run_tool_fills_text_args(it, monkeypatch):
+    from types import SimpleNamespace
+
+    from ultron import owner_lock
+
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    seen = {}
+    mod = SimpleNamespace(
+        NAMES={"type_text"}, run=lambda n, a, said: seen.update(a) or "ok", TOOLS=[]
+    )
+    monkeypatch.setattr(owner_lock, "allowed", lambda name: True)
+    monkeypatch.setattr(ultron_brain, "_modules", lambda: (mod,))
+    ultron_brain._run_tool_raw(
+        "c", "type_text", {"text": "Ciao NOMEUTENTE", "app": "NOMEUTENTE"}
+    )
+    assert seen == {"text": "Ciao Federico", "app": "NOMEUTENTE"}
+
+
+def test_desktop_canned_turn_has_no_sir(it):
+    assert "sir" not in lang.t("who_am_i").lower()
+    assert "signore" not in lang.t("who_am_i").lower()

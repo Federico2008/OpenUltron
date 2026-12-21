@@ -107,11 +107,11 @@ _YES = re.compile(
 )
 _NO = re.compile(
     r"^\s*(no|nope|nah|cancel|stop|don'?t|mat|nahi|rehne do|annulla|annullare|"
-    r"lascia (stare|perdere)|fermati|ferma|basta|non farlo|non (farlo|lo fare|voglio))\b",
+    r"lascia (stare|perdere)|fermati|ferma|basta|non (farlo|lo fare|voglio))\b",
     re.I,
 )
 _YES_AND = re.compile(
-    r"^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|haan?|s[iì]( s[iì])?|certo|vai|va bene)"
+    r"^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|haan?|sì( sì)?|si(?=\s*[,.!]|\s*$)|certo|vai|va bene)"
     r"\b[\s,.!]*(?P<rest>.*)$",
     re.I,
 )
@@ -119,7 +119,8 @@ _YES_FILLER = set(
     "the it that this please now app ultron sir and per favore ora subito e il lo la".split()
 )
 _UNSURE = set(
-    "no not don dont cancel stop wait but instead keep non ma pero aspetta annulla".split()
+    "no not don dont cancel stop wait but instead keep non ma pero però anzi invece "
+    "niente mai aspetta annulla".split()
 )
 
 
@@ -127,13 +128,19 @@ def _restates(said: str, question: str) -> bool:
     """A yes that only repeats the pending action ("yes, close the calculator"):
     every other word is in the question Ultron asked, and none takes it back."""
     m = _YES_AND.match(said)
-    if not m:
+    if not m or "?" in said:  # a question back is not an approval
         return False
-    words = set(re.findall(r"[a-z]+", m["rest"].lower())) - _YES_FILLER
-    asked = re.findall(r"[a-z]+", question.lower())
+    raw = set(re.findall(r"[^\W\d_]+", m["rest"].lower()))
+    if raw & _UNSURE:
+        return False
+    words = raw - _YES_FILLER
+    if raw and not words and not raw <= {"ultron", "sir"}:
+        return False  # only filler after the yes ("sì, per"): not a clear restatement
+    asked = re.findall(r"[^\W\d_]+", question.lower())
     # Italian clitics ("chiudilo" for "chiudere"): five letters of stem are enough.
-    return not words & _UNSURE and all(
-        any(a.startswith(w) or (len(w) >= 5 and a[:5] == w[:5]) for a in asked)
+    stem = lang.current() == "it"
+    return all(
+        any(a.startswith(w) or (stem and len(w) >= 5 and a[:5] == w[:5]) for a in asked)
         for w in words
     )
 
@@ -296,6 +303,10 @@ def check_email(limit: int = 5) -> dict[str, Any]:
 
 
 def send_email(to: str, subject: str, body: str) -> None:
+    subject, body = (
+        lang.fill_name(subject),
+        lang.fill_name(body),
+    )  # model wrote NOMEUTENTE
     addr, pw = _creds()
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = addr, to, subject
@@ -580,7 +591,11 @@ def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
 def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
     """One non-streamed completion: cloud combo first, local model as backup."""
     url, headers, model = _endpoint(CLOUD_MODEL)
-    body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 700}
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": lang.mask_messages(messages),
+        "max_tokens": 700,
+    }
     if not headers:  # OmniRoute; providers differ on reasoning_effort, so only there
         body["reasoning_effort"] = "none"
     if tools:
@@ -619,6 +634,9 @@ def _chat_stream(  # -> Generator[str, None, dict]
         "stream": True,
         "tools": _tools(own_browser),
     }
+    body["messages"] = lang.mask_messages(
+        messages
+    )  # last hop: no real name to the cloud
     if headers:  # a provider directly: some reject reasoning_effort
         body.pop("reasoning_effort")
         if "api.openai.com" in url:  # OpenAI's GPT-6 models refuse a temperature
@@ -701,8 +719,18 @@ def _run_tool(conv: str, name: str, args: dict[str, Any], said: str = "") -> str
     return result
 
 
+_TEXT_ARGS = ("text", "body", "message", "subject", "content", "query")
+
+
 def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") -> str:
     from ultron import owner_lock
+
+    # The model writes NOMEUTENTE for the user's name: put it back before the text
+    # leaves this PC (typed, sent or searched).
+    args = {
+        k: lang.fill_name(v) if k in _TEXT_ARGS and isinstance(v, str) else v
+        for k, v in args.items()
+    }
 
     if not owner_lock.allowed(name):
         return "Owner lock is on: only you can change me. Turn it off in Settings to allow this."
@@ -1522,10 +1550,7 @@ def reply_stream(conv: str, messages: list[dict[str, Any]]):
 def _mask_name(text: str) -> str:
     """Italian mode: the user's real name never goes to the cloud model, only the
     placeholder (replaced again on this PC, in lang.fill_name)."""
-    name = lang.user_name()
-    if lang.current() != "it" or not name:
-        return text
-    return re.sub(re.escape(name), lang.PLACEHOLDER, text, flags=re.I)
+    return lang.mask_name(text)
 
 
 def reply_events(conv: str, messages: list[dict[str, Any]]):

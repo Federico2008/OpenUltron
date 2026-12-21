@@ -479,7 +479,7 @@ class Brain:
             {"role": "user", "content": "Who are you, and are you made by NVIDIA?"},
             {
                 "role": "assistant",
-                "content": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
+                "content": lang.t("who_am_i"),
             },
             *self.history[-12:],
         ]

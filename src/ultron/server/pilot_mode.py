@@ -208,12 +208,13 @@ def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
     the tools)."""
     import httpx
 
+    from ultron import lang
     from ultron.server import ultron_brain as b
 
     url, headers, model = b._endpoint(b.BRAIN_MODEL)
     body: dict[str, Any] = {
         "model": model,
-        "messages": messages,
+        "messages": lang.mask_messages(messages),
         "max_tokens": 400,
         "temperature": 0.1,
         "stream": True,
