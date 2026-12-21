@@ -723,3 +723,17 @@ def test_telegram_brief_gets_name_filled_locally(it, monkeypatch, tmp_path):
     )
     assistant_tools._telegram("☀️ Buongiorno NOMEUTENTE, oggi piove.")
     assert sent == [{"chat_id": "42", "text": "☀️ Buongiorno Federico, oggi piove."}]
+
+
+def test_yes_regex_no_catastrophic_backtracking():
+    """A looping Whisper transcript ("sì sì sì ...") must not freeze the matcher."""
+    import time
+
+    from ultron.server import ultron_brain as b
+
+    for text in ("sì " * 40 + "x", "sì, " * 40 + "x", "si si " * 30):
+        t0 = time.perf_counter()
+        b._YES.match(text)
+        assert time.perf_counter() - t0 < 0.5
+    assert b._YES.match("sì sì")
+    assert b._YES.match("sì, vai")

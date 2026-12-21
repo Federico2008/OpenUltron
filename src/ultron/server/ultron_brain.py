@@ -99,12 +99,13 @@ _YES_WORD = (
     r"(yes|yeah|yep|yup|ok(ay)?|sure|send( it| now)?|go ahead|confirm(ed)?|do it|"
     r"haan?|ha|ji|bhej( do|o)?|haan bhej( do)?|"
     # Italian ("si" without the accent too); "va bene" is yes, "non farlo" is no.
-    r"s[iì]( s[iì])?|certo|certamente|vai|conferma|confermo|fallo|procedi|va bene|"
+    r"s[iì]|certo|certamente|vai|conferma|confermo|fallo|procedi|va bene|"
     r"d['\u2019]accordo|esatto|invia(l[aoe])?|manda(l[aoe])?)"
 )
 _YES = re.compile(
-    # One yes word, or several in a row ("sì, vai", "sì, certo").
-    rf"^\s*{_YES_WORD}(\b[\s.!,]*{_YES_WORD})*"
+    # One yes word, or a few in a row ("sì sì", "sì, vai"); bounded so a looping
+    # Whisper transcript ("sì sì sì ...") cannot make the match backtrack for ever.
+    rf"^\s*{_YES_WORD}(\b[\s.!,]*{_YES_WORD}){{0,4}}"
     # Up to two polite words, so "yes, please, Ultron" is long enough for Voice ID.
     r"\b[\s.!,]*((please|sir|ultron|per favore|prego|grazie|pure)[\s.!,]*){0,2}$",
     re.I,
