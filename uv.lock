@@ -4816,14 +4816,6 @@ inference-mlx = [
 inference-vllm = [
     { name = "vllm" },
 ]
-ultron-desktop = [
-    { name = "edge-tts" },
-    { name = "icalendar" },
-    { name = "openwakeword" },
-    { name = "pillow" },
-    { name = "pystray" },
-    { name = "recurring-ical-events" },
-]
 learning-dspy = [
     { name = "dspy" },
 ]
@@ -4847,10 +4839,6 @@ memory-faiss = [
 ]
 memory-pdf = [
     { name = "pdfplumber" },
-]
-mining-pearl-vllm = [
-    { name = "docker" },
-    { name = "httpx" },
 ]
 openhands = [
     { name = "openhands-sdk", marker = "python_full_version >= '3.12'" },
@@ -4895,6 +4883,14 @@ tools-search = [
     { name = "ddgs" },
     { name = "tavily-python" },
 ]
+ultron-desktop = [
+    { name = "edge-tts" },
+    { name = "icalendar" },
+    { name = "openwakeword" },
+    { name = "pillow" },
+    { name = "pystray" },
+    { name = "recurring-ical-events" },
+]
 voice = [
     { name = "kokoro" },
     { name = "numpy" },
@@ -4929,7 +4925,6 @@ requires-dist = [
     { name = "ddgs", marker = "extra == 'tools-search'", specifier = ">=9.11.4" },
     { name = "deepgram-sdk", marker = "extra == 'speech-deepgram'", specifier = ">=3.0" },
     { name = "discord-py", marker = "extra == 'channel-discord'", specifier = ">=2.3" },
-    { name = "docker", marker = "extra == 'mining-pearl-vllm'", specifier = ">=7.0" },
     { name = "docker", marker = "extra == 'sandbox-docker'", specifier = ">=7.0" },
     { name = "dspy", marker = "extra == 'learning-dspy'", specifier = ">=3.5.0" },
     { name = "edge-tts", marker = "extra == 'ultron-desktop'", specifier = ">=7.0" },
@@ -4949,7 +4944,6 @@ requires-dist = [
     { name = "gspread", marker = "extra == 'eval-sheets'", specifier = ">=6.0" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'channel-twitter'", specifier = ">=0.27" },
-    { name = "httpx", marker = "extra == 'mining-pearl-vllm'", specifier = ">=0.27" },
     { name = "icalendar", marker = "extra == 'ultron-desktop'", specifier = ">=6.0" },
     { name = "kokoro", marker = "extra == 'voice'", specifier = ">=0.9" },
     { name = "line-bot-sdk", marker = "extra == 'channel-line'", specifier = ">=3.0" },
@@ -5040,7 +5034,7 @@ requires-dist = [
     { name = "zeus-apple-silicon", marker = "sys_platform == 'darwin' and extra == 'energy-apple'", specifier = ">=1.1.0" },
     { name = "zulip", marker = "extra == 'channel-zulip'", specifier = ">=0.9" },
 ]
-provides-extras = ["afm", "browser", "channel-discord", "channel-gmail", "channel-line", "channel-mastodon", "channel-messenger", "channel-nostr", "channel-reddit", "channel-rocketchat", "channel-slack", "channel-telegram", "channel-twilio", "channel-twitch", "channel-twitter", "channel-viber", "channel-xmpp", "channel-zulip", "dashboard", "desktop", "dev", "docs", "energy-all", "energy-amd", "energy-apple", "eval-sheets", "eval-wandb", "framework-comparison", "gpu-metrics", "inference-cloud", "inference-gemma", "inference-google", "inference-litellm", "inference-mlx", "inference-vllm", "ultron-desktop", "learning-dspy", "learning-gepa", "media", "memory-bm25", "memory-colbert", "memory-faiss", "memory-pdf", "mining-pearl-cpu", "mining-pearl-vllm", "openhands", "orchestrator-training", "pdf", "sandbox-docker", "sandbox-wasm", "scheduler", "security-signing", "server", "speech", "speech-deepgram", "tools-search", "voice"]
+provides-extras = ["afm", "browser", "channel-discord", "channel-gmail", "channel-line", "channel-mastodon", "channel-messenger", "channel-nostr", "channel-reddit", "channel-rocketchat", "channel-slack", "channel-telegram", "channel-twilio", "channel-twitch", "channel-twitter", "channel-viber", "channel-xmpp", "channel-zulip", "dashboard", "desktop", "dev", "docs", "energy-all", "energy-amd", "energy-apple", "eval-sheets", "eval-wandb", "framework-comparison", "gpu-metrics", "inference-cloud", "inference-gemma", "inference-google", "inference-litellm", "inference-mlx", "inference-vllm", "learning-dspy", "learning-gepa", "media", "memory-bm25", "memory-colbert", "memory-faiss", "memory-pdf", "openhands", "orchestrator-training", "pdf", "sandbox-docker", "sandbox-wasm", "scheduler", "security-signing", "server", "speech", "speech-deepgram", "tools-search", "ultron-desktop", "voice"]
 
 [package.metadata.requires-dev]
 desktop-native = [{ name = "openjarvis-rust", directory = "rust/crates/ultron-python" }]

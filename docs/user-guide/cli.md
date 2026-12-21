@@ -244,35 +244,6 @@ ultron model pull qwen3:8b
 
 ---
 
-## `ultron pearl`
-
-Access Pearl's native node, wallet, and RPC tools from the Ultron CLI.
-
-```bash
-ultron pearl doctor
-ultron pearl node -- <pearld args>
-ultron pearl wallet -- <oyster args>
-ultron pearl ctl -- <prlctl args>
-ultron pearl address
-```
-
-All Pearl wrapper commands use the `ultron pearl <command>` shape. The
-pass-through commands map to Pearl's native binaries:
-
-| Ultron command | Pearl binary | Use |
-|--------------------|--------------|-----|
-| `ultron pearl doctor` | n/a | Check whether `pearld`, `oyster`, and `prlctl` are discoverable |
-| `ultron pearl node` | `pearld` | Run the Pearl full node |
-| `ultron pearl wallet` | `oyster` | Run the Oyster wallet daemon |
-| `ultron pearl ctl` | `prlctl` | Query Pearl node or wallet RPC |
-| `ultron pearl address` | `prlctl --wallet getnewaddress` | Generate a wallet address from Oyster |
-
-Use `PEARL_HOME=/path/to/pearl` or `--pearl-home /path/to/pearl` if Pearl's
-`bin/` directory is not on `PATH`. See the [Pearl CLI guide](pearl.md) for
-examples.
-
----
-
 ## `ultron memory`
 
 Manage the document memory store for retrieval-augmented generation.
