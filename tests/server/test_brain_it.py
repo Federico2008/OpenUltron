@@ -610,3 +610,101 @@ def test_self_dev_request_is_masked(it, monkeypatch):
     )
     assert "Federico" not in str(seen)
     assert "NOMEUTENTE" in seen["a"]["request"]
+
+
+# -- final review: results after a confirmation are Italian too -----------------------
+
+EXECUTE_MODULES = (
+    "pc_control", "desktop_control", "browser_control", "bugbounty", "assistant_tools",
+)  # fmt: skip
+# Fillers that matter for the shape of a result (anything else is the digit 3).
+_FILL = {"args['action']": ["restart", "shut down"]}
+
+
+def _expand(node) -> list[str] | None:
+    """Every literal text a return expression can produce (None: not a literal)."""
+    import itertools
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                parts.append([v.value])
+            elif isinstance(v.value, ast.IfExp):  # f"{'now' if x else 'no longer'}"
+                parts.append(_expand(v.value) or ["3"])
+            else:
+                parts.append(_FILL.get(ast.unparse(v.value), ["3"]))
+        return ["".join(p) for p in itertools.product(*parts)]
+    if isinstance(node, ast.IfExp):
+        a, b = _expand(node.body), _expand(node.orelse)
+        return None if a is None or b is None else a + b
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        a, b = _expand(node.left), _expand(node.right)
+        return None if a is None or b is None else [x + y for x in a for y in b]
+    return None
+
+
+def _execute_results() -> list[tuple[str, str]]:
+    out = []
+    for mod in EXECUTE_MODULES:
+        tree = ast.parse((SERVER / f"{mod}.py").read_text(encoding="utf-8"))
+        fn = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "execute"
+        )
+        for r in ast.walk(fn):  # nested helpers (browser) included
+            if isinstance(r, ast.Return) and r.value is not None:
+                out += [(mod, s) for s in _expand(r.value) or []]
+    return out
+
+
+def test_execute_scan_finds_the_results():
+    found = _execute_results()
+    assert len(found) >= 30
+    assert ("pc_control", "Closed 3.") in found
+    assert ("assistant_tools", "Okay, shut down in 5 seconds.") in found
+    assert ("pc_control", "3 will now start with Windows.") in found
+
+
+@pytest.mark.parametrize("mod,text", _execute_results())
+def test_every_execute_result_is_localized(it, monkeypatch, mod, text):
+    assert lang.localize(text) != text, f"{mod}: {text!r} stays English in Italian"
+    monkeypatch.setenv("ULTRON_LANGUAGE", "en")
+    assert lang.localize(text) == text
+
+
+def test_execute_results_sound_right(it):
+    assert lang.localize("Closed Chrome.") == "Ho chiuso Chrome."
+    assert lang.localize("Chrome will now start with Windows.") == (
+        "Chrome ora si avvierà con Windows."
+    )
+    assert "non si avvierà più" in lang.localize(
+        "Spotify will no longer start with Windows."
+    )
+    assert lang.localize(
+        "Done. Deleted 12 temp files and freed about 85 MB. Files in use were skipped."
+    ).startswith("Fatto. Ho eliminato 12 file temporanei")
+    assert lang.localize("Asked Chrome to close; 1 process(es) are still running.") == (
+        "Ho chiesto a Chrome di chiudersi; 1 processo è ancora in esecuzione."
+    )
+    assert lang.localize("Unknown action foo") == "Azione sconosciuta: foo"
+    assert lang.localize("Refused: x is explicitly OUT of scope (*.x).").startswith(
+        "Rifiutato"
+    )
+
+
+def test_failed_approved_action_is_italian(it, monkeypatch):
+    from types import SimpleNamespace
+
+    def boom(a, args):
+        raise RuntimeError("accesso negato")
+
+    mod = SimpleNamespace(__name__="m", execute=boom)
+    monkeypatch.setattr(ultron_brain, "_modules", lambda: (mod,))
+    monkeypatch.setattr(ultron_brain, "log_action", lambda *a, **k: None)
+    draft = {"kind": "pc", "mod": "m", "action": "x", "args": {}, "say": "x"}
+    out = ultron_brain._approved("c", draft, "sì")
+    assert out == "Non ha funzionato: accesso negato"

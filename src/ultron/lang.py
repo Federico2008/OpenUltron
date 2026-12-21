@@ -253,8 +253,135 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         lambda m: f"{_app_it(m['a'])} era già aperto: l'ho portato in primo piano.",
     ),
     (
+        re.compile(r"Opened (?P<t>.+) in the Ultron browser\."),
+        lambda m: f"Ho aperto {m['t']} nel browser di Ultron.",
+    ),
+    (
         re.compile(r"Opened (?P<a>.+)\."),
         lambda m: f"Ho aperto {_app_it(m['a'])}.",
+    ),
+    # -- results of actions the user approved (pc, desktop, browser, bug bounty, files) --
+    (re.compile(r"Closed (?P<a>.+)\."), lambda m: f"Ho chiuso {m['a']}."),
+    (
+        re.compile(
+            r"Asked (?P<a>.+) to close; (?P<n>\d+) process\(es\) are still running\."
+        ),
+        lambda m: (
+            f"Ho chiesto a {m['a']} di chiudersi; "
+            + (
+                "1 processo è ancora in esecuzione."
+                if m["n"] == "1"
+                else f"{m['n']} processi sono ancora in esecuzione."
+            )
+        ),
+    ),
+    (
+        re.compile(
+            r"Done\. Deleted (?P<n>\d+) temp files and freed about (?P<mb>\d+) MB\. "
+            r"Files in use were skipped\."
+        ),
+        lambda m: (
+            f"Fatto. Ho eliminato {m['n']} file temporanei liberando circa {m['mb']} MB. "
+            "I file in uso sono stati saltati."
+        ),
+    ),
+    (
+        re.compile(r"(?P<n>.+) will (?P<v>now|no longer) start with Windows\."),
+        lambda m: (
+            f"{m['n']} ora si avvierà con Windows."
+            if m["v"] == "now"
+            else f"{m['n']} non si avvierà più con Windows."
+        ),
+    ),
+    (
+        re.compile(r"Unknown (?:desktop |browser )?action (?P<a>.+)"),
+        lambda m: f"Azione sconosciuta: {m['a']}",
+    ),
+    (
+        re.compile(r"Pressed (?P<k>.+?) in (?P<w>.+)\."),
+        lambda m: f"Ho premuto {m['k']} in {m['w']}.",
+    ),
+    (re.compile(r"Pressed (?P<k>.+)\."), lambda m: f"Ho premuto {m['k']}."),
+    (
+        re.compile(
+            r"Clicked (?P<t>“.*?”) in (?P<w>.+?); the page changed\. "
+            r"If that was all the user asked, stop and say so\."
+        ),
+        lambda m: f"Ho fatto clic su {m['t']} in {m['w']}; la pagina è cambiata.",
+    ),
+    (
+        re.compile(
+            r"Clicked (?P<t>“.*?”) in (?P<w>.+?), but nothing on the page changed\."
+        ),
+        lambda m: (
+            f"Ho fatto clic su {m['t']} in {m['w']}, ma nella pagina non è cambiato nulla."
+        ),
+    ),
+    (
+        re.compile(
+            r"Clicked (?P<t>“.*?”); a window (?P<w>“.*?”) opened over the page\. "
+            r"If the user didn't ask for that, close it with desktop_keys esc\."
+        ),
+        lambda m: (
+            f"Ho fatto clic su {m['t']}; si è aperta una finestra {m['w']} sopra la pagina."
+        ),
+    ),
+    (
+        re.compile(r"Clicked (?P<t>“.*?”)\. Now on: (?P<p>.*)\."),
+        lambda m: f"Ho fatto clic su {m['t']}. Ora sono su: {m['p']}.",
+    ),
+    (
+        re.compile(r"Clicked (?P<t>“.*?”) in (?P<w>.+)\."),
+        lambda m: f"Ho fatto clic su {m['t']} in {m['w']}.",
+    ),
+    (
+        re.compile(r"Windows wouldn't let me focus (?P<w>.+)\."),
+        lambda m: f"Windows non mi ha lasciato mettere in primo piano {m['w']}.",
+    ),
+    (
+        re.compile(r"(?P<t>“.*?”) is no longer there\."),
+        lambda m: f"{m['t']} non c'è più.",
+    ),
+    (
+        re.compile(r"I couldn't find (?P<t>“.*?”) on this page\."),
+        lambda m: f"Non ho trovato {m['t']} in questa pagina.",
+    ),
+    (
+        re.compile(
+            r"Deep scan of (?P<h>.+?) done\. (?P<n>\d+) finding\(s\) recorded\. "
+            r"Ask me for the findings or a report\."
+        ),
+        lambda m: (
+            f"Scansione approfondita di {m['h']} completata. "
+            + (
+                "1 risultato registrato. "
+                if m["n"] == "1"
+                else f"{m['n']} risultati registrati. "
+            )
+            + "Chiedimi i risultati o un rapporto."
+        ),
+    ),
+    (
+        re.compile(r"Refused: (?P<why>.+)\."),
+        lambda m: f"Rifiutato: {_scope_why_it(m['why'])}.",
+    ),
+    (
+        re.compile(r"Moved (?P<f>.+?) to (?P<d>.+)\."),
+        lambda m: f"Ho spostato {m['f']} in {m['d']}.",
+    ),
+    (
+        re.compile(r"(?P<f>.+?) already exists in (?P<d>.+?); I didn't overwrite it\."),
+        lambda m: f"{m['f']} esiste già in {m['d']}: non l'ho sovrascritto.",
+    ),
+    (
+        re.compile(r"Okay, (?P<a>restart|shut down) in 5 seconds\."),
+        lambda m: (
+            f"Va bene, {'riavvio' if m['a'] == 'restart' else 'spengo'} tra 5 secondi."
+        ),
+    ),
+    (
+        re.compile(r"That didn't work: (?P<e>.+)", re.S),
+        lambda m: f"Non ha funzionato: {m['e']}",
     ),
     (
         re.compile(r"I couldn't find an app called (?P<a>.+) on this PC\."),
@@ -302,6 +429,16 @@ def _app_it(name: str) -> str:
     return _APP_IT.get(name.lower(), name)
 
 
+def _scope_why_it(why: str) -> str:
+    if why == "no host given":
+        return "nessun host indicato"
+    if m := re.fullmatch(r"(.+) is explicitly OUT of scope \((.*)\)", why):
+        return f"{m[1]} è esplicitamente FUORI dal perimetro ({m[2]})"
+    if m := re.fullmatch(r"(.+) is not in the in-scope list for '(.*)'", why):
+        return f"{m[1]} non è nell'elenco del perimetro per '{m[2]}'"
+    return why
+
+
 # Fixed one-liners of the tools instant commands reach (exact text -> Italian).
 _FIXED_IT = {
     "PC locked.": "PC bloccato.",
@@ -314,6 +451,12 @@ _FIXED_IT = {
     "Pilot mode needs desktop control, which is off or not on Windows here.": "La modalità pilota richiede il controllo del desktop, che qui è disattivato o non è su Windows.",
     "Vision mode on. Show me anything and ask.": "Modalità visione attiva. Mostrami qualcosa e fammi una domanda.",
     "Vision mode off.": "Modalità visione disattivata.",
+    "No active bug-bounty session.": "Nessuna sessione bug bounty attiva.",
+    "That window is gone.": "Quella finestra non c'è più.",
+    "Developer tools are already open in the Ultron browser.": "Gli strumenti per sviluppatori sono già aperti nel browser di Ultron.",
+    "Developer tools are open in the Ultron browser.": "Gli strumenti per sviluppatori sono aperti nel browser di Ultron.",
+    "Pressed F12: developer tools toggled in the Ultron browser.": "Ho premuto F12: strumenti per sviluppatori attivati o disattivati nel browser di Ultron.",
+    "Going to sleep.": "Vado in stop.",
     "Done. I'll answer any voice again.": "Fatto. Risponderò di nuovo a qualsiasi voce.",
     "I haven't learned your voice yet, so there's nothing to forget.": "Non ho ancora imparato la tua voce, quindi non c'è nulla da dimenticare.",
     "Opening the voice setup. Read each sentence on screen when you're ready.": "Apro la configurazione della voce. Leggi ogni frase sullo schermo quando sei pronto.",
