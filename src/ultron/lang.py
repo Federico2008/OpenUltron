@@ -182,6 +182,16 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     ),
     (
         re.compile(
+            r"I'm about to delete the calendar event “(?P<t>.+?)”(?: \((?P<w>.+?)\))?\. "
+            r"Say yes to delete it, or cancel\."
+        ),
+        lambda m: (
+            f"Sto per cancellare «{m['t']}»" + (f" ({m['w']})" if m["w"] else "") + ". "
+            "Dimmi sì per cancellarlo, oppure annulla."
+        ),
+    ),
+    (
+        re.compile(
             r"(?P<f>.+?) is a program or script; opening it runs it\. "
             r"Say yes to run it, or cancel\."
         ),
@@ -459,6 +469,7 @@ _FIXED_IT = {
     "Developer tools are open in the Ultron browser.": "Gli strumenti per sviluppatori sono aperti nel browser di Ultron.",
     "Pressed F12: developer tools toggled in the Ultron browser.": "Ho premuto F12: strumenti per sviluppatori attivati o disattivati nel browser di Ultron.",
     "Going to sleep.": "Vado in stop.",
+    "Deleted the calendar event.": "Ho cancellato l'evento.",
     "You pressed Esc twice, so I stopped.": "Hai premuto due volte Esc, quindi mi sono fermato.",
     "You moved the mouse, so I stopped.": "Hai mosso il mouse, quindi mi sono fermato.",
     "I'm already driving. Press Esc twice to stop me first.": "Sto già guidando. Premi due volte Esc per fermarmi prima.",

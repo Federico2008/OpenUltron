@@ -27,12 +27,10 @@ import shutil
 import subprocess
 import threading
 import time
-import webbrowser
 from collections import deque
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 import tomllib
@@ -114,10 +112,29 @@ TOOLS = [
     ),
     _fn(
         "add_calendar_event",
-        "Add an event to the user's Google Calendar (opens it pre-filled; the user clicks Save). "
-        "'start' is local 'YYYY-MM-DD HH:MM'.",
+        "Add an event to the user's Google Calendar. 'start' is local 'YYYY-MM-DD HH:MM'.",
         {"title": _S, "start": _S, "minutes": _I},
         ["title", "start"],
+    ),
+    _fn(
+        "update_calendar_event",
+        "Change a Google Calendar event (id and calendar from calendar_events). "
+        "'start' is local 'YYYY-MM-DD HH:MM'.",
+        {
+            "event_id": _S,
+            "calendar_id": _S,
+            "title": _S,
+            "start": _S,
+            "minutes": _I,
+        },
+        ["event_id"],
+    ),
+    _fn(
+        "delete_calendar_event",
+        "Delete a Google Calendar event (id and calendar from calendar_events). "
+        "The user must confirm first. Pass its title and when too.",
+        {"event_id": _S, "calendar_id": _S, "title": _S, "when": _S},
+        ["event_id"],
     ),
     _fn(
         "morning_brief",
@@ -428,11 +445,45 @@ def _day(raw: str | None) -> date:
         return date.today()
 
 
-def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, str]]:
-    import recurring_ical_events
+def _quando(dt: datetime) -> str:
+    d = dt.date()
+    word = (
+        "oggi"
+        if d == date.today()
+        else "domani"
+        if d == date.today() + timedelta(1)
+        else f"il {dt:%d/%m}"
+    )
+    return f"{word} alle {dt:%H:%M}"
 
+
+def _gcal_events(start: datetime, end: datetime) -> list[dict[str, str]]:
+    from ultron import gcal_link
+
+    out = []
+    for ev in gcal_link.list_events(start, end):
+        when = f"{ev.start:%a %d %b}" + ("" if ev.all_day else f" {ev.start:%H:%M}")
+        out.append(
+            {
+                "title": ev.title[:120],
+                "when": when,
+                "location": ev.location[:80],
+                "id": ev.id,
+                "calendar_id": ev.calendar_id,
+            }
+        )
+    return out
+
+
+def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, str]]:
     start = datetime.combine(_day(day), datetime.min.time()).astimezone()
     end = start + timedelta(days=max(1, min(int(days or 1), 7)))
+    from ultron import gcal_link
+
+    if gcal_link.connected():
+        return _gcal_events(start, end)
+    import recurring_ical_events
+
     out = []
     for ev in recurring_ical_events.of(_calendar()).between(start, end):
         s = ev.get("DTSTART").dt
@@ -714,19 +765,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             calendar_events(args.get("day"), args.get("days") or 1),
         )
 
-    if name == "add_calendar_event":
-        title = str(args.get("title", "")).strip()[:150]
-        start = _parse_when(args.get("start"), None)
-        if not title or start is None:
-            return "I need a title and a start time (local 'YYYY-MM-DD HH:MM')."
-        end = start + timedelta(minutes=int(args.get("minutes") or 60))
-        fmt = "%Y%m%dT%H%M%S"
-        url = (
-            "https://calendar.google.com/calendar/render?action=TEMPLATE"
-            f"&text={quote(title)}&dates={start:{fmt}}/{end:{fmt}}"
-        )
-        webbrowser.open(url)
-        return f"I've opened '{title}' for {_nice(start)} in Google Calendar. Ask the user to click Save there."
+    if name in ("add_calendar_event", "update_calendar_event", "delete_calendar_event"):
+        return _calendar_write(name, args)
 
     if name == "morning_brief":
         from ultron.server import ultron_brain
@@ -891,8 +931,58 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
     return f"Unknown assistant tool {name}"
 
 
+def _calendar_write(name: str, args: dict[str, Any]) -> Any:
+    from ultron import gcal_link
+
+    if not gcal_link.connected():
+        return f"Google Calendar non e' collegato. {gcal_link.CONNECT_HINT}"
+    try:
+        if name == "add_calendar_event":
+            title = str(args.get("title", "")).strip()[:150]
+            start = _parse_when(args.get("start"), None)
+            if not title or start is None:
+                return (
+                    "Mi servono un titolo e un orario di inizio ('AAAA-MM-GG HH:MM')."
+                )
+            ev = gcal_link.create_event(title, start, int(args.get("minutes") or 60))
+            return f"Ho aggiunto «{ev.title}» {_quando(ev.start)}."
+        event_id = str(args.get("event_id", "")).strip()
+        if not event_id:
+            return "Mi serve l'evento: cercalo prima con calendar_events."
+        cal = str(args.get("calendar_id") or "primary")
+        if name == "update_calendar_event":
+            start = _parse_when(args.get("start"), None) if args.get("start") else None
+            minutes = int(args["minutes"]) if args.get("minutes") else None
+            title = str(args["title"]).strip()[:150] if args.get("title") else None
+            ev = gcal_link.update_event(
+                event_id, title=title, start=start, minutes=minutes, calendar_id=cal
+            )
+            return f"Ho aggiornato «{ev.title}»: {_quando(ev.start)}."
+        title = str(args.get("title") or "this")[:150]
+        when = str(args.get("when") or "").strip()[:60]
+        part = f" ({when})" if when else ""
+        return {
+            "confirm": f"I'm about to delete the calendar event “{title}”{part}. Say yes to delete it, or cancel.",
+            "action": "delete_calendar_event",
+            "args": {"event_id": event_id, "calendar_id": cal},
+        }
+    except gcal_link.GcalError as e:
+        return str(e)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Calendario: %s", type(e).__name__)
+        return "Non sono riuscito a usare Google Calendar."
+
+
 def execute(action: str, args: dict[str, Any]) -> str:
     """Run an action the user approved."""
+    if action == "delete_calendar_event":
+        from ultron import gcal_link
+
+        try:
+            gcal_link.delete_event(args["event_id"], args.get("calendar_id", "primary"))
+        except gcal_link.GcalError as e:
+            return str(e)
+        return "Deleted the calendar event."
     if action == "open_file":
         open_path(args["path"])  # approved by the user
         return f"Opened {Path(args['path']).name}."

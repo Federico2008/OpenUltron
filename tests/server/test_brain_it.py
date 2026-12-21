@@ -36,6 +36,8 @@ CONFIRM_SAMPLES = [
     "I'm about to move report.pdf to Documents. Say yes to move it, or cancel.",
     "setup.exe is a program or script; opening it runs it. Say yes to run it, or cancel.",
     "I'm about to shut down the PC. Unsaved work may be lost. Say yes to shut down, or cancel.",
+    # assistant_tools.py, calendar (1)
+    "I'm about to delete the calendar event “Dentista” (domani alle 10:00). Say yes to delete it, or cancel.",
     # bugbounty.py (1)
     "A deep scan of app.example.com sends many active requests (sensitive-path probes and nuclei). It's in scope. Say yes to run it, or cancel.",
 ]
