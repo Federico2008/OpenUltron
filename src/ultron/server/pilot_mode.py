@@ -71,6 +71,18 @@ done "2 plus 3 is 5."
 Never close, delete or change anything the request didn't ask for.
 Never type passwords, PINs or card numbers. If you can't do it, say why, then done."""
 
+_PROMPT_IT = (
+    "\nThe user speaks Italian. Write every say and done text in Italian, in short "
+    "natural sentences, and never address the user as 'signore' or 'sir'."
+)
+
+
+def _prompt() -> str:
+    from ultron import lang
+
+    return PROMPT + (_PROMPT_IT if lang.current() == "it" else "")
+
+
 _CMD = re.compile(
     r"^(?P<cmd>open|click|point|type|press|scroll|wait|say|done)\b\s*(?P<rest>.*)$",
     re.I,
@@ -334,11 +346,12 @@ def _label(cmd: str, a: dict[str, Any]) -> str:
 
 def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915  -> Iterator[str]
     """Do the request, yielding what Ultron says. Ends on done, Esc twice or a nudge."""
+    from ultron import lang
     from ultron.server import desktop_control, ultron_brain
 
     run_tool = run_tool or ultron_brain._run_tool
     if not _RUN.acquire(blocking=False):
-        yield "I'm already driving. Press Esc twice to stop me first."
+        yield lang.localize("I'm already driving. Press Esc twice to stop me first.")
         return
     stop = _Stop()
     STATE.update(step=0, since=time.time(), took=0.0)
@@ -364,6 +377,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
     linger = 2.5  # how long the cursor's last chip stays
 
     def finish(text: str, state: str) -> str:
+        text = lang.localize(text)
         _status(state)
         _cursor(
             state=state if state != "waiting for your yes" else "confirm",
@@ -400,7 +414,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             m = _WINDOW.search(screen)
             app = json.loads(f'"{m[1]}"') if m else ""
             msgs = [
-                {"role": "system", "content": PROMPT},
+                {"role": "system", "content": _prompt()},
                 {
                     "role": "user",
                     "content": f"Request: {said}\n\nDone so far:\n"
@@ -421,7 +435,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 elif stop.moved():  # but not between Ultron's own actions
                     break
                 if cmd == "say":
-                    yield a["text"] + " "
+                    yield lang.localize(a["text"]) + " "
                     continue
                 if cmd == "done":
                     # claimed right after acting: fine if the screen shows its numbers,

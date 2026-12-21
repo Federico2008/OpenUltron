@@ -751,7 +751,9 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
     # The model writes NOMEUTENTE for the user's name: put it back before the text
     # leaves this PC (typed, sent or searched).
     args = {k: _fill_arg(k, v) for k, v in args.items()}
-    if name == "self_dev":  # its fallback is what the user said, which goes to the cloud
+    if (
+        name == "self_dev"
+    ):  # its fallback is what the user said, which goes to the cloud
         said = lang.mask_name(said)
 
     if not owner_lock.allowed(name):
@@ -2106,7 +2108,7 @@ def ultron_pilot(request: Request, on: bool) -> dict[str, Any]:
     _check(request)
     from ultron.server import pilot_mode
 
-    return {"say": _pilot(on), "on": pilot_mode.STATE["on"]}
+    return {"say": lang.localize(_pilot(on)), "on": pilot_mode.STATE["on"]}
 
 
 @ultron_router.post("/v1/ultron/sentinel")

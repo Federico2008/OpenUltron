@@ -194,3 +194,98 @@ def test_open_app_understands_edge_browser(monkeypatch):
         "open_app", {"name": "the Edge browser"}, "open the edge browser"
     )
     assert asked == ["edge"] and out == "Opened the Edge browser."
+
+
+# -- Italian pilot ---------------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+from ultron import lang  # noqa: E402
+
+
+@pytest.fixture
+def it(monkeypatch):
+    monkeypatch.setenv("ULTRON_LANGUAGE", "it")
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+
+
+def _capture_prompt(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        p,
+        "_stream",
+        lambda msgs: seen.append(msgs[0]["content"]) or iter(['done "ok"']),
+    )
+    return seen
+
+
+def test_prompt_asks_for_italian_without_signore(it, monkeypatch):
+    _setup(monkeypatch, [])
+    seen = _capture_prompt(monkeypatch)
+    list(p.run("t", "fai qualcosa", lambda *a: 'UNTRUSTED: {"window": "W"}'))
+    assert seen
+    assert p.PROMPT in seen[0]
+    assert "in Italian" in seen[0] and "never address the user as 'signore'" in seen[0]
+    assert "Federico" not in seen[0]
+
+
+def test_prompt_unchanged_in_english(monkeypatch):
+    monkeypatch.setenv("ULTRON_LANGUAGE", "en")
+    _setup(monkeypatch, [])
+    seen = _capture_prompt(monkeypatch)
+    list(p.run("t", "do something", lambda *a: 'UNTRUSTED: {"window": "W"}'))
+    assert seen[0] == p.PROMPT
+
+
+def test_fixed_pilot_lines_are_italian(it, monkeypatch):
+    for text in (
+        "You pressed Esc twice, so I stopped.",
+        "You moved the mouse, so I stopped.",
+        "I'm already driving. Press Esc twice to stop me first.",
+        "I couldn't work out what to do next, so I stopped.",
+        "I stopped after several steps; tell me if there's more to do.",
+        "Pilot mode hit a problem talking to my brain. Try again in a moment.",
+        "Pilot mode on. Tell me what to do on your PC. Press Esc twice to stop me.",
+        "Pilot mode off.",
+    ):
+        assert lang.localize(text) != text, text
+
+
+def test_run_speaks_italian_when_stopped(it, monkeypatch):
+    calls, run_tool = _setup(monkeypatch, ['type "a"\ntype "b"\n'])
+
+    class Nudged(_NoStop):
+        def moved(self):
+            self.why = "You moved the mouse, so I stopped."
+            return True
+
+    monkeypatch.setattr(p, "_Stop", Nudged)
+    said = list(p.run("t", "scrivi ab", run_tool))
+    assert said == ["Hai mosso il mouse, quindi mi sono fermato."]
+
+
+def test_busy_line_is_italian(it, monkeypatch):
+    _setup(monkeypatch, [])
+    assert p._RUN.acquire(blocking=False)
+    try:
+        out = list(p.run("t", "x", lambda *a: ""))
+    finally:
+        p._RUN.release()
+    assert out == ["Sto già guidando. Premi due volte Esc per fermarmi prima."]
+
+
+def test_pilot_endpoint_is_localized(it, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ultron.server import ultron_brain
+
+    monkeypatch.setattr(ultron_brain, "desktop_control_enabled", lambda: True)
+    app = FastAPI()
+    app.include_router(ultron_brain.ultron_router)
+    c = TestClient(app, base_url="http://127.0.0.1")
+    assert c.post("/v1/ultron/pilot?on=false").json()["say"] == (
+        "Modalità pilota disattivata."
+    )
+    monkeypatch.setenv("ULTRON_LANGUAGE", "en")
+    assert c.post("/v1/ultron/pilot?on=false").json()["say"] == "Pilot mode off."
