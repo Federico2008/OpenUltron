@@ -370,12 +370,25 @@ def test_pilot_waiting_after_open_first(monkeypatch, rec):
     assert len(rec.calls) == 1 and rec.calls[0][1].endswith("Rispondi dal PC.")
 
 
-def test_pilot_continue_question_is_not_notified(monkeypatch, rec):
+def test_pilot_out_of_steps_notifies_only_from_the_pc(monkeypatch, rec):
+    from tests.test_pilot_mode import _setup
     from ultron.server import pilot_mode as p
+    from ultron.server import remote_guard
 
-    assert p.notify_waiting("t", "") is False
-    assert p.notify_waiting("whatsapp", "Continuo?") is False
-    assert rec.calls == []
+    monkeypatch.setattr(p, "send_remote_shot", lambda *a: False)
+    for conv in ("t", "whatsapp"):
+        _calls, run_tool = _setup(monkeypatch, ["press tab\n"] * p.ROUNDS)
+        try:
+            list(p.run(conv, "do a long thing", run_tool))
+        finally:
+            remote_guard.reset()
+    assert [c[:2] for c in rec.calls] == [
+        (
+            "pilot",
+            "🖱️ Pilot aspetta: ho fatto molti passaggi e non ho ancora finito. "
+            "Rispondi dal PC.",
+        )
+    ]
 
 
 def test_pilot_waiting_notify_failure_is_harmless(monkeypatch):

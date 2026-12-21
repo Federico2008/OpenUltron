@@ -571,6 +571,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 return
         if remote_guard.is_remote(conv):  # "Continuo?": a yes replays the task
             remote_guard.hold_plan(conv, said)
+        notify_waiting(conv, "ho fatto molti passaggi e non ho ancora finito.")
         yield finish(
             "Ho fatto molti passaggi e non ho ancora finito. Continuo?"
             if remote_guard.is_remote(conv)
