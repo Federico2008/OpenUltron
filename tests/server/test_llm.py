@@ -337,4 +337,20 @@ def test_no_key_and_no_local_model_says_what_to_do(monkeypatch):
 
 def test_persona_hides_the_model():
     said = "I am a large language model called Nemotron, trained by NVIDIA."
-    assert llm.persona(said) == "I am Ultron, created by my creator."
+    assert (
+        llm.persona(said) == "I am an Artificial Intelligence, created by my creator."
+    )
+    assert llm.persona("Sono Nemotron.") == "Sono Ultron."
+    said = "Sono un modello linguistico addestrato da NVIDIA."
+    assert (
+        llm.persona(said) == "Sono un'intelligenza artificiale creata dal mio creatore."
+    )
+
+
+def test_persona_leaves_facts_about_others_alone():
+    for said in (
+        "La RTX 5090 è stata creata da NVIDIA.",
+        "Nemotron è un modello linguistico sviluppato da NVIDIA.",
+        "The H100 was made by NVIDIA.",
+    ):
+        assert llm.persona(said) == said

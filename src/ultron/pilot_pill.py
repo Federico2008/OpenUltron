@@ -33,6 +33,32 @@ def _font(name: str, size: int, variation: str = "") -> ImageFont.FreeTypeFont:
         return ImageFont.load_default(size)
 
 
+_WORDS_IT = {
+    "ready": "pronto",
+    "looking": "guardo",
+    "done": "fatto",
+    "stopped": "fermato",
+    "error": "errore",
+    "waiting": "aspetto il tuo sì",
+    "open": "apro",
+    "click": "clic su",
+    "type": "scrivo",
+    "press": "premo",
+    "scroll": "scorro",
+    "wait": "aspetto",
+}
+
+
+def label(status: str) -> str:
+    """The status as shown: 'open "Spotify"' becomes 'apro "Spotify"' in Italian."""
+    from ultron import lang
+
+    word, _, rest = (status or "ready").partition(" ")
+    if lang.current() != "it" or word not in _WORDS_IT:
+        return status or "ready"
+    return _WORDS_IT[word] + (f" {rest}" if rest and word != "waiting" else "")
+
+
 def mood(status: str) -> str:
     if status in ("done",):
         return "done"
@@ -128,7 +154,7 @@ def render(status: str, step: int, secs: float, tick: int, scale: float) -> Imag
         num = f"{step:02d}"
         d.text((x, cy), num, font=mono, fill=acc, anchor="lm")
         x += d.textlength(num, font=mono) + 8 * u
-    text = status or "ready"
+    text = label(status)
     while text and d.textlength(text, font=mono) > right - x:
         text = text[:-2] + "…"
     d.text((x, cy), text, font=mono, fill=(199, 206, 217), anchor="lm")

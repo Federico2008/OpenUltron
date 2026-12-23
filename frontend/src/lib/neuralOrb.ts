@@ -13,6 +13,8 @@
  * twice for glow and tone-mapped through the same red ramp. The synapse web is
  * small, so it is built on the CPU each frame.
  *
+ * A disposed orb can't be reused: draw the next one on a new canvas.
+ *
  * Returns null from create() when WebGL2 or float render targets are missing;
  * the HUD then keeps its classic canvas sphere.
  */
@@ -428,7 +430,6 @@ export class NeuralOrb {
   private nGrains: number;
   private nDust: number;
   private targets: Record<string, Target> = {};
-  private size = 0;
   private web = makeWeb(mulberry32(7));
   private uni = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
   // integrated phases (radians or cycles), so speeds can change smoothly
@@ -455,7 +456,6 @@ export class NeuralOrb {
       const probe = new NeuralOrb(scratch, sgl, 64);
       probe.target('probe', 8, 8); // float render target
       probe.dispose();
-      sgl.getExtension('WEBGL_lose_context')?.loseContext(); // scratch canvas is never reused
       const gl = open(canvas);
       return gl ? new NeuralOrb(canvas, gl, grains) : null;
     } catch (e) {
@@ -615,7 +615,6 @@ export class NeuralOrb {
     if (this.contextLost) return;
     const S = gl.drawingBufferWidth;
     if (S < 8) return;
-    this.size = S;
     const SC = S / 1080;
     const P = f.params;
     const p = (k: keyof typeof PARAM_INDEX) => P[PARAM_INDEX[k]];
@@ -805,7 +804,6 @@ export class NeuralOrb {
       gl.deleteTexture(t.tex);
     }
     this.targets = {};
-    // No loseContext() here: a canvas keeps its first context, so the HUD's next
-    // NeuralOrb.create() on the same canvas (effect re-run, StrictMode) would get a dead one.
+    gl.getExtension('WEBGL_lose_context')?.loseContext(); // give the video memory back now
   }
 }

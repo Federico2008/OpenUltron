@@ -9,8 +9,6 @@
  * judged), but while a send/post/PC action waits for a yes they don't (#81).
  * A broken check fails open: it must never make Ultron deaf.
  */
-import { authHeaders } from './api';
-import { hub } from './phone';
 
 /** owner: answer it. short: rejected only because it was too short to judge. */
 export type Verdict = { owner: boolean; short: boolean };
@@ -22,14 +20,13 @@ const CHECK_TIMEOUT_MS = 2000;
 /** Server voice check of raw 16-bit mono PCM at `rate` Hz. */
 export async function checkOwnerPcm(pcm: Int16Array<ArrayBuffer>, rate: number): Promise<Verdict> {
   try {
-    const r = await fetch(`${hub()}/v1/ultron/voice/check?rate=${rate}`, {
+    const r = await fetch(`/v1/ultron/voice/check?rate=${rate}`, {
       method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
+      headers: { 'Content-Type': 'application/octet-stream' },
       body: pcm,
       signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
     });
     const d = await r.json();
-    console.info('[ultron] voice check', d.score);
     return { owner: d.owner !== false, short: d.too_short === true };
   } catch (e) {
     console.warn('[ultron] voice check failed:', e);
@@ -56,21 +53,8 @@ export async function isOwnerBlob(blob: Blob): Promise<Verdict> {
   }
 }
 
-/** What the window shows for an utterance it didn't act on. */
-export function ignoredNote(said: string, v: Verdict, italian = false): string {
-  if (italian) {
-    return v.short
-      ? `Non ho agito su “${said}”: troppo breve per capire che sei tu. Di' qualcosa in più, come “sì, per favore, Ultron” o “no, annulla”, oppure scrivilo.`
-      : `Ignorato “${said}” (non è la tua voce).`;
-  }
-  return v.short
-    ? `Didn't act on “${said}”: too short to tell it's you. Say a bit more, like “yes, please, Ultron” or “no, cancel that”, or type it.`
-    : `Ignored “${said}” (not your voice).`;
-}
-
-/** Is this system line one of ignoredNote's? The transcript hides other system lines. */
-export const isIgnoredNote = (text: string): boolean =>
-  text.startsWith('Didn\'t act on “') ||
-  text.endsWith('(not your voice).') ||
-  text.startsWith('Non ho agito su “') ||
-  text.endsWith('(non è la tua voce).');
+/** What the window shows for a sentence it didn't act on. */
+export const ignoredNote = (said: string, v: Verdict): string =>
+  v.short
+    ? `Non ho agito su “${said}”: troppo breve per capire che sei tu. Di' qualcosa in più, come “sì, per favore, Ultron” o “no, annulla”, oppure scrivilo.`
+    : `Ignorato “${said}” (non è la tua voce).`;

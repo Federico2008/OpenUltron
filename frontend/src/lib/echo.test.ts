@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isBargeIn, isPastEcho, tooShortToJudge } from './echo';
+import { cutEcho, isBargeIn, isLiveEcho, isPastEcho, isShortAnswer } from './echo';
 
 const SAID = [
   'I started a change to add a restart button in the desktop app and the browser.',
@@ -32,11 +32,29 @@ describe('isBargeIn', () => {
   });
 });
 
-describe('tooShortToJudge', () => {
-  it('lets one- and two-word replies through without a voice check', () => {
-    for (const s of ['Yes.', 'yes please', 'Stop!', 'हाँ', 'cancel it']) expect(tooShortToJudge(s)).toBe(true);
+describe('isLiveEcho', () => {
+  const NOW = 'Ho aperto Spotify e alzato il volume. È tutto pronto.';
+  it('riconosce la sua voce, anche capita un po’ male', () => {
+    expect(isLiveEcho('aperto spotify e alzato', NOW)).toBe(true);
+    expect(isLiveEcho('alzata il volume pronto', NOW)).toBe(true);
+    expect(isLiveEcho('è', NOW)).toBe(true);
   });
-  it('still checks the voice of real sentences', () => {
-    for (const s of ['I said yes.', 'close the calculator', 'send it to Ravi']) expect(tooShortToJudge(s)).toBe(false);
+  it('lascia passare te', () => {
+    expect(isLiveEcho('metti invece una canzone tranquilla', NOW)).toBe(false);
+    expect(isLiveEcho('metti una canzone', '')).toBe(false);
+  });
+});
+
+describe('cutEcho', () => {
+  it('toglie le sue parole e tiene le tue', () => {
+    expect(cutEcho('alzato il volume. Però abbassa la luce', 'Ho alzato il volume.')).toBe('Però abbassa la luce');
+    expect(cutEcho('abbassa la luce', 'Ho alzato il volume.')).toBe('abbassa la luce');
+  });
+});
+
+describe('isShortAnswer', () => {
+  it('un sì o un no sono dell’utente', () => {
+    for (const s of ['sì', 'Sì, invia', 'no', 'annulla', 'va bene', 'yes']) expect(isShortAnswer(s)).toBe(true);
+    for (const s of ['siamo pronti', 'notizie', 'bozza salvata']) expect(isShortAnswer(s)).toBe(false);
   });
 });

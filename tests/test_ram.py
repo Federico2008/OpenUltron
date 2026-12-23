@@ -118,3 +118,32 @@ def test_release_never_fails(monkeypatch):
     assert calls[0][0] == 7 and calls[0][1] == calls[0][2] > 2**60  # (SIZE_T)-1
     monkeypatch.setattr(trim.ctypes, "WinDLL", lambda *a, **k: 1 / 0, raising=False)
     assert trim.release() is False
+
+
+def test_table_for_the_window_keeps_ultron_even_when_small(monkeypatch, pc):
+    many = [ram.App(f"app{i}", (30 - i) * GB, 1) for i in range(20)] + [
+        ram.App("Ultron", MB, 3)
+    ]
+    monkeypatch.setattr(ram, "apps", lambda: many)
+    table = ram.table()
+    assert (table["used"], table["total"]) == (12 * GB, 16 * GB)
+    assert len(table["apps"]) == 13
+    assert table["apps"][-1] == {"name": "Ultron", "bytes": MB, "processes": 3}
+
+
+def test_the_window_asks_the_graphics_card_only_now_and_then(monkeypatch):
+    pytest.importorskip("fastapi")
+    from ultron.server import ultron_brain as brain
+
+    runs = []
+
+    def smi(cmd, **_kw):
+        runs.append(cmd)
+        return NS(stdout="NVIDIA GeForce RTX 3060, 7, 1024, 12288\n")
+
+    monkeypatch.setattr("shutil.which", lambda _name: "nvidia-smi")
+    monkeypatch.setattr("subprocess.run", smi)
+    monkeypatch.setattr(brain, "_GPU", {"at": 0.0, "value": None})
+    card = {"name": "RTX 3060", "util": 7.0, "vram_used": 1.0, "vram_total": 12.0}
+    assert brain._gpu() == card and brain._gpu() == card
+    assert len(runs) == 1

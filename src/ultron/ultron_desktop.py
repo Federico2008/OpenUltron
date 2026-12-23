@@ -86,7 +86,7 @@ _HALLUCINATION = re.compile(
     re.I,
 )
 _STOP = re.compile(
-    r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup|basta|fermati|zitto|zitta|silenzio)\b\W*$",
+    r"^\W*(stop|wait|enough|quiet|shut up|cancel|basta|fermati|zitto|zitta|silenzio)\b\W*$",
     re.I,
 )
 # ponytail: speech-to-text spellings of "Ultron"; add more here if it misses you.
@@ -511,7 +511,7 @@ class Brain:
                         break
                     full += delta
                     pending += delta
-                    while m := re.match(r"^([\s\S]*?[.!?…।])(\s+)", pending):
+                    while m := re.match(r"^([\s\S]*?[.!?…])(\s+)", pending):
                         self.mouth.say(_persona(m.group(1)))
                         pending = pending[m.end() :]
         except Exception as exc:

@@ -292,3 +292,14 @@ def test_pilot_endpoint_is_localized(it, monkeypatch):
     )
     monkeypatch.setenv("ULTRON_LANGUAGE", "en")
     assert c.post("/v1/ultron/pilot?on=false").json()["say"] == "Pilot mode off."
+
+
+def test_pill_shows_the_status_in_italian(monkeypatch):
+    from ultron import pilot_pill
+
+    monkeypatch.setenv("ULTRON_LANGUAGE", "it")
+    assert pilot_pill.label("") == "pronto"
+    assert pilot_pill.label('open "Spotify"') == 'apro "Spotify"'
+    assert pilot_pill.label("waiting for your yes") == "aspetto il tuo sì"
+    monkeypatch.setenv("ULTRON_LANGUAGE", "en")
+    assert pilot_pill.label('open "Spotify"') == 'open "Spotify"'

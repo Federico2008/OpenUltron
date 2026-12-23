@@ -108,16 +108,16 @@ def test_desktop_system_prompt_italian_has_no_sir(monkeypatch):
         assert "Federico" not in text
 
 
-def test_desktop_system_prompt_english_unchanged(monkeypatch):
+def test_desktop_system_prompt_english(monkeypatch):
     monkeypatch.setenv("ULTRON_LANGUAGE", "en")
     assert ultron_desktop.Brain.system_prompt() == (
-        "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
+        "You are Ultron, the user's personal AI assistant, created by your creator. "
         "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
         "You are speaking out loud: answer in one to three short sentences, no lists or markdown."
     )
     from ultron import lang
 
-    assert lang.t("brain_down") == "Sorry sir, I can't reach my brain right now."
+    assert lang.t("brain_down") == "Sorry, I can't reach my brain right now."
 
 
 def test_brain_down_italian_is_filled_locally(monkeypatch):

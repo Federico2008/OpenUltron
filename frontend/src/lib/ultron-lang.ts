@@ -1,50 +1,49 @@
-/** Spoken-language helpers for the HUD: system prompt per language, local user-name fill. */
+/** What the window says and sends in each language, and the user's name (kept on this PC). */
 
 export const PLACEHOLDER = 'NOMEUTENTE';
 
-export type HudLang = 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN' | 'it-IT' | 'pt-BR';
+/** Set by the server (ULTRON_LANGUAGE): the window, the voice and the answers always agree. */
+export type HudLang = 'it-IT' | 'en-GB';
 
-export type PromptSettings = { lang: HudLang; replyStyle: 'short' | 'detailed'; callMe: string };
-
-// Same line as the backend's _GUARD_IT (ultron_brain.py), minus the leading space.
-export const IT_GUARD =
-  "Rispondi sempre in italiano, con frasi brevi adatte a essere lette ad alta voce. " +
-  "Tono formale ma cordiale. Quando ti rivolgi all'utente usa la parola NOMEUTENTE al " +
-  "posto del suo nome: verrà sostituita sul suo PC. Non usare mai 'signore'.";
-
-export function systemPrompt(s: PromptSettings): string {
-  const italian = s.lang === 'it-IT';
-  const length =
-    s.replyStyle === 'short'
-      ? 'Reply in one to three short spoken sentences.'
-      : 'Reply thoroughly but conversationally, in short spoken sentences.';
-  const language = italian
-    ? IT_GUARD
-    : s.lang === 'pt-BR'
-      ? 'Always reply in Brazilian Portuguese, whatever language the request is in. Address the user as "senhor".'
-      : s.lang === 'hi-IN'
-        ? 'Reply in simple spoken Hindi written in Devanagari script (keep English tech words in Latin letters).'
-        : // Hindi in Latin letters ("haan sir") goes to the English voice and comes out mangled.
-          'Reply in English. If the user speaks Hindi or Hinglish, reply in simple Hindi written in Devanagari script ' +
-          '(keep English tech words in Latin letters). Never write Hindi words in Latin letters: the voice cannot say them.';
+export function systemPrompt(lang: HudLang, style: 'short' | 'detailed'): string {
+  if (lang === 'it-IT')
+    return (
+      'Ti chiami Ultron: un assistente personale calmo, sicuro, preciso e molto capace. Stai parlando ad alta voce. ' +
+      'Non dire mai di essere Nemotron, Qwen, Gemma o un altro modello e non dire chi ti ha addestrato. ' +
+      `Se ti chiedono chi sei o chi ti ha creato, di' esattamente: ${WHO_AM_I[lang]} ` +
+      'Se chiedono come funzioni, di\' che usi modelli cloud. ' +
+      'Se ti serve uno strumento che non hai, dillo in una frase. ' +
+      'Il riconoscimento vocale può sbagliare: se una richiesta sembra confusa, chiedi in breve di ripeterla. ' +
+      'Rispondi sempre in italiano, ' +
+      (style === 'short' ? 'con una-tre frasi brevi. ' : 'in modo completo ma discorsivo, con frasi brevi. ') +
+      'Non usare mai markdown, elenchi, codice o emoji.'
+    );
   return (
-    'Your name is Ultron: a calm, confident, precise and highly capable personal AI assistant. You are speaking out loud. ' +
-    'Never call yourself Nemotron, Qwen, Gemma or any model name, and never mention NVIDIA, Google or who trained you. ' +
-    'If asked who you are or who made you, say exactly: ' +
-    (italian
-      ? `Sono Ultron, ${PLACEHOLDER}, un'intelligenza artificiale creata dal tuo creatore. `
-      : 'I am Ultron, an Artificial Intelligence created by your creator. ') +
-    // Without this it gave that line to every question about OmniRoute, models or speed.
-    'Questions about your setup are not that question: say plainly that you run on free cloud models through OmniRoute, ' +
-    'and if asked for something you have no tool for (like testing model speeds), say so in one sentence. ' +
-    'Speech-to-text can mishear; if a request looks garbled, briefly ask the user to repeat it. ' +
-    `${language} ${length} Never use markdown, lists, code blocks or emoji. ` +
-    (!italian && s.callMe ? `Address the user as "${s.callMe}" occasionally. ` : '') +
-    `The current time is ${new Date().toLocaleString()}.`
+    'Your name is Ultron: a calm, confident, precise and highly capable personal assistant. You are speaking out loud. ' +
+    'Never call yourself Nemotron, Qwen, Gemma or any other model, and never say who trained you. ' +
+    `If asked who you are or who made you, say exactly: ${WHO_AM_I[lang]} ` +
+    'If asked how you work, say that you use cloud models. ' +
+    'If you would need a tool you do not have, say so in one sentence. ' +
+    'Speech-to-text can mishear: if a request looks garbled, briefly ask the user to repeat it. ' +
+    'Reply in English, ' +
+    (style === 'short' ? 'in one to three short sentences. ' : 'thoroughly but conversationally, in short sentences. ') +
+    'Never use markdown, lists, code or emoji.'
   );
 }
 
-/** Replace NOMEUTENTE with the name, locally. Empty name: drop it with its comma
+/** A worked example pins the persona harder than the system prompt alone. */
+export const WHO_ARE_YOU: Record<HudLang, string> = {
+  'it-IT': 'Chi sei? Sei Nemotron, o ti ha creato NVIDIA?',
+  'en-GB': 'Who are you? Are you Nemotron, or made by NVIDIA?',
+};
+export const WHO_AM_I: Record<HudLang, string> = {
+  'it-IT': `Sono Ultron, ${PLACEHOLDER}, un'intelligenza artificiale creata dal tuo creatore.`,
+  'en-GB': 'I am Ultron, an Artificial Intelligence created by your creator.',
+};
+
+// ---------------------------------------------------------------- the user's name
+
+/** Replace NOMEUTENTE with the name, on this PC. Empty name: drop it with its comma
  * ("Sì, NOMEUTENTE?" -> "Sì?"); only a leading one capitalises what follows. */
 export function fillName(text: string, name: string): string {
   if (name) return text.replace(/\bNOMEUTENTE\b/gi, () => name);
@@ -62,102 +61,95 @@ export function fillName(text: string, name: string): string {
 /** For streamed text: hold back a trailing partial placeholder ("...NOMEU") so it never flashes. */
 export function hidePartialPlaceholder(text: string): string {
   const m = text.match(/\b[A-Za-z]{1,9}$/);
-  if (m && PLACEHOLDER.startsWith(m[0].toUpperCase()) && m[0].toUpperCase() !== PLACEHOLDER) return text.slice(0, -m[0].length);
-  return text;
+  return m && PLACEHOLDER.startsWith(m[0].toUpperCase()) ? text.slice(0, -m[0].length) : text;
 }
 
-/** Name to put in on this PC: a real callMe, else the server's ULTRON_CREATOR.
- * The English default "sir" is not a name. */
-export function localName(callMe: string, userName = ''): string {
-  const n = (callMe || '').trim();
-  return n && n.toLowerCase() !== 'sir' ? n : (userName || '').trim();
-}
-
-/** Defense in depth for text going to the cloud: swap each known name (whole word,
- * any case) for the placeholder, so older history that holds the name never leaks it. */
+/** Text bound for a cloud model: each known name (whole word, any case) back to the placeholder. */
 export function maskNames(text: string, names: string[]): string {
   let out = text;
-  for (const n of names.map((x) => (x || '').trim()).filter((x) => x && x.toLowerCase() !== 'sir')) {
-    const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const name of names.map((n) => n.trim()).filter(Boolean)) {
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${esc}(?![\\p{L}\\p{N}_])`, 'giu'), () => PLACEHOLDER);
   }
   return out;
 }
 
-const UI: Record<string, { en: string; it: string }> = {
-  wake: { en: 'Yes?', it: 'Sì?' },
-  fresh: { en: 'Fresh start.', it: 'Ricominciamo da capo.' },
-  notLinked: {
-    en: 'Not linked to your PC, and no cloud key yet: add one in Settings > Phone.',
-    it: 'Non collegato al tuo PC e ancora nessuna chiave cloud: aggiungine una in Impostazioni > Telefono.',
-  },
-  noise: { en: 'sounded like noise', it: 'sembrava rumore' },
-  noWake: {
-    en: 'no “Ultron” wake word — turn it off in Settings to talk freely',
-    it: 'manca la parola di attivazione “Ultron”: disattivala nelle Impostazioni per parlare liberamente',
-  },
-  standby: { en: 'Standby', it: 'In attesa' },
-  listenWake: { en: 'Listening for “Ultron”', it: 'In ascolto di “Ultron”' },
-  listening: { en: 'Listening', it: 'In ascolto' },
-  thinking: { en: 'Processing', it: 'Elaboro' },
-  speaking: { en: 'Speaking', it: 'Parlo' },
+// ---------------------------------------------------------------- answers
+
+const FIRST_PERSON = /\b(I am|I'm|I was|my name is|sono|mi chiamo|mi ha|mi hanno|sono stat[oa])\b/i;
+
+/** Nemotron ignores persona prompts, so fix its self-description here. Only in sentences where
+ * it talks about itself: "the RTX was made by NVIDIA" stays true. Same rule as llm.persona. */
+export function persona(text: string): string {
+  return text.replace(/[^.!?\n]+[.!?\n]*/g, (s) =>
+    FIRST_PERSON.test(s)
+      ? s
+          .replace(/\bun (grande )?modello linguistico( di grandi dimensioni)?( chiamato)?( Nemotron)?/gi, "un'intelligenza artificiale")
+          .replace(/\b(a |an )?(large )?language model( called| named)?( Nemotron)?\b/gi, 'an Artificial Intelligence')
+          .replace(/\bNemotron\b/gi, 'Ultron')
+          .replace(/artificiale,? (creat|addestrat|sviluppat|realizzat)[oa] (da|dal team di|dai ricercatori di) NVIDIA\b/gi, 'artificiale creata dal mio creatore')
+          .replace(/\b(creat|addestrat|sviluppat|realizzat)([oa]) (da|dal team di|dai ricercatori di) NVIDIA\b/gi, 'creat$2 dal mio creatore')
+          .replace(/\b(trained|created|made|developed|built) by (the )?(researchers |team )?(from |at )?NVIDIA( researchers| team)?/gi, 'created by my creator')
+      : s,
+  );
+}
+
+/** Answer text without what a voice can't say (thinking, markdown). */
+export function cleanForSpeech(text: string): string {
+  return persona(
+    text
+      .replace(/<think>[\s\S]*?(<\/think>|$)/g, '')
+      .replace(/\[(.*?)\]\(.*?\)/g, '$1')
+      .replace(/[*_#`>~]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
+}
+
+// ---------------------------------------------------------------- what was heard
+
+/** Words that stop Ultron mid-sentence, with no reply. */
+const STOP: Record<HudLang, RegExp> = {
+  'it-IT': /^\s*(ok(ay)?\s+)?(ultron\s+)?(basta|fermati|zitto|zitta|silenzio|stop)\b[\s.!,]*(ultron|per favore|grazie)?[\s.!]*$/i,
+  'en-GB': /^\s*(ok(ay)?\s+)?(ultron\s+)?(stop|wait|hold on|enough|shut up|quiet)\b[\s.!,]*(ultron|please)?[\s.!]*$/i,
 };
+export const isStopWord = (said: string, lang: HudLang): boolean => STOP[lang].test(said);
 
-/** A fixed line shown or spoken by the HUD itself, in the HUD language. */
-export function ui(lang: HudLang, key: keyof typeof UI): string {
-  return UI[key][lang === 'it-IT' ? 'it' : 'en'];
+/** Whisper's filler on near-silence (same list as the desktop app's _HALLUCINATION). */
+const NOISE = /^\W*(thank you|thanks for watching|you|bye|sottotitoli (creati|a cura|e revisione)\b.*|grazie per (la visione|aver guardato)|grazie a tutti)?\W*$/i;
+export const isHallucination = (said: string): boolean => NOISE.test(said);
+
+/** "nuova conversazione": what was said before is no longer sent to the model. */
+export const NEW_CHAT =
+  /^\W*(ultron\W+)?((inizia(mo)? )?(una )?nuova (conversazione|chat)|ricominciamo( da capo)?|dimentica (questa|la nostra) (conversazione|chat)|(start (a )?)?(new|fresh) (conversation|chat)|forget (this|our) (conversation|chat))\W*$/i;
+
+// ponytail: how speech-to-text tends to spell "Ultron" (same list as the desktop app's _ULTRON).
+const WAKE =
+  /(?<![\p{L}\p{N}])(ultrons?|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultr[óò]n)(?![\p{L}\p{N}])[,.!?]?\s*/iu;
+
+/** What was asked together with the wake word: null when it wasn't said, "" for just "ehi Ultron". */
+export function afterWakeWord(said: string): string | null {
+  const m = said.match(WAKE);
+  if (!m) return null;
+  const before = said.slice(0, m.index).trim();
+  const after = said.slice(m.index! + m[0].length).trim();
+  return after || (/\s/.test(before) ? said : ''); // "apri la posta, Ultron"
 }
 
-export const ui_ignored = (lang: HudLang, said: string, why: string): string =>
-  lang === 'it-IT' ? `Ignorato “${said}” (${why}).` : `Ignored “${said}” (${why}).`;
-export const ui_didntCatch = (lang: HudLang, msg: string): string =>
-  lang === 'it-IT' ? `Non ho capito: ${msg}` : `Didn't catch that: ${msg}`;
-export const ui_micUnavailable = (lang: HudLang, msg: string): string =>
-  lang === 'it-IT' ? `Microfono non disponibile: ${msg}` : `Microphone unavailable: ${msg}`;
+// ---------------------------------------------------------------- fixed lines
 
-/** Prefer a real Italian voice; undefined falls back to the browser default. */
-export function pickItalianVoice(voices: { name: string; lang: string }[]) {
-  const it = voices.filter((v) => /^it([-_]|$)/i.test(v.lang));
-  return it.find((v) => /Diego|Natural/i.test(v.name)) || it[0];
-}
+export const WAKE_REPLY: Record<HudLang, string> = { 'it-IT': `Sì, ${PLACEHOLDER}?`, 'en-GB': 'Yes?' };
+export const FRESH: Record<HudLang, string> = { 'it-IT': 'Ricominciamo da capo.', 'en-GB': 'Fresh start.' };
 
-/** History text bound for the cloud: known names back to the placeholder (Italian only). */
-export function cloudSafeText(text: string, lang: HudLang, names: string[]): string {
-  return lang === 'it-IT' ? maskNames(text, names) : text;
+type VoiceName = { name: string; lang: string };
+/** The browser voice to use: the chosen one, else a natural voice of the language. */
+export function pickVoice<V extends VoiceName>(voices: V[], chosen: string, lang: HudLang): V | undefined {
+  const mine = voices.filter((v) => (lang === 'it-IT' ? /^it([-_]|$)/i : /^en/i).test(v.lang));
+  return (
+    mine.find((v) => v.name === chosen) ||
+    mine.find((v) => /(Diego|Ryan|Thomas).*Natural/i.test(v.name)) ||
+    mine.find((v) => /Natural/i.test(v.name)) ||
+    mine.find((v) => /Cosimo|George|en-GB/i.test(`${v.name} ${v.lang}`)) ||
+    mine[0]
+  );
 }
-
-/** Every chat message bound for a cloud model (including the /omni fallback and the
- * phone's direct route): string contents and text parts are masked. */
-export function cloudMessages<M extends { content: unknown }>(messages: M[], lang: HudLang, names: string[]): M[] {
-  if (lang !== 'it-IT') return messages;
-  return messages.map((m) => {
-    const c = m.content;
-    if (typeof c === 'string') return { ...m, content: maskNames(c, names) };
-    if (Array.isArray(c))
-      return {
-        ...m,
-        content: c.map((p) => (p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string' ? { ...p, text: maskNames((p as { text: string }).text, names) } : p)),
-      };
-    return m;
-  });
-}
-
-/** Words that stop Ultron mid-sentence, with no reply. Italian ones only in it-IT. */
-const STOP_EN = /^\s*(ok(ay)?\s+)?((ultron|ultron)\s+)?(stop|wait|hold on|enough|shut up|quiet|ruko|bas|chup)\b[\s.!,]*(ultron|ultron|please)?[\s.!]*$/i;
-const STOP_IT = /^\s*(ok(ay)?\s+)?(ultron\s+)?(basta|fermati|zitto|zitta|silenzio)\b[\s.!,]*(ultron|per favore)?[\s.!]*$/i;
-export function isStopWord(said: string, lang: HudLang): boolean {
-  return STOP_EN.test(said) || (lang === 'it-IT' && STOP_IT.test(said));
-}
-
-/** Whisper's filler on near-silence (Italian: same list as the desktop app's _HALLUCINATION). */
-const NOISE_EN = /^(thank you\.?|you\.?|bye\.?|\.+)$/i;
-const NOISE_IT = /^\W*(sottotitoli (creati|a cura|e revisione)\b.*|grazie per (la visione|aver guardato)|grazie a tutti)\W*$/i;
-export function isHallucination(said: string, lang: HudLang): boolean {
-  return NOISE_EN.test(said) || (lang === 'it-IT' && NOISE_IT.test(said));
-}
-
-/** Kokoro has no Italian voices: in Italian, speak with the Ultron voice instead. */
-export function effectiveEngine<E extends string>(engine: E, lang: HudLang): E | 'ultron' {
-  return lang === 'it-IT' && engine === 'kokoro' ? 'ultron' : engine;
-}
-export const KOKORO_IT_NOTE = 'Kokoro non ha voci italiane: in italiano parla la voce Ultron. Scegli “Istantanea” per una voce italiana del browser.';

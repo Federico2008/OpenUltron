@@ -135,6 +135,25 @@ def spoken(found: list[App] | None = None) -> str:
     )
 
 
+def advice(found: list[App]) -> list[str]:
+    """What to do about the programs that can use less."""
+    big = {a.name for a in found if a.bytes > 200 * 2**20}
+    return [text for name, text in _ADVICE.items() if name in big]
+
+
+def table() -> dict[str, Any]:
+    """The same report for the Ultron window: sizes in bytes."""
+    found = apps()
+    mem = psutil.virtual_memory()
+    shown = [a for i, a in enumerate(found) if i < 12 or a.name == "Ultron"]
+    return {
+        "used": mem.total - mem.available,
+        "total": mem.total,
+        "apps": [a._asdict() for a in shown],
+        "advice": advice(found),
+    }
+
+
 def report(found: list[App] | None = None, top: int = 15) -> str:
     """The whole table, to read on screen."""
     found = apps() if found is None else found
@@ -151,13 +170,8 @@ def report(found: list[App] | None = None, top: int = 15) -> str:
     mine = next((a for a in found if a.name == "Ultron"), None)
     if mine and mine not in found[:top]:
         lines.append(f"{size(mine.bytes):>8}  Ultron")
-    advice = [
-        text
-        for name, text in _ADVICE.items()
-        if any(a.name == name and a.bytes > 200 * 2**20 for a in found)
-    ]
-    if advice:
-        lines += ["", "Per liberarne:", *(f"- {text}" for text in advice)]
+    if tips := advice(found):
+        lines += ["", "Per liberarne:", *(f"- {text}" for text in tips)]
     return "\n".join(lines)
 
 

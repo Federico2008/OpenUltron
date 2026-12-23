@@ -16,7 +16,7 @@ from typing import Literal
 PLACEHOLDER = "NOMEUTENTE"
 
 _PHRASES: dict[str, dict[str, str]] = {
-    "yes_name": {"it": f"Sì, {PLACEHOLDER}?", "en": "Yes, sir?"},
+    "yes_name": {"it": f"Sì, {PLACEHOLDER}?", "en": "Yes?"},
     "online": {"it": "Ultron è attivo.", "en": "Ultron online."},
     "cancelled": {"it": "Va bene, annullato.", "en": "Okay, cancelled."},
     "draft_discarded": {
@@ -29,7 +29,7 @@ _PHRASES: dict[str, dict[str, str]] = {
     "who_am_i": {
         "it": f"Sono Ultron, {PLACEHOLDER}, un'intelligenza artificiale "
         "creata dal tuo creatore.",
-        "en": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
+        "en": "I am Ultron, an Artificial Intelligence created by your creator.",
     },
     "desktop_system": {
         "it": "Sei Ultron, l'assistente personale dell'utente, creato dal tuo creatore. "
@@ -37,13 +37,17 @@ _PHRASES: dict[str, dict[str, str]] = {
         "Il tuo modo di fare è calmo, sicuro, preciso e un po' drammatico, ma sempre leale e utile. "
         "Parli ad alta voce: rispondi in una-tre frasi brevi, senza elenchi né markdown. "
         "Rispondi sempre in italiano.",
-        "en": "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
+        "en": "You are Ultron, the user's personal AI assistant, created by your creator. "
         "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
         "You are speaking out loud: answer in one to three short sentences, no lists or markdown.",
     },
     "brain_down": {
         "it": f"Scusa {PLACEHOLDER}, non riesco a raggiungere il mio cervello.",
-        "en": "Sorry sir, I can't reach my brain right now.",
+        "en": "Sorry, I can't reach my brain right now.",
+    },
+    "went_wrong": {
+        "it": "Scusa, qualcosa è andato storto.",
+        "en": "Sorry, something went wrong there.",
     },
     "action_disabled": {
         "it": "Quell'azione è disattivata.",

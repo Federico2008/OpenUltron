@@ -2,7 +2,7 @@
 
 The model may *read* mail and *draft* mail. It can never send: a draft is
 held per conversation, and plain code sends it only when the user's very next
-message is a clear yes ("send", "yes", "haan bhej do"). Anything else discards
+message is a clear yes ("sì", "invia", "yes"). Anything else discards
 it. Credentials come from GMAIL_ADDRESS / GMAIL_APP_PASSWORD in the keys file.
 The models that answer are in ``llm``.
 """
@@ -41,7 +41,6 @@ logger = logging.getLogger(__name__)
 
 _YES_WORD = (
     r"(yes|yeah|yep|yup|ok(ay)?|sure|send( it| now)?|go ahead|confirm(ed)?|do it|"
-    r"haan?|ha|ji|bhej( do|o)?|haan bhej( do)?|"
     # Italian ("si" without the accent too); "va bene" is yes, "non farlo" is no.
     r"s[iì]|certo|certamente|vai|conferma|confermo|fallo|procedi|va bene|"
     r"d['\u2019]accordo|esatto|invia(l[aoe])?|manda(l[aoe])?)"
@@ -55,12 +54,12 @@ _YES = re.compile(
     re.I,
 )
 _NO = re.compile(
-    r"^\s*(no|nope|nah|cancel|stop|don'?t|mat|nahi|rehne do|annulla|annullare|"
+    r"^\s*(no|nope|nah|cancel|stop|don'?t|annulla|annullare|"
     r"lascia (stare|perdere)|fermati|ferma|basta|non (farlo|lo fare|voglio))\b",
     re.I,
 )
 _YES_AND = re.compile(
-    r"^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|haan?|sì( sì)?|si(?=\s*[,.!]|\s*$)|certo|vai|va bene"
+    r"^\s*(yes|yeah|yep|ok(ay)?|sure|go ahead|sì( sì)?|si(?=\s*[,.!]|\s*$)|certo|vai|va bene"
     r"|procedi|fallo|conferma|confermo|d['\u2019]accordo)"
     r"\b[\s,.!]*(?P<rest>.*)$",
     re.I,
@@ -1825,7 +1824,7 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
             for item in reply_events(req.conversation_id, messages):
                 if isinstance(item, str):
                     said += item
-                    if re.search(r"[.!?।]\s*$", said):
+                    if re.search(r"[.!?]\s*$", said):
                         assistant_tools.remember_said(said)
                         said = ""
                     yield item
@@ -1835,7 +1834,7 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
             logger.warning("Ultron stream failed: %s", exc)
             if req.events:
                 yield event_frame({"type": "error"})
-            yield " Sorry, something went wrong there."
+            yield " " + lang.t("went_wrong")
         finally:
             assistant_tools.remember_said(said)
 
@@ -1901,23 +1900,18 @@ def ultron_sentinel(request: Request, on: bool = True) -> dict[str, Any]:
     return sentinel_mode.presence()
 
 
-def machine_stats(sample: float | None = None) -> dict[str, Any]:
-    """CPU, RAM, GPU (NVIDIA), the brain's model and speed, and uptime."""
+_GPU: dict[str, Any] = {"at": 0.0, "value": None}
+
+
+def _gpu() -> dict[str, Any] | None:
+    """The NVIDIA card's load, or None. Asking starts a program: at most every 15 s."""
     import shutil
     import subprocess
 
-    import psutil
-
-    mem = psutil.virtual_memory()
-    out: dict[str, Any] = {
-        "cpu": psutil.cpu_percent(sample),
-        "ram_used": round(mem.used / 2**30, 1),
-        "ram_total": round(mem.total / 2**30, 1),
-        "model": llm.LAST["model"],
-        "reply_ms": llm.LAST["ms"],
-        "uptime_s": int(time.time() - _STARTED),
-    }
-    if smi := shutil.which("nvidia-smi"):  # NVIDIA only; others just show no GPU row
+    if _GPU["at"] and time.time() - _GPU["at"] < 15:
+        return _GPU["value"]
+    _GPU.update(at=time.time(), value=None)
+    if smi := shutil.which("nvidia-smi"):
         try:
             q = "name,utilization.gpu,memory.used,memory.total"
             line = subprocess.run(
@@ -1928,7 +1922,7 @@ def machine_stats(sample: float | None = None) -> dict[str, Any]:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ).stdout.splitlines()[0]
             name, util, used, total = (x.strip() for x in line.split(","))
-            out["gpu"] = {
+            _GPU["value"] = {
                 "name": name.replace("NVIDIA GeForce ", ""),
                 "util": float(util),
                 "vram_used": round(float(used) / 1024, 1),
@@ -1936,7 +1930,34 @@ def machine_stats(sample: float | None = None) -> dict[str, Any]:
             }
         except (OSError, IndexError, ValueError, subprocess.SubprocessError):
             pass
+    return _GPU["value"]
+
+
+def machine_stats(sample: float | None = None) -> dict[str, Any]:
+    """CPU, RAM, GPU (NVIDIA), the brain's model and speed, and uptime."""
+    import psutil
+
+    mem = psutil.virtual_memory()
+    out: dict[str, Any] = {
+        "cpu": psutil.cpu_percent(sample),
+        "ram_used": round((mem.total - mem.available) / 2**30, 1),
+        "ram_total": round(mem.total / 2**30, 1),
+        "model": llm.LAST["model"],
+        "reply_ms": llm.LAST["ms"],
+        "uptime_s": int(time.time() - _STARTED),
+    }
+    if gpu := _gpu():
+        out["gpu"] = gpu
     return out
+
+
+@ultron_router.get("/v1/ultron/ram")
+def ultron_ram(request: Request) -> dict[str, Any]:
+    """Which programs use the memory of this PC, for the Ultron window. Read-only."""
+    _check(request)
+    from ultron import ram
+
+    return ram.table()
 
 
 @ultron_router.get("/v1/ultron/stats")

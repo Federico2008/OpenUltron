@@ -7,7 +7,7 @@ from ultron import lang
 
 def test_default_is_english(monkeypatch):
     monkeypatch.delenv("ULTRON_LANGUAGE", raising=False)
-    assert lang.current() == "en" and lang.t("yes_name") == "Yes, sir?"
+    assert lang.current() == "en" and lang.t("yes_name") == "Yes?"
 
 
 @pytest.mark.parametrize(

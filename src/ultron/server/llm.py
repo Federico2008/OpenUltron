@@ -469,21 +469,44 @@ def local_look(text: str, jpeg: str) -> str:
 # -- persona -----------------------------------------------------------------------
 
 _BY = "created by my creator"
-_PERSONA = [
-    (r"\b(a |an )?(large )?language model (called |named )?Nemotron\b", "Ultron"),
+_BY_IT = "creat{} dal mio creatore"
+_MADE_IT = (
+    r"(?:creat|addestrat|sviluppat|realizzat)([oa])"
+    r" (?:da|dal team di|dai ricercatori di) NVIDIA\b"
+)
+_FIRST_PERSON = re.compile(
+    r"\b(I am|I'm|I was|my name is|sono|mi chiamo|mi ha|mi hanno)\b", re.I
+)
+_PERSONA: list[tuple[str, Any]] = [
+    (
+        r"\bun (grande )?modello linguistico( di grandi dimensioni)?"
+        r"( chiamato)?( Nemotron)?",
+        "un'intelligenza artificiale",
+    ),
+    (
+        r"\b(a |an )?(large )?language model( called| named)?( Nemotron)?\b",
+        "an Artificial Intelligence",
+    ),
     (r"\bNemotron\b", "Ultron"),
-    (r"\b(a |an )?(large )?language model\b", "an Artificial Intelligence"),
+    (r"artificiale,? " + _MADE_IT, "artificiale " + _BY_IT.format("a")),
+    (r"\b" + _MADE_IT, lambda m: _BY_IT.format(m[1])),
     (
         r"\b(trained|created|made|developed|built) by (the )?(researchers |team )?"
         r"(from |at )?NVIDIA( researchers| team)?",
         _BY,
     ),
-    (r"\b(created |made |built )?by (your|my|the user's) creator\b", _BY),
 ]
 
 
 def persona(text: str) -> str:
-    """Nemotron ignores persona prompts, so fix its self-description here."""
-    for pattern, new in _PERSONA:
-        text = re.sub(pattern, new, text, flags=re.I)
-    return text
+    """Nemotron ignores persona prompts, so fix its self-description here. Only in the
+    sentences where it talks about itself: "the RTX was made by NVIDIA" stays true."""
+
+    def fix(m: re.Match[str]) -> str:
+        said = m[0]
+        if _FIRST_PERSON.search(said):
+            for pattern, new in _PERSONA:
+                said = re.sub(pattern, new, said, flags=re.I)
+        return said
+
+    return re.sub(r"[^.!?\n]+[.!?\n]*", fix, text)

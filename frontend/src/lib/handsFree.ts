@@ -1,37 +1,15 @@
-export type AutoStartMicInput = {
-  autoListen: boolean;
-  tourOpen: boolean;
-  onPhone: boolean;
-  alreadyAttempted: boolean;
-  micActive: boolean;
-};
-
 /**
- * Decide whether the HUD should automatically open the microphone on mount or
- * when returning from the onboarding tour. Uses `alreadyAttempted` so a manual
- * mute/stop by the user is respected for the rest of the session.
+ * Should the window open the microphone by itself (at start, or after the tour)?
+ * `alreadyAttempted`: a manual stop is respected for the rest of the session.
  */
-export function shouldAutoStartMic({
-  autoListen,
-  tourOpen,
-  onPhone,
-  alreadyAttempted,
-  micActive,
-}: AutoStartMicInput): boolean {
-  if (!autoListen) return false;
-  if (tourOpen || onPhone || alreadyAttempted || micActive) return false;
-  return true;
+export function shouldAutoStartMic(s: { autoListen: boolean; tourOpen: boolean; alreadyAttempted: boolean; micActive: boolean }): boolean {
+  return s.autoListen && !s.tourOpen && !s.alreadyAttempted && !s.micActive;
 }
 
-/**
- * Standby hint shown in the empty transcript area so new users know how to
- * talk either by hotkey/orb or with Hands-free enabled.
- */
-export function transcriptStandbyHint(autoListen: boolean, wakeWord: boolean): string {
-  if (autoListen) {
-    return wakeWord
-      ? 'Hands-free is on — say “Ultron”, then speak. You can also press Space or type below.'
-      : 'Hands-free is on — speak anytime without pressing Space. You can also type below.';
-  }
-  return 'Press Space, tap the core, or enable Hands-free to speak. You can also type below.';
+/** Shown in the empty transcript: how to talk. */
+export function standbyHint(autoListen: boolean, wakeWord: boolean): string {
+  if (!autoListen) return 'Premi Spazio, tocca il nucleo o attiva Mani libere per parlare. Puoi anche scrivere qui sotto.';
+  return wakeWord
+    ? 'Mani libere attivo: di\' “Ultron”, poi parla. Puoi anche premere Spazio o scrivere qui sotto.'
+    : 'Mani libere attivo: parla quando vuoi, senza premere Spazio. Puoi anche scrivere qui sotto.';
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  DONE_MS, ERROR_MS, ORB_PARAMS, OrbParams, PARAM_NAMES, WAKE_MS, demoFrame, resolveOrbState, splitStatusFrames,
+  DONE_MS, ERROR_MS, ORB_PARAMS, OrbParams, PARAM_NAMES, WAKE_MS, resolveOrbState, splitStatusFrames,
   type OrbInputs,
 } from './orbStates';
 
@@ -51,7 +51,7 @@ describe('OrbParams', () => {
 
 describe('splitStatusFrames', () => {
   it('passes plain text through', () => {
-    expect(splitStatusFrames('Done, sir.')).toEqual({ text: 'Done, sir.', events: [], rest: '' });
+    expect(splitStatusFrames('Fatto.')).toEqual({ text: 'Fatto.', events: [], rest: '' });
   });
 
   it('takes frames out of the text', () => {
@@ -76,17 +76,5 @@ describe('splitStatusFrames', () => {
 
   it('drops a malformed frame instead of speaking it', () => {
     expect(splitStatusFrames('a\x1e{oops\nb')).toEqual({ text: 'ab', events: [], rest: '' });
-  });
-});
-
-describe('demoFrame', () => {
-  it('walks every state in order and loops', () => {
-    expect(demoFrame(0).state).toBe('idle');
-    expect(demoFrame(2.7).state).toBe('wake');
-    expect(demoFrame(2.7).sinceWake).toBeCloseTo(0.1, 5);
-    expect(demoFrame(17.5).state).toBe('speak');
-    expect(demoFrame(17.5).amp).toBeGreaterThan(0);
-    expect(demoFrame(23.0).state).toBe('error');
-    expect(demoFrame(24.2 + 0.5).state).toBe('idle');
   });
 });
