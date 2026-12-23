@@ -50,7 +50,6 @@ from ultron import (
     desktop_watchdog,
     keys,
     lang,
-    light_whisper,
     stt_fast,
     trim,
     voice_id,
@@ -485,7 +484,7 @@ class Brain:
             return system
         return f"{system} Always reply in {reply_language}, whatever language the request is in."
 
-    def ask(self, text: str, on_text=None) -> str:
+    def ask(self, text: str) -> str:
         self.history.append({"role": "user", "content": text})
         messages = [
             {"role": "system", "content": self.system_prompt()},
@@ -496,6 +495,7 @@ class Brain:
             },
             *self.history[-12:],
         ]
+        del self.history[:-24]  # Ultron stays open for days
         gen = self.mouth.gen
         full = pending = ""
         try:
@@ -575,24 +575,15 @@ class Ears:
         self.restart = threading.Event()
 
     def _models(self):
-        WhisperModel = light_whisper.load().WhisperModel
-
         # No ready-made offline "Ultron" detector exists, so a tiny Whisper model checks the
-        # first moment of every burst of speech (~0.3 s on an idle CPU), then base.en hears the rest.
+        # first moment of every burst of speech (~0.3 s on an idle CPU), then the main one hears the rest.
         cfg = stt_fast.stt_config()
-        if lang.current() != "it":  # English: exactly as before the Italian work
-            wake = WhisperModel(
-                cfg.wake_model, device="cpu", compute_type="int8", cpu_threads=2
-            )
-            stt = WhisperModel(cfg.stt_model, device="cpu", compute_type="int8")
-            return wake, stt
+        if lang.current() != "it":
+            wake = stt_fast.open_model(cfg.wake_model, 2)
+            return wake, stt_fast.open_model(cfg.stt_model, like=wake)
         threads = stt_fast.cpu_threads()
-        wake = WhisperModel(
-            cfg.wake_model, device="cpu", compute_type="int8", cpu_threads=threads
-        )
-        stt = WhisperModel(
-            cfg.stt_model, device="cpu", compute_type="int8", cpu_threads=threads
-        )
+        wake = stt_fast.open_model(cfg.wake_model, threads)
+        stt = stt_fast.open_model(cfg.stt_model, threads, like=wake)
         stt_fast.warm(wake)
         stt_fast.warm(stt)
         return wake, stt

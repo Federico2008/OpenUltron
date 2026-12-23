@@ -28,7 +28,7 @@ def clock():
 
 def hold(clock):
     remote_guard.gate("whatsapp", "browser_open", {}, now=clock)
-    remote_guard.remember_request("whatsapp", "apri gmail")
+    remote_guard._REQUEST["whatsapp"] = "apri gmail"
 
 
 def held(name="browser_click"):
@@ -51,7 +51,7 @@ def test_safe_tool_runs():
 
 def test_yes_approves_and_replays(clock):
     remote_guard.gate("whatsapp", "browser_open", {})
-    remote_guard.remember_request("whatsapp", "apri gmail e rispondi a marco")
+    remote_guard._REQUEST["whatsapp"] = "apri gmail e rispondi a marco"
     direct, msg = remote_guard.before_reply("whatsapp", "sì", now=clock)
     assert direct is None and "apri gmail e rispondi a marco" in msg
     assert "approved the plan" in msg
@@ -385,7 +385,7 @@ def test_instant_command_held_is_italian_with_ask(monkeypatch):
 
 
 def test_leftover_held_text_is_replaced():
-    remote_guard.remember_request("whatsapp", "apri gmail")
+    remote_guard._REQUEST["whatsapp"] = "apri gmail"
     out = remote_guard.finish_reply("whatsapp", remote_guard.HELD_TEXT)
     assert "HELD" not in out and out.endswith(remote_guard.ASK)
 
@@ -398,7 +398,7 @@ def test_approved_note_stripped_for_instant(clock):
 
 def test_no_with_request_is_new_request(clock):
     remote_guard.gate("whatsapp", "browser_open", {}, now=clock)
-    remote_guard.remember_request("whatsapp", "apri gmail")
+    remote_guard._REQUEST["whatsapp"] = "apri gmail"
     remote_guard.before_reply("whatsapp", "sì", now=clock)
     remote_guard.before_reply("whatsapp", "no, apri gmail", now=clock)
     assert held()
@@ -683,7 +683,7 @@ def test_every_accent_approves_a_definitive_draft(pc, yes):
 
 
 def test_held_without_words_still_says_the_plan():
-    remote_guard.remember_request("whatsapp", "apri gmail")
+    remote_guard._REQUEST["whatsapp"] = "apri gmail"
     remote_guard.gate("whatsapp", "browser_open", {})
     out = remote_guard.finish_reply("whatsapp", "")
     assert out == "Farò questo: apri gmail." + remote_guard.ASK

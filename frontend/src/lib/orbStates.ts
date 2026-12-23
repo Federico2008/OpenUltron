@@ -86,7 +86,7 @@ export type OrbEvent =
   | { type: 'tool'; name: string; phase: 'start' | 'end' }
   | { type: 'error' };
 
-export const FRAME_MARK = '\x1e';
+const FRAME_MARK = '\x1e';
 
 /**
  * Split a chunk of the reply stream into answer text and status frames.

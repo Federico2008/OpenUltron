@@ -1765,24 +1765,6 @@ async def ultron_hud(request: Request, port: int) -> dict[str, Any]:
     return {"port": port}
 
 
-@ultron_router.get("/v1/ultron/apps")
-def ultron_apps(request: Request, day: str = "today") -> dict[str, Any]:
-    _check(request)
-    from ultron.server import app_tracker
-
-    return app_tracker.usage(day, 5)
-
-
-@ultron_router.post("/v1/ultron/reply")
-def ultron_reply(req: _ReplyRequest, request: Request) -> dict[str, Any]:
-    _check(request, json_body=True)
-    text, pending = reply(req.conversation_id, req.messages)
-    from ultron.server import assistant_tools
-
-    assistant_tools.remember_said(text)
-    return {"text": text, "draft_pending": pending}
-
-
 @ultron_router.post("/v1/ultron/reply/stream")
 def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingResponse:
     """Plain-text stream of the answer, so speech can start on the first sentence.

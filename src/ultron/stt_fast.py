@@ -49,6 +49,26 @@ def cpu_threads() -> int:
     return psutil.cpu_count(logical=False) or 2
 
 
+def open_model(name: str, threads: int = 0, like=None):
+    """A faster-whisper model on the CPU. *like*: one already open, whose word list
+    (~12 MB) it shares when the two are the same."""
+    from ultron import light_whisper
+
+    fw = light_whisper.load()
+    options = {"device": "cpu", "compute_type": "int8", "cpu_threads": threads}
+    try:  # by itself faster-whisper asks the internet for news at every start
+        model = fw.WhisperModel(name, local_files_only=True, **options)
+    except Exception:  # not downloaded yet, or only in part
+        model = fw.WhisperModel(name, **options)
+    if like is not None and _words(like) == _words(model):
+        model.hf_tokenizer = like.hf_tokenizer
+    return model
+
+
+def _words(model) -> int:
+    return model.hf_tokenizer.get_vocab_size()
+
+
 def warm(model) -> None:
     """Run 1 s of silence through the model so the first real phrase isn't slow."""
     try:
@@ -157,13 +177,7 @@ def shared_model() -> IdleModel:
     global _shared
     with _shared_lock:
         if _shared is None:
-            from ultron import light_whisper
-
-            _shared = IdleModel(
-                light_whisper.load().WhisperModel(
-                    stt_config().stt_model, device="cpu", compute_type="int8"
-                )
-            )
+            _shared = IdleModel(open_model(stt_config().stt_model))
         return _shared
 
 

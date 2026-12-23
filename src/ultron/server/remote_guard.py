@@ -135,11 +135,6 @@ def _is_stop(text: str) -> bool:
     return whatsapp_link.is_stop(text)
 
 
-def remember_request(conv: str, text: str) -> None:
-    with _LOCK:
-        _REQUEST[conv] = text
-
-
 def gate(
     conv: str, name: str, args: dict[str, Any], now: Any = time.time
 ) -> str | None:

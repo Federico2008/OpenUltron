@@ -60,7 +60,6 @@ svg,iframe,video,canvas{display:block}
 .jv-vis-pill{display:inline-flex;align-items:center;gap:8px;padding:9px 18px;border-radius:999px;border:1px solid var(--acc);
   background:rgba(0,0,0,.45);color:#fff;font:600 13px/1 inherit;letter-spacing:.08em;text-transform:uppercase;cursor:pointer}
 .jv-vis-pill:hover,.jv-vis-pill.jv-on{background:var(--acc);box-shadow:0 0 18px var(--acc)}
-.jv-icon-on{color:#fff;background:var(--acc)}
 .jv-vision-full{background:transparent}
 .jv-vision-full .jv-grid,.jv-vision-full .jv-humanoid{display:none}
 .jv-vision-full .jv-stage{pointer-events:none}

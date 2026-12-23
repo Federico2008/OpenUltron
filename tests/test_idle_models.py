@@ -155,3 +155,32 @@ def test_memory_goes_back_to_windows_after_a_model_leaves(timers, monkeypatch):
     assert released == []
     timers[-1].fn()
     assert released == [1]
+
+
+class Opened:
+    """Stands in for faster_whisper.WhisperModel."""
+
+    on_disk = {"tiny", "small"}
+    words = {"tiny": 10, "small": 10, "large-v3": 11}
+
+    def __init__(self, name, local_files_only=False, **kw):
+        if local_files_only and name not in self.on_disk:
+            raise RuntimeError("Unable to open file 'model.bin'")
+        self.local = local_files_only
+        size = self.words[name]
+        self.hf_tokenizer = type("T", (), {"get_vocab_size": lambda _s: size})()
+
+
+def test_models_open_from_disk_and_share_the_word_list(monkeypatch):
+    from types import SimpleNamespace
+
+    from ultron import light_whisper
+
+    monkeypatch.setattr(
+        light_whisper, "load", lambda: SimpleNamespace(WhisperModel=Opened)
+    )
+    tiny = stt_fast.open_model("tiny")
+    small = stt_fast.open_model("small", like=tiny)
+    assert tiny.local and small.hf_tokenizer is tiny.hf_tokenizer
+    large = stt_fast.open_model("large-v3", like=tiny)  # not on disk, other words
+    assert not large.local and large.hf_tokenizer is not tiny.hf_tokenizer

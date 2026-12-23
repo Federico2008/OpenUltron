@@ -333,7 +333,7 @@ const smooth = (x: number) => {
 };
 
 /** YIQ hue angle of a colour, used to turn the red orb toward the HUD accent. */
-export function hueAngle(hex: string): number {
+function hueAngle(hex: string): number {
   const n = parseInt(hex.replace('#', '').slice(0, 6), 16);
   const r = ((n >> 16) & 255) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255;
   const i = 0.596 * r - 0.274 * g - 0.322 * b;

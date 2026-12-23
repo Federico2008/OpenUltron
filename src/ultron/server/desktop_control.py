@@ -853,16 +853,6 @@ def _dialogs(win: Any) -> set[str]:
         return set()
 
 
-def shown_name(app: str, n: Any) -> str:
-    """The name of item #n as last listed for *app* (for logs and tests)."""
-    import uiautomation as auto
-
-    with auto.UIAutomationInitializerInThread():
-        win = _window(app)
-        shown = _SHOWN.get(win.NativeWindowHandle, []) if win else []
-    return shown[n - 1].name if isinstance(n, int) and 1 <= n <= len(shown) else ""
-
-
 def _find(win: Any, name: str) -> _El | None:
     want = name.lower().strip()
     for fresh in (False, True):

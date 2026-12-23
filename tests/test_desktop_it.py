@@ -153,6 +153,7 @@ def _fake_whisper(monkeypatch):
     class WM:
         def __init__(self, name, **kw):
             made.append((name, kw))
+            self.hf_tokenizer = types.SimpleNamespace(get_vocab_size=lambda: 1)
 
     mod = types.ModuleType("faster_whisper")
     mod.WhisperModel = WM
@@ -167,11 +168,8 @@ def test_english_models_as_before_no_warmup(monkeypatch):
     warmed = []
     monkeypatch.setattr(stt_fast, "warm", lambda m: warmed.append(m))
     ultron_desktop.Ears(app=None)._models()
-    assert made[0] == (
-        "tiny.en",
-        {"device": "cpu", "compute_type": "int8", "cpu_threads": 2},
-    )
-    assert made[1] == ("base.en", {"device": "cpu", "compute_type": "int8"})
+    assert [name for name, _ in made] == ["tiny.en", "base.en"]
+    assert [kw["cpu_threads"] for _, kw in made] == [2, 0]
     assert warmed == []
 
 

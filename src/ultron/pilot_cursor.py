@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 
 BOX = (560, 240)  # the window, at 100 % scale
 TIP = (70, 60)  # where the dart's tip sits inside it
-LINGER_S = 2.5  # the "done" chip stays this long after a run
 _thread: threading.Thread | None = None
 
 

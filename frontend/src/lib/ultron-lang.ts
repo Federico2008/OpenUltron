@@ -1,6 +1,6 @@
 /** What the window says and sends in each language, and the user's name (kept on this PC). */
 
-export const PLACEHOLDER = 'NOMEUTENTE';
+const PLACEHOLDER = 'NOMEUTENTE';
 
 /** Set by the server (ULTRON_LANGUAGE): the window, the voice and the answers always agree. */
 export type HudLang = 'it-IT' | 'en-GB';
