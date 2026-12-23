@@ -203,11 +203,20 @@ export function VisionMode({
     }, 66);
 
     let raf = 0;
+    let blank = true;
+    let acc = '';
     const draw = () => {
       raf = requestAnimationFrame(draw);
       const c = canvasRef.current;
       const v = videoRef.current;
       if (!c || !v?.videoWidth) return;
+      const now = performance.now();
+      const fresh = now - seenAt < 400;
+      // nothing to mark: leave the empty canvas alone
+      const empty = !(fresh && (obj || hands.length)) && !(flash && now < flash.until);
+      if (empty && blank) return;
+      if (blank) acc = getComputedStyle(c).getPropertyValue('--acc').trim() || '#ff2a2a';
+      blank = empty;
       const dpr = window.devicePixelRatio || 1;
       const cw = c.clientWidth;
       const ch = c.clientHeight;
@@ -223,9 +232,6 @@ export function VisionMode({
       const oy = (ch - v.videoHeight * k) / 2;
       const X = (x: number) => cw - (ox + x * v.videoWidth * k);
       const Y = (y: number) => oy + y * v.videoHeight * k;
-      const now = performance.now();
-      const fresh = now - seenAt < 400;
-      const acc = getComputedStyle(c).getPropertyValue('--acc').trim() || '#ff2a2a';
 
       // Object: Lens-style corner brackets.
       if (obj && fresh) {

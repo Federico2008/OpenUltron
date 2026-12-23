@@ -10,13 +10,13 @@
  * It is a real-time port of the offline reference render (make_states_v3.py):
  * grains are placed in the vertex shader and summed additively into a float
  * buffer (density, synapse heat, crimson rim, amber energy), which is blurred
- * twice for glow and tone-mapped through the same red ramp. The synapse web is
- * small, so it is built on the CPU each frame.
+ * twice for glow and tone-mapped through the same red ramp. The neurons of the
+ * synapse web move on the CPU; the points along its strands are placed by the GPU.
  *
  * A disposed orb can't be reused: draw the next one on a new canvas.
  *
  * Returns null from create() when WebGL2 or float render targets are missing;
- * the HUD then keeps its classic canvas sphere.
+ * the HUD then draws its classic sphere, on a new canvas.
  */
 
 import { PARAM_INDEX } from './orbStates';
@@ -182,18 +182,25 @@ in vec4 vW;
 out vec4 o;
 void main() { o = vW; }`;
 
-// synapse strands, pulses and neurons, positioned on the CPU: (x px, y px, density, heat)
-const POINT_VS = `#version 300 es
+// Synapse strands, pulses and neurons: one instance each, a row of points along a curve. A pulse
+// runs down its strand with a fading tail; a neuron is a row of one point.
+const STRAND_VS = `#version 300 es
 precision highp float;
-layout(location=0) in vec4 a;
+layout(location=0) in vec4 aEnds;  // from, to (px)
+layout(location=1) in vec4 aRow;   // bend point (px), number of points, weight
+layout(location=2) in vec2 aPulse; // head along the strand (below 0: the strand itself), length of the tail
 uniform vec2 uRes;
-uniform float uPS;
 out vec4 vW;
 void main() {
-  gl_Position = vec4(a.x / uRes.x * 2.0 - 1.0, 1.0 - a.y / uRes.y * 2.0, 0.0, 1.0);
-  gl_PointSize = uPS;
-  vW = vec4(a.z, a.w, 0.0, 0.0);
+  float u = aRow.z > 1.0 ? float(gl_VertexID) / (aRow.z - 1.0) : 0.0;
+  bool strand = aPulse.x < 0.0;
+  float k = strand ? u : clamp(aPulse.x - u * aPulse.y, 0.0, 1.0);
+  vec2 s = (1.0 - k) * (1.0 - k) * aEnds.xy + 2.0 * (1.0 - k) * k * aRow.xy + k * k * aEnds.zw;
+  gl_Position = float(gl_VertexID) < aRow.z ? vec4(s.x / uRes.x * 2.0 - 1.0, 1.0 - s.y / uRes.y * 2.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+  gl_PointSize = 1.0;
+  vW = strand ? vec4(aRow.w, 0.0, 0.0, 0.0) : vec4(0.0, (1.0 - u) * (1.0 - u) * aRow.w, 0.0, 0.0);
 }`;
+const ROW = 10; // numbers per instance
 
 const QUAD_VS = `#version 300 es
 out vec2 vUv;
@@ -417,20 +424,26 @@ function scatter3(x: number, y: number, z: number, phi: number, s: number): [num
 export class NeuralOrb {
   private gl: WebGL2RenderingContext;
   private grainProg: WebGLProgram;
-  private pointProg: WebGLProgram;
+  private strandProg: WebGLProgram;
   private copyProg: WebGLProgram;
   private blurProg: WebGLProgram;
   private compProg: WebGLProgram;
   private grainVao: WebGLVertexArrayObject;
   private dustVao: WebGLVertexArrayObject;
-  private pointVao: WebGLVertexArrayObject;
+  private neuronVao: WebGLVertexArrayObject;
+  private strandVao: WebGLVertexArrayObject;
   private quadVao: WebGLVertexArrayObject;
-  private pointBuf: WebGLBuffer;
-  private pointData = new Float32Array(4 * 120000);
+  private webBuf: WebGLBuffer;
   private nGrains: number;
   private nDust: number;
   private targets: Record<string, Target> = {};
   private web = makeWeb(mulberry32(7));
+  // Neurons first, then strands and the pulses on them; and where the neurons are now.
+  private rows = new Float32Array(ROW * (this.web.NN + 2 * this.web.NE));
+  private sx = new Float32Array(this.web.NN);
+  private sy = new Float32Array(this.web.NN);
+  private dep = new Float32Array(this.web.NN);
+  private flashN = new Float32Array(this.web.NN);
   private uni = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
   // integrated phases (radians or cycles), so speeds can change smoothly
   private yaw = 0;
@@ -439,25 +452,16 @@ export class NeuralOrb {
   private ringspin = 0;
   private swirl = 0;
   private lost = false;
+  private compiling: WebGLProgram[] = [];
 
   /** Make the renderer, or return null if this browser can't run it. */
   static create(canvas: HTMLCanvasElement, grains = 96000): NeuralOrb | null {
-    // A canvas keeps the first kind of context it gives out, so try everything on a
-    // scratch canvas first: if that fails, the real one is still free for the 2D fallback.
-    const open = (c: HTMLCanvasElement) => {
-      const gl = c.getContext('webgl2', { premultipliedAlpha: true, alpha: true, antialias: false });
-      return gl && gl.getExtension('EXT_color_buffer_float') ? gl : null;
-    };
     try {
-      const scratch = document.createElement('canvas');
-      scratch.width = scratch.height = 64;
-      const sgl = open(scratch);
-      if (!sgl) return null;
-      const probe = new NeuralOrb(scratch, sgl, 64);
-      probe.target('probe', 8, 8); // float render target
-      probe.dispose();
-      const gl = open(canvas);
-      return gl ? new NeuralOrb(canvas, gl, grains) : null;
+      const gl = canvas.getContext('webgl2', { premultipliedAlpha: true, alpha: true, antialias: false });
+      if (!gl || !gl.getExtension('EXT_color_buffer_float')) return null;
+      const orb = new NeuralOrb(canvas, gl, grains);
+      orb.target('acc', 8, 8); // float render target
+      return orb;
     } catch (e) {
       console.warn('[ultron] neural orb unavailable:', (e as Error).message);
       return null;
@@ -468,7 +472,7 @@ export class NeuralOrb {
     this.gl = gl;
     canvas.addEventListener('webglcontextlost', () => { this.lost = true; });
     this.grainProg = this.program(GRAIN_VS, ADD_FS);
-    this.pointProg = this.program(POINT_VS, ADD_FS);
+    this.strandProg = this.program(STRAND_VS, ADD_FS);
     this.copyProg = this.program(QUAD_VS, COPY_FS);
     this.blurProg = this.program(QUAD_VS, BLUR_FS);
     this.compProg = this.program(QUAD_VS, COMPOSITE_FS);
@@ -500,13 +504,21 @@ export class NeuralOrb {
     }
     this.dustVao = this.vao(d, [4, 4, 4]);
 
-    this.pointBuf = gl.createBuffer()!;
-    this.pointVao = gl.createVertexArray()!;
-    gl.bindVertexArray(this.pointVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, this.pointData.byteLength, gl.DYNAMIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+    this.webBuf = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.webBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, this.rows.byteLength, gl.DYNAMIC_DRAW);
+    const from = (first: number) => {
+      const v = gl.createVertexArray()!;
+      gl.bindVertexArray(v);
+      [4, 4, 2].forEach((size, i) => {
+        gl.enableVertexAttribArray(i);
+        gl.vertexAttribPointer(i, size, gl.FLOAT, false, ROW * 4, (first * ROW + i * 4) * 4);
+        gl.vertexAttribDivisor(i, 1);
+      });
+      return v;
+    };
+    this.neuronVao = from(0);
+    this.strandVao = from(this.web.NN);
     this.quadVao = gl.createVertexArray()!;
     gl.bindVertexArray(null);
   }
@@ -515,20 +527,38 @@ export class NeuralOrb {
     return this.lost || this.gl.isContextLost();
   }
 
+  /**
+   * The graphics driver compiles the shaders aside (it can take half a second); until then nothing is
+   * drawn and nobody waits. Throws if one is refused.
+   */
+  private get ready(): boolean {
+    const gl = this.gl;
+    if (!this.compiling.length) return true;
+    const aside = gl.getExtension('KHR_parallel_shader_compile');
+    if (aside && !this.compiling.every((p) => gl.getProgramParameter(p, aside.COMPLETION_STATUS_KHR))) return false;
+    for (const p of this.compiling) if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || 'shader');
+    this.compiling = [];
+    return true;
+  }
+
+  /** Draw with half the grains, each twice as bright. False when they are already few. */
+  lighten(): boolean {
+    if (this.nGrains <= 24000) return false;
+    this.nGrains >>= 1;
+    return true;
+  }
+
   private program(vs: string, fs: string): WebGLProgram {
     const gl = this.gl;
-    const sh = (type: number, src: string) => {
+    const p = gl.createProgram()!;
+    for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]] as const) {
       const s = gl.createShader(type)!;
       gl.shaderSource(s, src);
       gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || 'shader');
-      return s;
-    };
-    const p = gl.createProgram()!;
-    gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
-    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+      gl.attachShader(p, s);
+    }
     gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || 'link');
+    this.compiling.push(p);
     return p;
   }
 
@@ -612,7 +642,7 @@ export class NeuralOrb {
   /** Draw one frame into the canvas, which must be square and already sized in device pixels. */
   render(f: OrbFrame) {
     const gl = this.gl;
-    if (this.contextLost) return;
+    if (this.contextLost || !this.ready) return;
     const S = gl.drawingBufferWidth;
     if (S < 8) return;
     const SC = S / 1080;
@@ -677,15 +707,15 @@ export class NeuralOrb {
       gl.drawArrays(gl.POINTS, 0, this.nDust);
     }
 
-    const n = this.buildWeb(f, { th, phi, pitch, R, C, S, amp, flash, morph, ring, heat });
-    if (n > 0) {
-      gl.useProgram(this.pointProg);
-      this.set(this.pointProg, { uRes: [S, S], uPS: 1 });
-      gl.bindVertexArray(this.pointVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.pointData, 0, n * 4);
-      gl.drawArrays(gl.POINTS, 0, n);
-    }
+    const web = this.buildWeb(f, { th, phi, pitch, R, C, amp, flash, morph, ring, heat });
+    gl.useProgram(this.strandProg);
+    this.set(this.strandProg, { uRes: [S, S] });
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.webBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.rows, 0, (this.web.NN + web.strands) * ROW);
+    gl.bindVertexArray(this.neuronVao);
+    gl.drawArraysInstanced(gl.POINTS, 0, 1, this.web.NN);
+    gl.bindVertexArray(this.strandVao);
+    gl.drawArraysInstanced(gl.POINTS, 0, web.points, web.strands);
     gl.disable(gl.BLEND);
 
     // 2. glow: a medium blur at half size, a wide one at quarter size
@@ -721,18 +751,18 @@ export class NeuralOrb {
     gl.bindVertexArray(null);
   }
 
-  /** Neurons, strands and firing synapses for this frame; returns the number of points written. */
+  /** Neurons, strands and firing synapses for this frame: how many rows, and the points of the longest. */
   private buildWeb(
     f: OrbFrame,
-    v: { th: number; phi: number; pitch: number; R: number; C: number; S: number; amp: number; flash: number; morph: number; ring: number; heat: number },
-  ): number {
+    v: { th: number; phi: number; pitch: number; R: number; C: number; amp: number; flash: number; morph: number; ring: number; heat: number },
+  ): { strands: number; points: number } {
     const W = this.web;
     const P = f.params;
     const fire = P[PARAM_INDEX.fire], scatter = P[PARAM_INDEX.scatter];
-    const { th, phi, pitch, R, C, S, amp, flash, morph, ring, heat } = v;
+    const { th, phi, pitch, R, C, amp, flash, morph, ring, heat } = v;
     const tau = f.stateAge;
     const settle = 0.07 * Math.exp(-tau / 0.55) * Math.sin(tau * 7.5);
-    const sx = new Float32Array(W.NN), sy = new Float32Array(W.NN), dep = new Float32Array(W.NN);
+    const { sx, sy, dep, flashN, rows } = this;
     for (let i = 0; i < W.NN; i++) {
       const s = W.seed[i];
       const k = 0.72 + 0.1 * Math.max(morph, ring) + 0.04 * Math.sin(12 * th + s) + 0.05 * amp * Math.sin(66 * th + s * 2);
@@ -749,17 +779,21 @@ export class NeuralOrb {
     }
     const vis = 0.35 + 0.65 * Math.max(morph, ring);
     const fireLevel = fire + 0.3 * amp + 0.8 * flash;
-    const flashN = new Float32Array(W.NN);
-    const out = this.pointData;
-    const cap = out.length / 4;
-    let n = 0;
-    const put = (x: number, y: number, d: number, hot: number) => {
-      if (n >= cap || x < 0 || y < 0 || x >= S || y >= S) return;
-      out[n * 4] = x;
-      out[n * 4 + 1] = y;
-      out[n * 4 + 2] = d;
-      out[n * 4 + 3] = hot;
-      n++;
+    flashN.fill(0);
+    let points = 0;
+    let n = W.NN;
+    const row = (at: number, a: number, b: number, mx: number, my: number, m: number, w: number, head: number, tail: number) => {
+      let i = at * ROW;
+      rows[i++] = sx[a];
+      rows[i++] = sy[a];
+      rows[i++] = sx[b];
+      rows[i++] = sy[b];
+      rows[i++] = mx;
+      rows[i++] = my;
+      rows[i++] = m;
+      rows[i++] = w;
+      rows[i++] = head;
+      rows[i] = tail;
     };
     for (let e = 0; e < W.NE; e++) {
       let a = W.edges[e * 2], b = W.edges[e * 2 + 1];
@@ -772,29 +806,22 @@ export class NeuralOrb {
       const d = (dep[a] + dep[b]) / 2;
       // strand: a faint nerve fibre (weighted x2: the reference blurs strands less than dust)
       const ws = (0.05 + 0.16 * d * d) * (vis + 0.4 * amp + 0.3 * heat) * 2;
-      for (let j = 0; j < m; j++) {
-        const u = j / (m - 1);
-        put((1 - u) ** 2 * sx[a] + 2 * (1 - u) * u * mx + u * u * sx[b], (1 - u) ** 2 * sy[a] + 2 * (1 - u) * u * my + u * u * sy[b], ws, 0);
-      }
+      row(n++, a, b, mx, my, m, ws, -1, 0);
+      points = Math.max(points, m);
       const gate = smooth((fireLevel - W.rank[e]) * 3);
       if (gate > 0) {
         const head = (W.off[e] + W.spd[e] * this.pulse) % 1;
         const fadeHead = Math.pow(Math.sin(Math.PI * head), 0.6);
         const hw = gate * (0.6 + 1.4 * d) * 0.55 * (0.45 + 0.55 * vis) * (120 / m) * 0.5;
-        for (let j = 0; j < m; j++) {
-          const u = j / (m - 1);
-          const tl = Math.min(1, Math.max(0, head - u * (0.18 + 0.1 * heat)));
-          const fade = (1 - u) ** 2 * fadeHead;
-          put((1 - tl) ** 2 * sx[a] + 2 * (1 - tl) * tl * mx + tl * tl * sx[b], (1 - tl) ** 2 * sy[a] + 2 * (1 - tl) * tl * my + tl * tl * sy[b], 0, fade * hw);
-        }
+        row(n++, a, b, mx, my, m, fadeHead * hw, head, 0.18 + 0.1 * heat);
         flashN[b] += gate * Math.exp(-(((1 - head) / 0.12) ** 2));
         flashN[a] += gate * 0.5 * Math.exp(-((head / 0.12) ** 2));
       }
     }
     for (let i = 0; i < W.NN; i++) {
-      put(sx[i], sy[i], 0, 0.3 * (0.6 + 1.6 * dep[i] ** 2) * (1 + 2.5 * Math.min(1.5, flashN[i])) * vis);
+      row(i, i, i, 0, 0, 1, 0.3 * (0.6 + 1.6 * dep[i] ** 2) * (1 + 2.5 * Math.min(1.5, flashN[i])) * vis, 0, 0);
     }
-    return n;
+    return { strands: n - W.NN, points };
   }
 
   dispose() {

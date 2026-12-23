@@ -858,11 +858,15 @@ export function UltronPage() {
   // ------------------------------------------------------------------- the orb
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const showOrb = look === 'orb' && !fullVision && visionFloat !== 'app';
+  // The neural orb needs WebGL2. If the graphics driver drops it, start again on a new canvas; if that
+  // happens twice, or it can't run at all, the classic web is drawn.
+  const [fallen, setFallen] = useState(0);
+  const neural = settings.orb === 'neural' && fallen < 2;
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!showOrb || !canvas) return;
-    // The neural orb needs WebGL2; without it (or if chosen in the settings) the classic web is drawn.
-    const orb = settings.orb === 'neural' ? NeuralOrb.create(canvas) : null;
+    const orb = neural ? NeuralOrb.create(canvas) : null;
+    if (neural && !orb) return setFallen(2);
     const g = orb ? null : canvas.getContext('2d');
     const mesh = orb ? null : makeMesh();
     const params = new OrbParams();
@@ -872,6 +876,8 @@ export function UltronPage() {
     let level = 0;
     let lastPhase = '';
     let raf = 0;
+    let late = 0; // frames that came late, less the ones on time
+    let sharp = 2; // canvas pixels per screen pixel, at most
     const frame = (t: number) => {
       raf = requestAnimationFrame(frame);
       const p = phaseRef.current;
@@ -880,6 +886,12 @@ export function UltronPage() {
       const gap = p === 'thinking' || p === 'speaking' ? (front ? 14 : 33) : front || p !== 'idle' ? 33 : 100;
       if (t - last < gap - 4) return;
       const dt = last ? (t - last) / 1000 : 0;
+      // The graphics card can't keep up (an old one, or a game is using it): draw less.
+      late = Math.max(0, late + (dt < 1 && dt * 1000 > gap + 20 ? 1 : -1));
+      if (late > 25) {
+        late = 0;
+        if (!orb?.lighten()) sharp = 1;
+      }
       last = t;
       // Browser voices expose no audio stream, so animate a synthetic level.
       const mouth = mouthRef.current;
@@ -887,28 +899,34 @@ export function UltronPage() {
       const target = p === 'speaking' ? speaking : p === 'listening' ? (earsRef.current?.level ?? 0) * 6 : 0;
       level += (Math.min(target, 1) - level) * (1 - Math.exp(-dt * 17));
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.min(window.devicePixelRatio || 1, sharp);
       const side = canvas.clientWidth;
       if (canvas.width !== Math.round(side * dpr)) canvas.width = canvas.height = Math.round(side * dpr);
       const accent = ACCENTS[settingsRef.current.accent].c;
-      if (orb && !orb.contextLost) {
+      if (orb?.contextLost) return setFallen((n) => n + 1);
+      if (orb) {
         const o = orbRef.current;
         const now = resolveOrbState({ phase: p, effort: o.effort, tools: o.tools, wakeAt: o.wakeAt, doneAt: o.doneAt, errorAt: o.errorAt, now: t });
         if (now !== state) {
           state = now;
           since = t;
         }
-        orb.render({
-          t: t / 1000,
-          dt,
-          params: params.step(state, dt),
-          stateAge: (t - since) / 1000,
-          amp: p === 'speaking' ? level : 0,
-          listen: p === 'listening' ? level : 0,
-          sinceWake: (t - o.wakeAt) / 1000,
-          sinceDone: (t - o.doneAt) / 1000,
-          accent,
-        });
+        try {
+          orb.render({
+            t: t / 1000,
+            dt,
+            params: params.step(state, dt),
+            stateAge: (t - since) / 1000,
+            amp: p === 'speaking' ? level : 0,
+            listen: p === 'listening' ? level : 0,
+            sinceWake: (t - o.wakeAt) / 1000,
+            sinceDone: (t - o.doneAt) / 1000,
+            accent,
+          });
+        } catch (e) {
+          console.warn('[ultron] neural orb unavailable:', e);
+          setFallen(2);
+        }
         return;
       }
       if (!g || !mesh) return;
@@ -927,7 +945,7 @@ export function UltronPage() {
       cancelAnimationFrame(raf);
       orb?.dispose();
     };
-  }, [settings.orb, showOrb]);
+  }, [fallen, neural, showOrb]);
 
   const logRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -1013,8 +1031,8 @@ export function UltronPage() {
                 <circle cx="200" cy="200" r="112" strokeWidth="1" opacity=".5" />
                 <g className="jv-spin"><circle cx="200" cy="200" r="132" strokeWidth="4" strokeDasharray="90 740" /></g>
               </svg>
-              {/* remounted when the orb style changes: a canvas keeps its first context type */}
-              <canvas key={settings.orb} ref={canvasRef} className="jv-canvas" />
+              {/* a new canvas for each orb: it keeps its first context type */}
+              <canvas key={`${neural}${fallen}`} ref={canvasRef} className="jv-canvas" />
             </button>
           )}
           <div className="jv-status" role="status"><span className="jv-dot" />{status}</div>
