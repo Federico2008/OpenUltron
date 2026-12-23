@@ -30,13 +30,12 @@ from email.message import EmailMessage
 from email.utils import parseaddr
 from typing import Any
 
-import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from ultron import lang
+from ultron import lang, net
 from ultron.server import llm, remote_guard
 from ultron.server.ultron_safety import log_action, recent_actions, redact
 
@@ -340,7 +339,7 @@ def home_city() -> str:
     return ""
 
 
-_web = httpx.Client(timeout=10, follow_redirects=True)  # kept open between questions
+_web = net.web
 _PLACES: dict[tuple[str, str], dict[str, Any]] = {}  # where a place is never changes
 
 
@@ -351,6 +350,7 @@ def forecast(location: str) -> tuple[dict[str, Any], dict[str, Any]]:
         geo = _web.get(
             "https://geocoding-api.open-meteo.com/v1/search",
             params={"name": location, "count": 1, "language": lang.current()},
+            timeout=10,
         ).json()
         if not geo.get("results"):
             raise LookupError(location)
@@ -366,6 +366,7 @@ def forecast(location: str) -> tuple[dict[str, Any], dict[str, Any]]:
             "timezone": "auto",
             "forecast_days": 7,
         },
+        timeout=10,
     ).json()
     return place, wx
 
@@ -1262,7 +1263,7 @@ def get_ready() -> None:
     try:
         _instant_raw("", "")
         _tools()
-        llm._client()
+        net.client()
         pc_control.known_app("")
     except Exception as exc:  # it will be done, or fail aloud, with the question
         logger.warning("Getting ready failed: %s", type(exc).__name__)

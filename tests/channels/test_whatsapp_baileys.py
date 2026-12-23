@@ -270,3 +270,16 @@ def test_installing_state_around_npm_only(bridge):
     ]
     bridge.ensure()
     assert len(bridge.events) == 2
+
+
+def test_the_program_is_copied_only_when_it_changed(bridge):
+    bridge.ensure()
+    copy = bridge.runtime / "dist" / "bridge.js"
+    first = copy.stat().st_mtime_ns, copy.stat().st_ino
+    bridge.ensure()
+    assert (copy.stat().st_mtime_ns, copy.stat().st_ino) == first
+    (bridge.src / "dist" / "bridge.js").write_text("// new")
+    (bridge.runtime / "dist" / "old.js").write_text("//")
+    bridge.ensure()
+    assert copy.read_text() == "// new"
+    assert not (bridge.runtime / "dist" / "old.js").exists()

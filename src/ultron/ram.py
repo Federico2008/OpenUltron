@@ -14,6 +14,7 @@ import psutil
 
 GB = 2**30
 _ULTRON = ("ultron.ultron_desktop", "ultron.cli", "ultron.startup_check", "hud-profile")
+_CAN_BE_ULTRON = ("python", "msedge", "uv")
 
 # Program (without .exe) -> its name for people.
 _NAMES = {
@@ -58,12 +59,20 @@ def _own(p: Any) -> int:
             return 0
 
 
-def _is_ultron(p: Any) -> bool:
-    try:
-        line = " ".join(p.cmdline())
-    except (psutil.Error, OSError):  # a system process: not ours
-        return False
-    return any(mark in line for mark in _ULTRON)
+def _ours(running: list[Any]) -> set[int]:
+    """Ultron's processes and all they started. Windows is slow to say how a program
+    was started and by whom: only the few that can be Ultron are asked."""
+    ours: set[int] = set()
+    for p in running:
+        try:
+            if p.pid in ours or not p.name().lower().startswith(_CAN_BE_ULTRON):
+                continue
+            line = " ".join(p.cmdline())
+            if any(mark in line for mark in _ULTRON):
+                ours |= {p.pid, *(c.pid for c in p.children(recursive=True))}
+        except (psutil.Error, OSError):  # it ended, or Windows won't tell
+            continue
+    return ours
 
 
 def apps(
@@ -72,17 +81,7 @@ def apps(
     """Every program with its processes together, the heaviest first. What Ultron
     started (the WhatsApp bridge, its window) counts as Ultron."""
     running = list(procs())
-    ours = {p.pid for p in running if _is_ultron(p)}
-    grown = True
-    while grown:  # children of children too
-        grown = False
-        for p in running:
-            try:
-                if p.pid not in ours and p.ppid() in ours:
-                    ours.add(p.pid)
-                    grown = True
-            except (psutil.Error, OSError):
-                continue
+    ours = _ours(running)
     total: dict[str, list[int]] = {}
     for p in running:
         try:

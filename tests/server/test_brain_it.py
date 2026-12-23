@@ -208,7 +208,7 @@ def capture_cloud_requests(monkeypatch, reply_text):
         return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n")
 
     client = httpx.Client(transport=httpx.MockTransport(answer))
-    monkeypatch.setattr(llm, "_client", lambda: client)
+    monkeypatch.setattr(llm.net, "client", lambda: client)
     return sent
 
 

@@ -17,7 +17,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
 import httpx
 
-from ultron import keys
+from ultron import keys, net
 from ultron.server import llm
 
 logger = logging.getLogger(__name__)
@@ -80,7 +80,7 @@ HEDGE_S = 5.0  # no answer after this long: ask the next model too
 
 def _ask(base: str, key: str, model: str, text: str, b64: str) -> str:
     picture = {"url": f"data:image/jpeg;base64,{b64}"}
-    r = llm._client().post(
+    r = net.client().post(
         f"{base}/chat/completions",
         headers={"Authorization": f"Bearer {key}"},
         json={

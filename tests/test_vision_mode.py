@@ -102,7 +102,7 @@ def slow_cloud(monkeypatch):
     monkeypatch.setattr(vision_mode, "CLOUD", [("https://x", "VISION_TEST_KEY", "m1")])
     monkeypatch.setenv("VISION_TEST_KEY", "k")
     client = SimpleNamespace(post=post)
-    monkeypatch.setattr(vision_mode.llm, "_client", lambda: client)
+    monkeypatch.setattr(vision_mode.net, "client", lambda: client)
     monkeypatch.setattr(vision_mode, "_DOWN", {})
     return tried
 
@@ -118,7 +118,7 @@ def test_a_slow_vision_model_gets_company(monkeypatch):
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: said)
 
     client = SimpleNamespace(post=post)
-    monkeypatch.setattr(vision_mode.llm, "_client", lambda: client)
+    monkeypatch.setattr(vision_mode.net, "client", lambda: client)
     monkeypatch.setenv("VISION_TEST_KEY", "k")
     models = [("https://x", "VISION_TEST_KEY", m) for m in ("slow", "quick")]
     monkeypatch.setattr(vision_mode, "CLOUD", models)

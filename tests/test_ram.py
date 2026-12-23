@@ -20,10 +20,12 @@ class Proc:
     def name(self):
         return self._name
 
-    def ppid(self):
-        return self._parent
+    def children(self, recursive):
+        first = [p for p in PROCS if p._parent == self.pid]
+        return first + [c for p in first for c in p.children(recursive)]
 
     def cmdline(self):
+        assert self._name != "Gioco.exe"  # slow to ask, and it cannot be Ultron
         if self._denied:
             raise psutil.AccessDenied(self.pid)
         return self._cmd

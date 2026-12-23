@@ -404,7 +404,7 @@ def test_look_tries_the_preferred_model_first(monkeypatch):
         tried.append(kw["json"]["model"])
         raise RuntimeError("offline")
 
-    monkeypatch.setattr(v.llm, "_client", lambda: NS(post=post))
+    monkeypatch.setattr(v.net, "client", lambda: NS(post=post))
     assert v.look("x", "q", prompt="p", local=False, prefer="nano-omni") == ""
     assert "nano-omni" in tried[0] and len(tried) == len(v.CLOUD)
 

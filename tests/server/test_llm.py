@@ -64,7 +64,7 @@ def cloud(monkeypatch: pytest.MonkeyPatch) -> Cloud:
         "api.openai.com": [says("Da OpenAI.")],
     }
     http = httpx.Client(transport=httpx.MockTransport(c))
-    monkeypatch.setattr(llm, "_client", lambda: http)
+    monkeypatch.setattr(llm.net, "client", lambda: http)
     monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret")
     monkeypatch.setenv("ULTRON_LANGUAGE", "it")
     return c
@@ -319,7 +319,7 @@ def slow(cloud, monkeypatch) -> threading.Event:
         return got
 
     http = httpx.Client(transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(llm, "_client", lambda: http)
+    monkeypatch.setattr(llm.net, "client", lambda: http)
     yield go
     go.set()
 
@@ -391,7 +391,7 @@ def test_the_connection_is_opened_while_the_user_speaks(monkeypatch):
         return httpx.Response(404)
 
     http = httpx.Client(transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(llm, "_client", lambda: http)
+    monkeypatch.setattr(llm.net, "client", lambda: http)
     monkeypatch.setattr(llm, "_used", {"at": -1e9})
     llm.warm()  # no key: nobody to call
     monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret")

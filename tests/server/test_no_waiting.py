@@ -226,7 +226,7 @@ def web(monkeypatch):
         "weather_code": [0, 3, 63],
     }
 
-    def get(url, params):
+    def get(url, params, timeout):
         asked.append(url.split("/")[2])
         if "geocoding" in url:
             place = {"name": "Roma", "country": "Italia", "latitude": 1, "longitude": 2}

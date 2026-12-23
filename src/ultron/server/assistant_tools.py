@@ -33,10 +33,9 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import httpx
 import psutil
 
-from ultron import lang
+from ultron import lang, net
 from ultron.core.utils import open_path
 from ultron.server.ultron_safety import _lock, db, looks_secret
 
@@ -475,7 +474,7 @@ def _calendar() -> Any:
             "Calendar isn't connected yet: add GOOGLE_CALENDAR_ICS (the secret iCal address) to cloud-keys.env"
         )
     if time.time() - _CAL_CACHE["at"] > 300:
-        r = httpx.get(url, timeout=20, follow_redirects=True)
+        r = net.web.get(url, timeout=20, follow_redirects=True)
         r.raise_for_status()
         _CAL_CACHE.update(at=time.time(), cal=icalendar.Calendar.from_ical(r.content))
     return _CAL_CACHE["cal"]

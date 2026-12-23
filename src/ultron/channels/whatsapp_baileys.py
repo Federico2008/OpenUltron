@@ -26,6 +26,10 @@ _BRIDGE_SRC = Path(__file__).resolve().parent / "whatsapp_baileys_bridge"
 _INSTALLED = ".installed"
 
 
+def _files(folder: Path) -> dict[str, bytes]:
+    return {f.name: f.read_bytes() for f in folder.glob("*") if f.is_file()}
+
+
 class WhatsAppBaileysChannel:
     """One bridge process. ``auth_dir`` keeps the pairing with the phone."""
 
@@ -76,7 +80,7 @@ class WhatsAppBaileysChannel:
 
         dist_dst = runtime / "dist"
         dist_src = _BRIDGE_SRC / "dist"
-        if dist_src.exists():
+        if dist_src.exists() and _files(dist_src) != _files(dist_dst):
             if dist_dst.exists():
                 shutil.rmtree(dist_dst)
             shutil.copytree(dist_src, dist_dst)
@@ -157,7 +161,12 @@ class WhatsAppBaileysChannel:
                 errors="replace",
                 bufsize=1,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                env={**os.environ, **self._extra_env},
+                env={
+                    **os.environ,
+                    # Node keeps its thousand modules ready from one start to the next.
+                    "NODE_COMPILE_CACHE": str(self._runtime_dir / "cache"),
+                    **self._extra_env,
+                },
             )
             self._reader_thread = threading.Thread(
                 target=self._reader_loop, daemon=True

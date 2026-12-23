@@ -22,7 +22,6 @@ import makeWASocket, {
   WASocket,
 } from "@whiskeysockets/baileys";
 import * as readline from "readline";
-import * as qrcodeTerminal from "qrcode-terminal";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -55,6 +54,17 @@ function saveAudio(name: string, data: Buffer): string {
 function emit(event: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(event) + "\n");
 }
+
+// Baileys writes a log line on stdout for all it does: there only our events go.
+const quiet = {
+  level: "silent",
+  child: () => quiet,
+  trace() {},
+  debug() {},
+  info() {},
+  warn() {},
+  error() {},
+};
 
 function currentSelfIds(sock: WASocket | null): string[] {
   const u: any = sock?.user;
@@ -89,6 +99,9 @@ async function main(): Promise<void> {
     sock = makeWASocket({
       auth: state,
       printQRInTerminal: false,
+      logger: quiet,
+      syncFullHistory: false, // years of chats that nobody here reads
+      markOnlineOnConnect: false, // "online" here would silence the phone
     });
 
     sock.ev.on("creds.update", saveCreds);
@@ -97,11 +110,15 @@ async function main(): Promise<void> {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        // Show QR in stderr for local debugging and emit structured event.
-        qrcodeTerminal.generate(qr, { small: true }, (code: string) => {
-          process.stderr.write(code + "\n");
-        });
         emit({ type: "qr", data: qr });
+        if (process.stderr.isTTY) {
+          // Started by hand in a terminal: show it there too.
+          import("qrcode-terminal").then((terminal) =>
+            terminal.generate(qr, { small: true }, (code: string) => {
+              process.stderr.write(code + "\n");
+            }),
+          );
+        }
         reconnector.reset(); // WhatsApp answered: an unused QR is no network fault
       }
 

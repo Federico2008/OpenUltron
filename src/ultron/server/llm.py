@@ -20,7 +20,7 @@ from typing import Any, NamedTuple
 
 import httpx
 
-from ultron import keys, lang
+from ultron import keys, lang, net
 
 logger = logging.getLogger(__name__)
 
@@ -164,23 +164,6 @@ def _thinking(provider: str, think: bool) -> dict[str, Any]:
 
 # -- the cloud ---------------------------------------------------------------------
 
-_http: httpx.Client | None = None
-_http_lock = threading.Lock()
-
-
-def _client() -> httpx.Client:
-    """One connection kept open between answers: each new one costs ~0.3 s."""
-    global _http
-    with _http_lock:
-        if _http is None:
-            _http = httpx.Client(
-                # a stalled model hands over to the next one
-                timeout=httpx.Timeout(60, connect=5, read=15),
-                limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=90),
-            )
-        return _http
-
-
 _NO_ROUTE = (httpx.ConnectError, httpx.ConnectTimeout)
 _CLOSED = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 
@@ -199,7 +182,7 @@ def warm() -> None:
 
     def knock() -> None:
         try:
-            _client().head(first[0].url.removesuffix("/chat/completions"))
+            net.client().head(first[0].url.removesuffix("/chat/completions"))
         except Exception as exc:
             _used["at"] = -1e9
             logger.debug("Warm-up failed: %s", type(exc).__name__)
@@ -229,7 +212,7 @@ def _chunks(target: Target, body: dict[str, Any], think: bool) -> Iterator[dict]
     if target.provider == "openai":  # GPT-6 models refuse a temperature
         body = {k: v for k, v in body.items() if k != "temperature"}
     for more in (extra, {}) if extra else ({},):
-        with _client().stream(
+        with net.client().stream(
             "POST",
             target.url,
             json={**body, **more, "model": target.model},
