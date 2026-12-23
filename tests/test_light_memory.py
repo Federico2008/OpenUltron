@@ -50,7 +50,7 @@ def test_torch_is_hidden_only_while_importing_and_only_here(fake_modules):
     fw = light_whisper.load()
 
     assert fw.saw is False  # hidden from the library...
-    assert fw.other == [True]  # ...but not from another thread (Kokoro loading)
+    assert fw.other == [True]  # ...but not from another thread
     assert sys.meta_path == finders
     assert light_whisper.load() is fw
 
@@ -61,48 +61,6 @@ def test_finder_is_removed_when_the_import_fails(fake_modules):
     with pytest.raises(ImportError, match="broken"):
         light_whisper.load()
     assert sys.meta_path == finders
-
-
-def test_speech_backend_and_agents_do_not_load_their_libraries():
-    out = _python(
-        "import sys, ultron.speech.faster_whisper, ultron.agents.hybrid\n"
-        "from ultron.tools.storage import ensure_backends; ensure_backends()\n"
-        "print([m for m in ('ctranslate2', 'faster_whisper', 'torch', 'openai')"
-        " if m in sys.modules])"
-    )
-    assert out == "[]"
-
-
-def test_hybrid_agent_still_installs_the_openai_retry(monkeypatch):
-    from ultron.agents.hybrid import _base
-
-    calls = []
-    monkeypatch.setattr(_base, "patch_openai_globally", lambda: calls.append(1))
-
-    class Agent(_base.LocalCloudAgent):
-        agent_id = "t"
-
-        def _run_paradigm(self, *a, **k):
-            return "", {}
-
-    Agent.__abstractmethods__ = frozenset()
-    Agent(types.SimpleNamespace(), "m")
-    assert calls == [1]
-
-
-def test_available_does_not_load_a_model(monkeypatch):
-    from ultron.speech import faster_whisper as mod
-
-    def boom(*a, **k):
-        raise RuntimeError("no such device")
-
-    monkeypatch.setattr(mod, "WhisperModel", boom)
-    backend = mod.FasterWhisperBackend()
-    assert backend.available() is True  # nothing was loaded to answer
-    assert backend.health() is False
-    assert backend.available() is False  # a real failure is remembered
-    monkeypatch.setattr(mod, "WhisperModel", None)
-    assert mod.FasterWhisperBackend().available() is False
 
 
 # -- the voice effect without scipy --------------------------------------------------
@@ -162,6 +120,7 @@ def test_watchdog_restarts_after_a_crash_and_stops_on_quit(monkeypatch):
     wd.watchdog()
     assert len(cmds) == 2
     assert cmds[0][1:] == ["-m", "ultron.ultron_desktop", "--child", "--open"]
+    assert cmds[1][1:] == ["-m", "ultron.ultron_desktop", "--child"]  # no window again
 
 
 def test_browser_helper_stops_only_when_the_browser_is_closed(monkeypatch):

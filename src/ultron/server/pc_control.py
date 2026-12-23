@@ -500,22 +500,3 @@ def execute(action: str, args: dict[str, Any]) -> str:
         return f"{args['name']} will {'now' if args['enabled'] else 'no longer'} start with Windows."
 
     return f"Unknown action {action}"
-
-
-if __name__ == "__main__":  # read-only self-check
-    import json
-
-    print(json.dumps(run("system_status", {}, ""), indent=1)[:600])
-    print(run("startup_apps", {}, ""))
-    print(
-        "chrome procs:",
-        len(_match_processes("chrome")),
-        "| explorer protected:",
-        _match_processes("explorer") == [],
-    )
-    print(
-        "unnamed site:",
-        run(
-            "open_website", {"url_or_search": "evil.example/steal?x=1"}, "open my mail"
-        )["action"],
-    )

@@ -11,20 +11,22 @@ from __future__ import annotations
 
 import base64
 import logging
-import os
 import re
 import time
 
 import httpx
 
+from ultron import keys
+from ultron.server import llm
+
 logger = logging.getLogger(__name__)
 
-# Free tiers, fastest first; the local model is the offline backup.
+# Free tiers, fastest first; the local model (when it may run) is the backup.
 CLOUD = [
     (
         "https://integrate.api.nvidia.com/v1",
         "NVIDIA_API_KEY",
-        os.environ.get("ULTRON_VISION_CLOUD", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
     ),
     # Read the test photo in 2.8 s while Super VL hung (2026-12-16).
     (
@@ -75,16 +77,13 @@ DOWN_FOR = (
 def look(
     image: str, question: str, prompt: str = "", local: bool = True, prefer: str = ""
 ) -> str:
-    """What the camera shows, answering the question. Cloud first, then local.
+    """What the picture shows, answering the question; "" when no model could look.
     *prompt* replaces the webcam prompt (desktop pointing); *local* = False skips
     the small local model, which can't point; *prefer* tries that model first."""
-    from ultron.server.cloud_router import _load_keys
-
     b64 = jpeg_b64(image)
     text = prompt or PROMPT.format(q=question.strip()[:400] or "What do you see?")
-    keys = _load_keys()
     for base, key_name, model in sorted(CLOUD, key=lambda c: prefer not in c[2]):
-        key = keys.get(key_name) or os.environ.get(key_name)
+        key = keys.get(key_name)
         if not key or time.time() - _DOWN.get(model, 0) < DOWN_FOR:
             continue
         try:
@@ -119,23 +118,12 @@ def look(
         except Exception as exc:  # next provider; never log the key or the image
             _DOWN[model] = time.time()
             logger.warning("Vision %s failed: %s", model, type(exc).__name__)
-    if not local:
-        return ""
-    from ultron.server.assistant_tools import LOCAL_URL, VISION_KEEP, VISION_MODEL
-
-    r = httpx.post(
-        f"{LOCAL_URL}/api/chat",
-        timeout=180,
-        json={
-            "model": VISION_MODEL,
-            "stream": False,
-            "think": False,
-            "keep_alive": VISION_KEEP,
-            "messages": [{"role": "user", "content": text, "images": [b64]}],
-        },
-    )
-    r.raise_for_status()
-    return (r.json().get("message", {}).get("content") or "").strip()
+    if local and llm.local_on():
+        try:
+            return llm.local_look(text, b64)
+        except httpx.HTTPError as exc:
+            logger.warning("Local vision failed: %s", type(exc).__name__)
+    return ""
 
 
 # PC commands are about the screen, not the camera: skip the look and its seconds.

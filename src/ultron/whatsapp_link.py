@@ -512,32 +512,13 @@ def link() -> Link | None:
     return _link
 
 
-_model: Any = None
-_model_lock = threading.Lock()
-
-
-def _get_model() -> Any:
-    """The Whisper model, built once; it leaves memory between voice notes."""
-    global _model
-    with _model_lock:
-        if _model is None:
-            from ultron import light_whisper, stt_fast
-
-            _model = stt_fast.IdleModel(
-                light_whisper.load().WhisperModel(
-                    stt_fast.stt_config().stt_model, device="cpu", compute_type="int8"
-                )
-            )
-        return _model
-
-
 def _transcribe(path: str) -> str:
     """Voice note -> text. "" on any failure. The file is always removed."""
     try:
         from ultron import stt_fast
 
         cfg = stt_fast.stt_config()
-        segments, _ = _get_model().transcribe(
+        segments, _ = stt_fast.shared_model().transcribe(
             path, language=cfg.language, initial_prompt=cfg.hints, beam_size=1
         )
         return " ".join(seg.text.strip() for seg in segments).strip()

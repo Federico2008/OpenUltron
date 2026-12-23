@@ -315,13 +315,10 @@ def test_pilot_run_remote_sends_at_end(monkeypatch):
 @pytest.mark.parametrize(
     "name",
     [
-        "bugbounty_scope",
-        "bugbounty_recon",
         "open_website",
         "open_app",
         "lock_pc",
         "sentinel_mode",
-        "bugbounty_scan",
     ],
 )
 def test_more_risky_names_held(name):
@@ -436,13 +433,12 @@ def test_screenshot_file_deleted_after_delay(monkeypatch, tmp_path):
 @pytest.fixture
 def pc(monkeypatch, tmp_path):
     """The real rules with the PC faked: what really ran ends up in the list."""
-    from ultron import owner_lock, voice_id
+    from ultron import voice_id
     from ultron.server import assistant_tools, ultron_safety
 
     monkeypatch.setenv("ULTRON_LANGUAGE", "it")
     monkeypatch.delenv("ULTRON_CREATOR", raising=False)
     monkeypatch.setattr(ultron_safety, "DB_PATH", tmp_path / "u.db")
-    monkeypatch.setattr(owner_lock, "allowed", lambda name: True)
     monkeypatch.setattr(assistant_tools, "is_own_echo", lambda text: False)
     monkeypatch.setattr(ultron_brain, "desktop_control_enabled", lambda: True)
     monkeypatch.setattr(
@@ -598,7 +594,6 @@ def test_stopped_model_loop_ends(monkeypatch, pc):
 
     monkeypatch.setattr(ultron_brain, "_chat_stream", stream)
     monkeypatch.setattr(ultron_brain, "_prefetch", lambda *a: None)
-    monkeypatch.setattr(ultron_brain, "_self_awareness", lambda: "")
     out = remote.handle(
         "ricarica quella pagina strana", cancelled=lambda: bool(stopped)
     )
@@ -733,7 +728,6 @@ def test_whatsapp_tools_are_logged_without_content(monkeypatch, pc, caplog):
 
     monkeypatch.setattr(ultron_brain, "_chat_stream", stream)
     monkeypatch.setattr(ultron_brain, "_prefetch", lambda *a: "SEGRETO dal web")
-    monkeypatch.setattr(ultron_brain, "_self_awareness", lambda: "")
     with caplog.at_level("DEBUG"):
         remote.handle("aggiungi quella cosa SEGRETO al calendario")
     remote_guard._PERMIT["whatsapp"] = time.time() + 600

@@ -1095,18 +1095,3 @@ def execute(action: str, args: dict[str, Any]) -> str:
                 else ", but nothing on the page changed."
             )
     return f"Unknown desktop action {action}"
-
-
-if __name__ == "__main__":  # read-only self-check: what's in the active window?
-    import uiautomation as auto
-
-    with auto.UIAutomationInitializerInThread():
-        win = _window("")
-        print("active window:", win.Name if win else None)
-        print([e.name for e in _elements(win, 15)] if win else [])
-        print(
-            "press parse:",
-            [k for k in ("f12", "ctrl+shift+i", "alt+f4")],
-            "risky alt+f4:",
-            "alt+f4" in _RISKY_KEYS,
-        )

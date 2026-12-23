@@ -32,18 +32,11 @@ from ultron.startup_checks import (
     wait_service,
 )
 
-FAKE_PROVIDERS = {
-    "gemini": ("https://gen.example/v1beta/openai", "GEMINI_API_KEY", "m"),
-    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "m"),
-    "custom": ("", "ULTRON_API_KEY", ""),
-}
-
 
 @pytest.fixture(autouse=True)
 def fake_brain(monkeypatch):
     """ultron_brain needs fastapi & co: use a stand-in so tests run on any install."""
     mod = types.ModuleType("ultron.server.ultron_brain")
-    mod.PROVIDERS = FAKE_PROVIDERS
     monkeypatch.setitem(sys.modules, "ultron.server.ultron_brain", mod)
 
 
@@ -212,7 +205,9 @@ def test_check_provider_title_names_provider():
     http = FakeHttp(default=200)
     r = check_provider({"ULTRON_PROVIDER": "gemini", "GEMINI_API_KEY": "x"}, http)
     assert r.title == "Chiave Gemini valida"
-    assert http.calls[0]["url"] == "https://gen.example/v1beta/openai/models"
+    assert http.calls[0]["url"] == (
+        "https://generativelanguage.googleapis.com/v1beta/openai/models"
+    )
 
 
 def test_check_provider_none_configured():
@@ -222,30 +217,31 @@ def test_check_provider_none_configured():
     assert http.calls == []
 
 
-def test_check_provider_omniroute_only_no_http():
-    http = FakeHttp()
-    r = check_provider({"OMNIROUTE_API_KEY": "SECRET"}, http)
-    assert r.status == "ok" and "SECRET" not in r.why + r.detail
-    assert http.calls == []
+def test_check_provider_a_key_is_enough():
+    http = FakeHttp(default=200)
+    r = check_provider({"NVIDIA_API_KEY": "SECRET"}, http)
+    assert r.status == "ok" and r.title == "Chiave NVIDIA valida"
+    assert http.calls[0]["url"] == "https://integrate.api.nvidia.com/v1/models"
 
 
-def test_check_provider_local_omniroute_launcher_is_ok_offline():
-    http = FakeHttp()
-    seen = []
+def test_check_provider_says_who_answers_instead():
+    http = FakeHttp({"https://openrouter.ai/api/v1/key": 429})
+    env = {"ULTRON_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "x"}
+    assert "Ultron non potrà rispondere" in check_provider(env, http).why
+    more = {**env, "NVIDIA_API_KEY": "y"}
+    assert "risponderà NVIDIA" in check_provider(more, http).why
+    local = {**env, "ULTRON_LOCAL": "on"}
+    assert "userò il modello locale" in check_provider(local, http).why
 
-    def exists(p):
-        seen.append(p)
-        return True
 
-    r = check_provider({"APPDATA": "C:/Users/x/AppData/Roaming"}, http, exists=exists)
-    assert r.status == "ok" and r.why == "Userò OmniRoute locale"
-    assert seen[0].name == "omniroute.cmd" and http.calls == []
-    r2 = check_provider({"APPDATA": "C:/a"}, http, exists=lambda p: False)
-    assert r2.status == "warn"
-    r3 = check_provider(
-        {"APPDATA": "C:/a", "ULTRON_PROVIDER": "nope"}, http, exists=lambda p: True
-    )
-    assert r3.status == "warn"
+def test_check_provider_a_server_of_ones_own():
+    http = FakeHttp(default=200)
+    env = {"ULTRON_PROVIDER": "custom"}
+    r = check_provider(env, http)
+    assert r.status == "warn" and "ULTRON_API_BASE" in r.why and http.calls == []
+    env["ULTRON_API_BASE"] = "http://10.0.0.2:9000/v1/"
+    assert check_provider(env, http).status == "ok"
+    assert http.calls[0]["url"] == "http://10.0.0.2:9000/v1/models"
 
 
 def test_check_provider_missing_key_warns():
@@ -278,7 +274,7 @@ def test_ollama_down_is_started_automatically():
     http = FakeHttp(seq={TAGS: [CE, 200]}, json={"models": [{"name": "qwen3.5:2b"}]})
     started = []
     r = check_ollama(
-        {"OMNIROUTE_LOCAL_FALLBACK": "qwen3.5:2b"},
+        {"ULTRON_LOCAL_MODEL": "qwen3.5:2b"},
         http,
         which=lambda _: "C:/ollama.exe",
         popen=lambda *a, **k: started.append((a, k)),
@@ -291,9 +287,20 @@ def test_ollama_down_is_started_automatically():
 def test_ollama_not_installed_warns_without_starting():
     r = check_ollama({}, _down(), which=lambda _: None, popen=pytest.fail)
     assert r.status == "warn"
-    assert "Ollama non è installato: senza internet Ultron non potrà rispondere" in (
-        r.why
+    assert "Ollama non è installato" in r.why and "chiave cloud" in r.todo
+
+
+def test_ollama_is_left_alone_when_the_cloud_is_enough():
+    http = FakeHttp()
+    r = check_ollama(
+        {"NVIDIA_API_KEY": "k"}, http, which=pytest.fail, popen=pytest.fail
     )
+    assert r.status == "ok" and "spento" in r.title and http.calls == []
+    r = check_ollama(
+        {"NVIDIA_API_KEY": "k", "ULTRON_LOCAL": "on"},
+        FakeHttp(default=200, json={"models": [{"name": "qwen3.5:2b"}]}),
+    )
+    assert r.status == "ok" and r.title == "Ollama e modello locale"
 
 
 def test_ollama_installed_but_never_answers_warns():
@@ -310,14 +317,14 @@ def test_ollama_installed_but_never_answers_warns():
 
 def test_model_missing_offers_download():
     r = check_ollama(
-        {"OMNIROUTE_LOCAL_FALLBACK": "qwen3.5:2b"},
+        {"ULTRON_LOCAL_MODEL": "qwen3.5:2b"},
         FakeHttp(default=200, json={"models": []}),
         which=lambda _: "x",
     )
     assert r.status == "warn" and r.fix == "pull_model"
     assert r.fix_label == "Scarica (2,7 GB)"
     r = check_ollama(
-        {"OMNIROUTE_LOCAL_FALLBACK": "llama3:8b"},
+        {"ULTRON_LOCAL_MODEL": "llama3:8b"},
         FakeHttp(default=200, json={"models": []}),
         which=lambda _: "x",
     )
@@ -457,9 +464,7 @@ def test_repair_pull_model_reports_progress():
             {"status": "success"},
         ]
     )
-    r = repair(
-        "pull_model", {"OMNIROUTE_LOCAL_FALLBACK": "qwen3.5:2b"}, msgs.append, http
-    )
+    r = repair("pull_model", {"ULTRON_LOCAL_MODEL": "qwen3.5:2b"}, msgs.append, http)
     assert r.status == "ok" and "Scarico qwen3.5:2b… 50%" in msgs
     call = http.calls[0]
     assert call["url"] == "http://127.0.0.1:11434/api/pull"

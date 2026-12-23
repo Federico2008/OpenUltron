@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 
+from ultron import trim
 from ultron.core.paths import get_config_dir
 
 log = logging.getLogger("ultron.desktop")
@@ -39,6 +40,7 @@ def watchdog() -> None:
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     args = [a for a in sys.argv[1:] if a != "--child"]
     crashes: list[float] = []
+    trim.release()  # from here on this process only waits
     while True:
         rc = subprocess.call(
             [sys.executable, "-m", "ultron.ultron_desktop", "--child", *args]
@@ -51,4 +53,5 @@ def watchdog() -> None:
         if len(crashes) > 5:  # crashing over and over: stop instead of looping forever
             log.error("Ultron desktop keeps crashing; giving up")
             return
+        args = [a for a in args if a != "--open"]  # the window is the user's to open
         time.sleep(3)

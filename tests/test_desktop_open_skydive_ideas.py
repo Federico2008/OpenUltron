@@ -396,10 +396,8 @@ def test_look_tries_the_preferred_model_first(monkeypatch):
 
     tried = []
     monkeypatch.setattr(v, "jpeg_b64", lambda s: s)
-    monkeypatch.setattr(
-        "ultron.server.cloud_router._load_keys",
-        lambda: {"NVIDIA_API_KEY": "k", "OPENROUTER_API_KEY": "k"},
-    )
+    monkeypatch.setenv("NVIDIA_API_KEY", "k")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     monkeypatch.setattr(v, "_DOWN", {})
 
     def post(url, **kw):

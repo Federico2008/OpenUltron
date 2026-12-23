@@ -17,7 +17,6 @@ TODAY = datetime(2026, 12, 21)
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(ultron_safety, "DB_PATH", tmp_path / "ultron.db")
     monkeypatch.setattr(gcal_link, "TOKEN", tmp_path / "token.json")
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.setattr(notify, "_senders", {})
     monkeypatch.setattr(calendar_alerts, "_last_run", None)
 

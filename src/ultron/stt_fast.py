@@ -11,14 +11,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ultron import lang
+from ultron import lang, trim
 
 log = logging.getLogger("ultron.stt")
 
-_HINTS_EN = (
-    "Ultron, bug bounty, recon, scope, findings, Telegram, Gmail, calendar, "
-    "reminder, YouTube, Chrome."
-)
+_HINTS_EN = "Ultron, WhatsApp, Gmail, calendar, reminder, YouTube, Chrome."
 _HINTS_IT = (
     "Ultron, WhatsApp, Gmail, calendario, promemoria, YouTube, Chrome, "
     "modalità pilota, Spotify, volume, luminosità."
@@ -66,9 +63,9 @@ def warm(model) -> None:
 def idle_seconds() -> float:
     """How long an unused speech model stays in memory; 0 = always."""
     try:
-        return max(0.0, float(os.environ.get("ULTRON_STT_IDLE_MIN", "") or 5) * 60)
+        return max(0.0, float(os.environ.get("ULTRON_STT_IDLE_MIN", "") or 2) * 60)
     except ValueError:
-        return 300.0
+        return 120.0
 
 
 class IdleModel:
@@ -118,6 +115,7 @@ class IdleModel:
                 log.info("Speech model idle: memory freed")
             except Exception:
                 log.exception("Couldn't unload the speech model")
+        trim.release()
 
     def preload(self) -> None:
         """Bring the model back in the background, if it left."""
@@ -148,6 +146,25 @@ class IdleModel:
                 self._exit()
 
         return read(), info
+
+
+_shared: IdleModel | None = None
+_shared_lock = threading.Lock()
+
+
+def shared_model() -> IdleModel:
+    """The server's one model, for WhatsApp voice notes and the HUD's microphone."""
+    global _shared
+    with _shared_lock:
+        if _shared is None:
+            from ultron import light_whisper
+
+            _shared = IdleModel(
+                light_whisper.load().WhisperModel(
+                    stt_config().stt_model, device="cpu", compute_type="int8"
+                )
+            )
+        return _shared
 
 
 PAUSE_SPECULATE_S = 0.35

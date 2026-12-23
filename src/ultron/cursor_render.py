@@ -201,26 +201,3 @@ def draw_overlay(  # noqa: PLR0913
                 (cx - gap + 2 * k, y + 7 * k, cx - gap + 3.6 * k, y + h_ - 7 * k),
                 fill=(*c, 255),
             )
-
-
-if __name__ == "__main__":  # self-check: every state draws; the arc starts and ends
-    assert flight((0, 0), (100, 50), 0) == (0, 0)
-    assert flight((0, 0), (100, 50), 1) == (100, 50)
-    for st in COLOUR:
-        im = Image.new("RGBA", (560, 240), (0, 0, 0, 0))
-        draw_overlay(
-            im,
-            1,
-            tip=(70, 60),
-            state=st,
-            t=0.3,
-            trail=[(20, 20), (40, 40)],
-            target=(50, 45, 120, 80),
-            lock=0.6,
-            ripple=0.4,
-            label="Clear",
-            verb="click",
-            step=2,
-        )
-        assert im.getbbox()  # something was drawn
-    print("cursor render ok")

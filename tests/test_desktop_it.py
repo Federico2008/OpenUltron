@@ -25,7 +25,7 @@ def test_config_en_unchanged(monkeypatch):
     monkeypatch.delenv("ULTRON_DESKTOP_STT", raising=False)
     c = stt_fast.stt_config()
     assert (c.wake_model, c.stt_model, c.language) == ("tiny.en", "base.en", "en")
-    assert "bug bounty" in c.hints
+    assert "WhatsApp" in c.hints
 
 
 def test_beam(monkeypatch):

@@ -1,6 +1,6 @@
 """Ultron's voice: a deep Edge neural voice plus a metallic, layered effect.
 
-Used by the desktop app, the HUD (/v1/ultron/speak) and Telegram voice notes.
+Used by the desktop app and the HUD (/v1/ultron/speak).
 ponytail: plain numpy filters (comb + doubling + ring mod), no DSP library: scipy was
 ~65 MB in both the app and the server for two short formulas.
 Tune with ULTRON_VOICE / ULTRON_PITCH / ULTRON_FX (0 = clean, 1 = default, 2 = heavy).
@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import io
 import os
-import re
 import threading
 
 import numpy as np
@@ -28,27 +27,6 @@ def default_voice() -> str:
 
 PITCH = os.environ.get("ULTRON_PITCH", "-12Hz")
 RATE = os.environ.get("ULTRON_RATE", "-6%")
-# Hindi (Devanagari) read by an English voice comes out mangled: it gets a Hindi voice
-# (English mode only: with Italian, Hindi detection would misfire on Italian words).
-HINDI_VOICE = os.environ.get("ULTRON_HINDI_VOICE", "hi-IN-MadhurNeural")
-# Hindi in Latin letters ("haan sir, koi aur baat") too: the model often writes it that
-# way, and the Hindi voice reads it far better (Whisper check: 0.97 vs 0.78 match).
-# ponytail: a word list, not a language model; grow it from what Ultron actually says.
-_HINGLISH = set(
-    "hai hain tha thi nahi nahin kya kyun kyon haan aur toh bhi abhi kuch koi baat kar karo "
-    "karna karenge karunga raha rahi rahe gaya gayi bolo batao theek thik accha acha aap tum "
-    "mujhe aapka aapki aapko kaise kaisa kab kahan yeh woh mein ka ki ke ko se ne lekin "
-    "kyunki bahut zyada thoda thodi chahiye sakta sakte hoga hogi baad pehle aaj kal".split()
-)
-
-
-def is_hindi(text: str) -> bool:
-    """Devanagari, or mostly Hindi words written in Latin letters."""
-    if re.search("[\u0900-\u097f]", text):
-        return True
-    words = re.findall(r"[a-z]+", text.lower())
-    hits = sum(w in _HINGLISH for w in words)
-    return hits >= 2 and hits >= 0.25 * len(words)
 
 
 def _comb(x: np.ndarray, d: int, feedback: float) -> np.ndarray:
@@ -115,9 +93,7 @@ def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
         buf = b""
         async for chunk in edge_tts.Communicate(
             text,
-            HINDI_VOICE
-            if lang.current() == "en" and is_hindi(text)
-            else voice or default_voice(),
+            voice or default_voice(),
             rate=RATE,
             pitch=PITCH,
         ).stream():
@@ -137,29 +113,3 @@ def wav_bytes(
     out = io.BytesIO()
     sf.write(out, audio, sr, format=fmt, subtype=subtype)
     return out.getvalue()
-
-
-if __name__ == "__main__":
-    import sys
-
-    sr = 24000
-    tone = np.sin(2 * np.pi * 220 * np.arange(sr) / sr).astype(np.float32) * 0.5
-    y = fx(tone, sr)
-    assert (
-        y.shape == tone.shape and np.max(np.abs(y)) <= 0.91 and not np.allclose(y, tone)
-    )
-    assert np.allclose(fx(tone, sr, 0), tone)
-    assert is_hindi("Haan, sir, Vishal sir ne kiya hai. Koi aur baat?")
-    assert is_hindi(
-        "Aaj Hyderabad mein clear sky hai, temperature 23.7°C aur feels like 24.9°C."
-    )
-    assert is_hindi("नमस्ते सर")
-    assert not is_hindi("It's 12:26 AM. Your latest email is from GitHub.")
-    assert not is_hindi("Open my email and read the latest message to me.")
-    print("ultron fx ok")
-    if len(sys.argv) > 1:  # python -m ultron.ultron_voice out.wav "text"
-        a, r = synth(
-            sys.argv[2] if len(sys.argv) > 2 else "I am Ultron. How can I help, sir?"
-        )
-        open(sys.argv[1], "wb").write(wav_bytes(a, r))
-        print("wrote", sys.argv[1])

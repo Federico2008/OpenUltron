@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from ultron import notify, whatsapp_link
+from ultron import notify, stt_fast, whatsapp_link
 
 SELF = "39111@s.whatsapp.net"
 
@@ -262,16 +262,6 @@ def test_routes_status_and_qr(tmp_path, monkeypatch, link_env):
     assert c.get("/v1/whatsapp/qr", headers={"host": "evil.example"}).status_code == 403
 
 
-def test_channel_event_hook_consumes_messages():
-    from ultron.channels.whatsapp_baileys import WhatsAppBaileysChannel
-
-    seen, handled = [], []
-    ch = WhatsAppBaileysChannel(event_hook=seen.append)
-    ch.on_message(handled.append)
-    ch._handle_bridge_event({"type": "message", "jid": "a", "kind": "text"})
-    assert len(seen) == 1 and handled == []
-
-
 def _wait(cond, timeout=3.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -339,11 +329,9 @@ def test_factory_raises_state_error(tmp_path):
 
 
 def test_connect_sets_error_status(tmp_path):
-    from ultron.channels._stubs import ChannelStatus
-
     class Bad(FakeChannel):
         def status(self):
-            return ChannelStatus.ERROR
+            return "error"
 
     lk = whatsapp_link.Link(
         Bad, lambda *a: "", lambda p: "", home=tmp_path, threaded=False
@@ -460,7 +448,7 @@ def test_transcribe_with_fake_model(tmp_path, monkeypatch):
         def transcribe(self, path, **kw):
             return [_Seg(" ciao "), _Seg("mondo")], None
 
-    monkeypatch.setattr(whatsapp_link, "_get_model", lambda: M())
+    monkeypatch.setattr(stt_fast, "shared_model", lambda: M())
     assert whatsapp_link._transcribe(str(f)) == "ciao mondo"
     assert not f.exists()
 
@@ -472,7 +460,7 @@ def test_transcribe_failure_returns_empty(tmp_path, monkeypatch):
     def boom():
         raise RuntimeError("no model")
 
-    monkeypatch.setattr(whatsapp_link, "_get_model", boom)
+    monkeypatch.setattr(stt_fast, "shared_model", boom)
     assert whatsapp_link._transcribe(str(f)) == "" and not f.exists()
 
 
@@ -876,12 +864,10 @@ def test_installing_state(link_env):
 
 
 def test_failed_install_ends_in_error(tmp_path):
-    from ultron.channels._stubs import ChannelStatus
-
     class Bad(FakeChannel):
         def connect(self):
             self.hook({"type": "status", "status": "installing"})
-            self.status_value = ChannelStatus.ERROR
+            self.status_value = "error"
 
     lk = whatsapp_link.Link(
         Bad, lambda *a: "", lambda p: "", home=tmp_path, threaded=False

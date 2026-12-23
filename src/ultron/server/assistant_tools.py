@@ -34,33 +34,14 @@ from typing import Any
 
 import httpx
 import psutil
-import tomllib
 
 from ultron import lang
-from ultron.core.paths import get_config_dir
 from ultron.core.utils import open_path
 from ultron.server.ultron_safety import _lock, db, looks_secret
 
 logger = logging.getLogger(__name__)
-# httpx logs every request URL at INFO; Telegram URLs contain the bot token.
+# httpx logs every request URL at INFO; the calendar's secret address is one.
 logging.getLogger("httpx").setLevel(logging.WARNING)
-
-LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-VISION_MODEL = os.environ.get("ULTRON_VISION_MODEL", "qwen3.5:2b")
-
-
-# Loading the model takes ~17-50 s; kept loaded it answers in ~5 s, but holds
-# ~2.7 GB of memory (GPU, or RAM without a big enough one). So it loads on first use
-# and leaves after 5 idle minutes. ULTRON_VISION_KEEP=-1 loads it at startup and keeps
-# it; any other value ("30m") is how long it stays.
-def _vision_keep() -> int | str:
-    keep = os.environ.get("ULTRON_VISION_KEEP", "").strip() or "5m"
-    return (
-        int(keep) if keep.lstrip("-").isdigit() else keep
-    )  # Ollama wants -1 as a number
-
-
-VISION_KEEP = _vision_keep()
 
 
 def _fn(
@@ -156,7 +137,7 @@ TOOLS = [
     ),
     _fn(
         "read_screen",
-        "Look at the user's screen (local vision model, private) and answer a question about it.",
+        "Look at the user's screen and answer a question about it.",
         {"question": _S},
     ),
     _fn(
@@ -226,7 +207,7 @@ def memory_facts(limit: int = 40) -> list[str]:
 
 # -- reminders + events ----------------------------------------------------------
 # Events (fired reminders, the morning brief) wait here until the HUD or the
-# desktop app picks them up to speak them; Telegram gets them immediately.
+# desktop app picks them up to speak them; WhatsApp gets them immediately.
 _EVENTS: deque[dict[str, Any]] = deque(maxlen=50)
 _HUD_LISTENING = {"at": 0.0}
 
@@ -310,30 +291,6 @@ def _nice(dt: datetime) -> str:
     return f"{dt:%I:%M %p}".lstrip("0") + f" {day}"
 
 
-def _telegram(text: str) -> None:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    try:
-        cfg = tomllib.loads(
-            (get_config_dir() / "config.toml").read_text(encoding="utf-8")
-        )
-        chats = str(
-            cfg.get("channel", {}).get("telegram", {}).get("allowed_chat_ids", "")
-        )
-    except Exception:
-        chats = ""
-    if not token:
-        return
-    for chat in filter(None, (c.strip() for c in chats.split(","))):
-        try:
-            httpx.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat, "text": lang.fill_name(text)},
-                timeout=15,
-            )
-        except Exception as exc:  # never log the URL: it contains the token
-            logger.warning("Telegram notify failed: %s", type(exc).__name__)
-
-
 def _kv(key: str, value: str | None = None) -> str | None:
     with _lock, db() as con:
         if value is not None:
@@ -356,8 +313,8 @@ def _scheduler_once(brief_at: str = "08:00") -> None:
             "UPDATE reminders SET done=1 WHERE id=?", [(r[0],) for r in due]
         )
     for _id, text, due_at in due:
-        push_event("reminder", f"Reminder: {text}")
         msg = lang.t("reminder").format(text=text)
+        push_event("reminder", msg.removeprefix("⏰ "))
         if time.time() - due_at > _LATE_REMINDER_S:
             when = f"{datetime.fromtimestamp(due_at):%H:%M}"
             msg += " " + lang.t("reminder_late").format(time=when)
@@ -372,14 +329,13 @@ def _scheduler_once(brief_at: str = "08:00") -> None:
         and _kv("brief_sent") != today
     ):
         _kv("brief_sent", today)
-        from ultron.server import ultron_brain
+        from ultron.server import llm, ultron_brain
 
         text, _ = ultron_brain.reply(
             "brief", [{"role": "user", "content": "Give me my morning brief."}]
         )
-        text = ultron_brain.persona(text)
+        text = llm.persona(text)
         push_event("brief", text)
-        _telegram(f"☀️ {text}")
 
 
 _LATE_REMINDER_S = 300
@@ -441,31 +397,8 @@ def _scheduler() -> None:
         time.sleep(15)
 
 
-def _warm_vision() -> None:
-    """Load the local model now so the first screen read (and cloud fallback) is fast."""
-    try:
-        httpx.post(
-            f"{LOCAL_URL}/api/generate",
-            json={
-                "model": VISION_MODEL,
-                "keep_alive": VISION_KEEP,
-                "options": {
-                    "num_ctx": 8192,
-                    "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
-                },
-            },
-            timeout=180,
-        )
-    except Exception as exc:
-        logger.warning("Couldn't preload %s: %s", VISION_MODEL, exc)
-
-
 def start() -> None:
     threading.Thread(target=_scheduler, name="ultron-scheduler", daemon=True).start()
-    if VISION_KEEP == -1:
-        threading.Thread(
-            target=_warm_vision, name="ultron-warm-vision", daemon=True
-        ).start()
 
 
 # -- calendar ---------------------------------------------------------------------
@@ -582,41 +515,27 @@ def calendar_events(
 
 
 def read_screen(question: str) -> str:
+    """Look at the screen for the user. The picture goes to the vision model in the
+    cloud, or stays on this PC when the local model is on (ULTRON_LOCAL=on)."""
     from PIL import ImageGrab
 
+    from ultron.server import llm, vision_mode
+
     img = ImageGrab.grab()
-    # ponytail: 896 px reads ~5 s warm on a GTX 1650 (1280 px: ~9 s); first use adds model load time.
-    img.thumbnail((896, 896))
+    # The local model reads 896 px in ~5 s on a GTX 1650; the cloud sees small text too.
+    local = llm.local_on()
+    img.thumbnail((896, 896) if local else (1600, 1600))
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, "JPEG", quality=70)
-    r = httpx.post(
-        f"{LOCAL_URL}/api/chat",
-        timeout=180,
-        json={
-            "model": VISION_MODEL,
-            "stream": False,
-            "think": False,
-            "keep_alive": VISION_KEEP,
-            "options": {
-                "num_ctx": 8192,
-                "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
-            },
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (question or "Describe what is on this screen.")
-                    + (
-                        " Rispondi brevemente in italiano semplice."
-                        if lang.current() == "it"
-                        else " Answer briefly in plain English."
-                    ),
-                    "images": [base64.b64encode(buf.getvalue()).decode()],
-                }
-            ],
-        },
+    img.convert("RGB").save(buf, "JPEG", quality=70 if local else 80)
+    picture = base64.b64encode(buf.getvalue()).decode()
+    text = (question or "Describe what is on this screen.") + (
+        " Rispondi brevemente in italiano semplice."
+        if lang.current() == "it"
+        else " Answer briefly in plain English."
     )
-    r.raise_for_status()
-    return (r.json().get("message", {}).get("content") or "").strip()
+    if local:
+        return llm.local_look(text, picture)
+    return vision_mode.look(picture, question, prompt=lang.mask_name(text))
 
 
 # -- media / input -------------------------------------------------------------------
@@ -883,7 +802,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             r"\b(screen|display|monitor|window|looking at|on my (pc|laptop|computer)|dekh|see this|what('s| is) this)\b",
         ):
             return "Only look at the screen when the user asks about their screen."
-        # The local model's answer goes straight to the user; the cloud model never sees it.
+        # The answer goes straight to the user, not through the brain.
         return {
             "final": read_screen(str(args.get("question", "")))
             or "I couldn't make out the screen."
@@ -1090,31 +1009,3 @@ def execute(action: str, args: dict[str, Any]) -> str:
             else "Going to sleep."
         )
     return f"Unknown action {action}"
-
-
-if __name__ == "__main__":  # self-check of the gates (no side effects)
-    assert run("remember", {"fact": "I like tea"}, "what's the weather").startswith(
-        "Only"
-    )
-    assert "don't store" in run(
-        "remember", {"fact": "my password: hunter2"}, "remember my password: hunter2"
-    )
-    assert run(
-        "set_reminder", {"text": "x", "in_minutes": 5}, "open google"
-    ).startswith("Only")
-    assert run("read_clipboard", {}, "open notepad").startswith("Only")
-    assert run("read_screen", {}, "send it").startswith("Only")
-    assert _parse_when("2030-01-02 18:30", None) == datetime(2030, 1, 2, 18, 30)
-    assert run("power", {"action": "shutdown"}, "shut down")["action"] == "power"
-    assert (
-        _SECRET_FILE.search("cloud-keys.env")
-        and _SECRET_FILE.search("id_rsa")
-        and not _SECRET_FILE.search("report.pdf")
-    )
-    t = time.time()
-    print(
-        "files:",
-        [_show(p) for p in find_files(kind="pdf", folder="Downloads")][:3],
-        f"{time.time() - t:.1f}s",
-    )
-    print("assistant tool gates ok")

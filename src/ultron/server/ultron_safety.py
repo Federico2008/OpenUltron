@@ -147,27 +147,3 @@ def recent_actions(limit: int = 100) -> list[dict[str, Any]]:
             (max(1, min(limit, 500)),),
         ).fetchall()
     return [dict(zip(("ts", "channel", "tool", "args", "result"), r)) for r in rows]
-
-
-if __name__ == "__main__":
-    os.environ["DEMO_API_KEY"] = "zzzz-my-own-key-value-123"
-    cases = {
-        "key sk-or-v1-abcdefghijklmnopqrstuvwx end": "sk-or",
-        "nvapi-AbCdEfGhIjKlMnOpQrStUvWx12": "nvapi",
-        "bot 1234567890:AAHabcdefghijklmnopqrstuvwxyz0123456": "AAH",
-        "Your OTP is 482913, valid 10 minutes": "482913",
-        "verification code: 5521": "5521",
-        "my password: hunter2!": "hunter2",
-        "card 4111 1111 1111 1111 exp": "4111",
-        "env zzzz-my-own-key-value-123 here": "zzzz",
-    }
-    for raw, gone in cases.items():
-        out = redact(raw)
-        assert gone not in out and HIDDEN in out, (raw, out)
-    for safe in (
-        "Meeting at 10:30 on 12 March 2026",
-        "Order 1234567812345678 shipped",
-        "It's 24 degrees in Pune",
-    ):
-        assert redact(safe) == safe, (safe, redact(safe))
-    print("redaction ok")

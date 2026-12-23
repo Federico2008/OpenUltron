@@ -12,7 +12,6 @@ from ultron.server import assistant_tools, ultron_safety
 @pytest.fixture
 def kv(tmp_path, monkeypatch):
     monkeypatch.setattr(ultron_safety, "DB_PATH", tmp_path / "ultron.db")
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.setattr(notify, "_senders", {})
     monkeypatch.setattr(assistant_tools, "push_event", lambda *a, **k: None)
 
@@ -52,14 +51,6 @@ def test_sender_failure_does_not_raise(kv):
 
     notify.register("w", boom)
     assert notify.notify("event", "x") is False
-
-
-def test_telegram_registered_only_with_token(monkeypatch, kv):
-    notify.notify("event", "x")
-    assert "telegram" not in notify._senders
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
-    notify.notify("event", "x")
-    assert "telegram" in notify._senders
 
 
 def test_reminder_goes_through_notify(monkeypatch, kv):
@@ -127,39 +118,30 @@ def test_without_a_sender_the_key_is_not_consumed(kv):
 
 def test_overdue_reminder_at_startup_reaches_whatsapp(monkeypatch, kv):
     """The scheduler's first pass must find WhatsApp already registered."""
-    from unittest.mock import MagicMock
-
     from ultron import whatsapp_link
     from ultron.server import app_tracker
-    from ultron.server.app import create_app
+    from ultron.server.app import start_helpers
 
     order = []
     monkeypatch.setattr(whatsapp_link, "start", lambda: order.append("whatsapp"))
     monkeypatch.setattr(assistant_tools, "start", lambda: order.append("scheduler"))
     monkeypatch.setattr(app_tracker, "start", lambda: None)
     monkeypatch.setattr("ultron.ultron_voice.warm", lambda: None)
-    engine = MagicMock()
-    engine.engine_id = "mock"
-    engine.health.return_value = True
-    engine.list_models.return_value = ["m"]
-    create_app(engine, "m")
+    monkeypatch.setattr("ultron.trim.later", lambda s: None)
+    start_helpers()
     assert order == ["whatsapp", "scheduler"]
 
 
 def test_whatsapp_failure_does_not_stop_the_scheduler(monkeypatch, kv):
-    from unittest.mock import MagicMock
-
     from ultron import whatsapp_link
     from ultron.server import app_tracker
-    from ultron.server.app import create_app
+    from ultron.server.app import start_helpers
 
     order = []
     monkeypatch.setattr(whatsapp_link, "start", lambda: 1 / 0)
     monkeypatch.setattr(assistant_tools, "start", lambda: order.append("scheduler"))
     monkeypatch.setattr(app_tracker, "start", lambda: None)
     monkeypatch.setattr("ultron.ultron_voice.warm", lambda: None)
-    engine = MagicMock()
-    engine.engine_id = "mock"
-    engine.list_models.return_value = ["m"]
-    create_app(engine, "m")
+    monkeypatch.setattr("ultron.trim.later", lambda s: None)
+    start_helpers()
     assert order == ["scheduler"]

@@ -114,7 +114,7 @@ def test_serves_the_page_its_files_and_the_api(page):
     assert r.text == "1" and r.headers["content-type"].startswith("text/javascript")
     assert "immutable" in r.headers["cache-control"]
     assert page.get("/v1/speech/health").text == "api /v1/speech/health"
-    assert page.post("/omni/v1/chat/completions").text.startswith("api /omni")
+    assert page.get("/health").text == "api /health"
     assert page.post("/ultron").status_code == 405
 
 
@@ -203,51 +203,3 @@ def test_route_opens_only_hud_ports_for_local_callers(server):
     evil = {"Origin": "https://evil.example"}
     assert server.post("/v1/ultron/hud?port=5173", headers=evil).status_code == 403
     assert server.opened == [5173]
-
-
-def test_omni_passes_the_reply_on_and_refuses_other_sites(server, monkeypatch):
-    import httpx
-
-    from ultron.server import ultron_brain
-
-    seen = []
-
-    def omni(request):
-        seen.append((str(request.url), request.headers.get("authorization")))
-        return httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, content=b"data: hi\n\n"
-        )
-
-    real = httpx.AsyncClient
-    monkeypatch.setattr(
-        ultron_brain.httpx,
-        "AsyncClient",
-        lambda **kw: real(transport=httpx.MockTransport(omni)),
-    )
-    monkeypatch.setenv("OMNIROUTE_API_KEY", "test-key")
-    url = "/omni/v1/chat/completions"
-    r = server.post(url, json={"model": "m"})
-    assert r.text == "data: hi\n\n"
-    assert r.headers["content-type"].startswith("text/event-stream")
-    assert seen[0][1] == "Bearer test-key"
-    evil = {"Origin": "https://evil.example"}
-    assert server.post(url, json={}, headers=evil).status_code == 403
-    assert server.post(url, content="{}").status_code == 415
-    assert len(seen) == 1
-
-
-def test_omni_down_is_a_502(server, monkeypatch):
-    import httpx
-
-    from ultron.server import ultron_brain
-
-    def down(request):
-        raise httpx.ConnectError("refused")
-
-    real = httpx.AsyncClient
-    monkeypatch.setattr(
-        ultron_brain.httpx,
-        "AsyncClient",
-        lambda **kw: real(transport=httpx.MockTransport(down)),
-    )
-    assert server.post("/omni/v1/chat/completions", json={}).status_code == 502

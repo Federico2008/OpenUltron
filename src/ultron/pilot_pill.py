@@ -145,13 +145,3 @@ def render(status: str, step: int, secs: float, tick: int, scale: float) -> Imag
                 d.rectangle(seg, fill=_mix((9, 10, 14), acc, t**2))
 
     return img.resize((round(W * scale), round(H * scale)), Image.LANCZOS)
-
-
-if __name__ == "__main__":  # self-check: every state draws, at two sizes
-    for st, n, sec in [("ready", 0, 0), ('click "Equals"', 3, 2.4), ("done", 4, 7.8)]:
-        for sc in (1.0, 1.5):
-            im = render(st, n, sec, 7, sc)
-            assert im.size == (round(W * sc), round(H * sc))
-            assert im.getpixel((0, 0)) == KEY  # the corner stays see-through
-    assert mood("waiting for your yes") == "halt" and mood("looking") == "busy"
-    print("pilot pill ok")

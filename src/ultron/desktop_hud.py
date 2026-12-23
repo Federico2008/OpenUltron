@@ -29,7 +29,7 @@ BUILDS = get_config_dir() / "hud"
 CURRENT = BUILDS / "current"
 BUILD_TIMEOUT = 150  # seconds
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_API = ("/v1", "/health", "/api", "/omni")  # same as the proxy in vite.config.ts
+_API = ("/v1", "/health")  # same as the proxy in vite.config.ts
 # Spelled out: on Windows Python asks the registry, where other programs sometimes set
 # .js to text/plain, and the browser then refuses to run the page.
 _TYPES = {
@@ -63,7 +63,7 @@ def fingerprint(frontend: Path) -> str:
         h.update(p.relative_to(frontend).as_posix().encode() + b"\0")
         h.update(p.read_bytes())
     for k, v in sorted(os.environ.items()):  # what vite.config.ts bakes into the page
-        if k.startswith("VITE_") or k in ("ULTRON_CLOUD_MODEL", "OMNIROUTE_MODEL"):
+        if k.startswith("VITE_"):
             h.update(f"{k}={v}\0".encode())
     return h.hexdigest()[:16]
 
@@ -122,6 +122,18 @@ def build(out: Any = subprocess.DEVNULL, run=subprocess.run) -> bool:
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("HUD build failed: %s", type(exc).__name__)
         return current() is not None
+
+
+def dev_command(port: int) -> list[str]:
+    """Vite's development server for the HUD: live reload while editing it."""
+    vite = FRONTEND / "node_modules" / "vite" / "bin" / "vite.js"
+    node = shutil.which("node") or "node"
+    return [node, str(vite), "--host", "127.0.0.1", "--port", str(port), "--strictPort"]
+
+
+def dev_env(api_port: int) -> dict[str, str]:
+    # No absolute API address in the page: its requests go through Vite's proxy.
+    return {"VITE_API_URL": "", "ULTRON_API": f"http://127.0.0.1:{api_port}"}
 
 
 # -- serving (Ultron's server) ------------------------------------------------------

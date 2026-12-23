@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import types
 
-import httpx
 import pytest
 
 from ultron import notify
@@ -15,7 +13,6 @@ from ultron.server import assistant_tools, ultron_safety
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(ultron_safety, "DB_PATH", tmp_path / "ultron.db")
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.setattr(notify, "_senders", {})
     monkeypatch.setattr(notify, "_spawn", lambda fn: fn())  # in the same thread
 
@@ -178,151 +175,6 @@ def test_scheduler_runs_battery_in_its_own_try(monkeypatch):
     with pytest.raises(Stop):
         assistant_tools._scheduler()
     assert calls == ["cal", "bat"] or calls == ["bat", "cal"]
-
-
-# -- brain: cloud limit -------------------------------------------------------------
-
-
-def _status_error(code):
-    req = httpx.Request("POST", "https://x.example/v1/chat/completions")
-    return httpx.HTTPStatusError(
-        "x", request=req, response=httpx.Response(code, request=req)
-    )
-
-
-@pytest.fixture
-def brain(monkeypatch):
-    from ultron.server import ultron_brain as b
-
-    monkeypatch.delenv("ULTRON_PROVIDER", raising=False)
-    monkeypatch.setattr(
-        b, "_local", lambda messages: {"role": "assistant", "content": "ok"}
-    )
-
-    def local_stream(messages):
-        yield "ok"
-        return {"role": "assistant", "content": "ok"}
-
-    monkeypatch.setattr(b, "_local_stream", local_stream)
-    return b
-
-
-def _post_raising(exc):
-    def post(*a, **k):
-        raise exc
-
-    return post
-
-
-@pytest.mark.parametrize("code", [402, 429])
-def test_chat_limit_notifies_with_provider_name(brain, rec, monkeypatch, code):
-    monkeypatch.setattr(brain.httpx, "post", _post_raising(_status_error(code)))
-    msg = brain._chat([{"role": "user", "content": "ciao"}], tools=False)
-    assert msg["content"] == "ok"
-    assert len(rec.calls) == 1
-    kind, text, key = rec.calls[0]
-    assert kind == "brain"
-    assert text == "☁️ Limite di OmniRoute raggiunto: uso il modello locale."
-    assert key.startswith("brain:")
-
-
-def test_chat_limit_names_the_provider(brain, rec, monkeypatch):
-    monkeypatch.setenv("ULTRON_PROVIDER", "gemini")
-    monkeypatch.setenv("GEMINI_API_KEY", "k-test-123")
-    monkeypatch.setattr(brain.httpx, "post", _post_raising(_status_error(429)))
-    brain._chat([{"role": "user", "content": "ciao"}], tools=False)
-    assert "Limite di Gemini raggiunto" in rec.calls[0][1]
-
-
-def test_chat_limit_once_per_day(brain, rec, monkeypatch):
-    monkeypatch.setattr(brain.httpx, "post", _post_raising(_status_error(429)))
-    for _ in range(3):
-        brain._chat([{"role": "user", "content": "ciao"}], tools=False)
-    assert len(rec.calls) == 1
-
-
-@pytest.mark.parametrize(
-    "exc", [_status_error(500), httpx.ConnectError("down"), ValueError("x")]
-)
-def test_chat_other_failures_do_not_notify(brain, rec, monkeypatch, exc):
-    monkeypatch.setattr(brain.httpx, "post", _post_raising(exc))
-    brain._chat([{"role": "user", "content": "ciao"}], tools=False)
-    assert rec.calls == []
-
-
-def test_chat_limit_notify_failure_never_breaks_the_answer(brain, monkeypatch):
-    def boom(*a, **k):
-        raise RuntimeError("telegram down")
-
-    monkeypatch.setattr(notify, "notify", boom)
-    monkeypatch.setattr(brain.httpx, "post", _post_raising(_status_error(429)))
-    msg = brain._chat([{"role": "user", "content": "ciao"}], tools=False)
-    assert msg["content"] == "ok"
-
-
-def test_chat_limit_does_not_wait_for_a_slow_channel(brain, monkeypatch):
-    pending = []
-    monkeypatch.setattr(notify, "_spawn", pending.append)
-    calls = []
-    monkeypatch.setattr(notify, "notify", lambda *a, **k: calls.append(a))
-    monkeypatch.setattr(brain.httpx, "post", _post_raising(_status_error(429)))
-    msg = brain._chat([{"role": "user", "content": "ciao"}], tools=False)
-    assert msg["content"] == "ok" and calls == [] and len(pending) == 1
-
-
-def _stream_raising(by_model):
-    @contextlib.contextmanager
-    def fake_stream(method, url, json, timeout, headers=None):
-        exc = by_model.get(json["model"])
-        if exc is not None:
-            raise exc
-
-        class R:
-            def raise_for_status(self):
-                pass
-
-            def iter_lines(self):
-                yield 'data: {"choices":[{"delta":{"content":"Hi."}}]}'
-                yield "data: [DONE]"
-
-        yield R()
-
-    return fake_stream
-
-
-def test_stream_limit_on_cloud_model_notifies_once(brain, rec, monkeypatch):
-    monkeypatch.setattr(brain, "_tools", lambda own=True: [])
-    monkeypatch.setattr(
-        brain.httpx,
-        "stream",
-        _stream_raising(
-            {"some/other": _status_error(429), brain.CLOUD_MODEL: _status_error(429)}
-        ),
-    )
-    gen = brain._chat_stream([{"role": "user", "content": "hi"}], model="some/other")
-    assert list(gen) == ["ok"]
-    assert len(rec.calls) == 1
-
-
-def test_stream_retry_to_another_cloud_model_is_not_a_fallback(brain, rec, monkeypatch):
-    monkeypatch.setattr(brain, "_tools", lambda own=True: [])
-    monkeypatch.setattr(
-        brain.httpx, "stream", _stream_raising({"some/other": _status_error(429)})
-    )
-    gen = brain._chat_stream([{"role": "user", "content": "hi"}], model="some/other")
-    assert next(gen) == "Hi."
-    assert rec.calls == []
-
-
-def test_stream_non_limit_error_does_not_notify(brain, rec, monkeypatch):
-    monkeypatch.setattr(brain, "_tools", lambda own=True: [])
-    monkeypatch.setattr(
-        brain.httpx,
-        "stream",
-        _stream_raising({brain.CLOUD_MODEL: httpx.ConnectError("down")}),
-    )
-    assert list(brain._chat_stream([{"role": "user", "content": "hi"}])) == ["ok"]
-    assert rec.calls == []
 
 
 # -- Pilot waiting ------------------------------------------------------------------

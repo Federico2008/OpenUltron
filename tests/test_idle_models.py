@@ -113,7 +113,7 @@ def test_preload_brings_it_back(timers):
 
 @pytest.mark.parametrize(
     ("value", "seconds"),
-    [(None, 300), ("", 300), ("10", 600), ("0", 0), ("-1", 0), ("boh", 300)],
+    [(None, 120), ("", 120), ("10", 600), ("0", 0), ("-1", 0), ("boh", 120)],
 )
 def test_idle_minutes(monkeypatch, value, seconds):
     monkeypatch.delenv("ULTRON_STT_IDLE_MIN", raising=False)
@@ -127,40 +127,31 @@ def test_zero_keeps_it_loaded(timers):
     assert timers == []
 
 
-@pytest.mark.parametrize(
-    ("value", "keep", "warms"),
-    [(None, "5m", False), ("", "5m", False), ("30m", "30m", False), ("-1", -1, True)],
-)
-def test_vision_model_loads_at_startup_only_on_request(monkeypatch, value, keep, warms):
-    from ultron.server import assistant_tools
+def test_the_server_has_one_model_and_it_leaves_too(timers, monkeypatch):
+    from types import SimpleNamespace
 
-    if value is None:
-        monkeypatch.delenv("ULTRON_VISION_KEEP", raising=False)
-    else:
-        monkeypatch.setenv("ULTRON_VISION_KEEP", value)
-    started = []
+    from ultron import light_whisper
 
-    class FakeThread:
-        def __init__(self, target, name, daemon):
-            self.name = name
+    made = []
 
-        def start(self):
-            started.append(self.name)
+    def whisper(name, **kw):
+        made.append(name)
+        return FakeWhisper()
 
-    assert assistant_tools._vision_keep() == keep
-    monkeypatch.setattr(assistant_tools, "VISION_KEEP", keep)
-    monkeypatch.setattr(assistant_tools.threading, "Thread", FakeThread)
-    assistant_tools.start()
-    assert ("ultron-warm-vision" in started) is warms
-
-
-def test_server_speech_model_leaves_too(timers, monkeypatch):
-    from ultron.speech import faster_whisper
-
-    w = FakeWhisper()
-    monkeypatch.setattr(faster_whisper, "WhisperModel", lambda *a, **k: w)
-    backend = faster_whisper.FasterWhisperBackend(device="cpu", compute_type="int8")
-    assert backend.health()
+    monkeypatch.setattr(
+        light_whisper, "load", lambda: SimpleNamespace(WhisperModel=whisper)
+    )
+    monkeypatch.setattr(stt_fast, "_shared", None)
+    m = stt_fast.shared_model()
+    assert stt_fast.shared_model() is m and len(made) == 1
     timers[-1].fn()
-    assert not w.model.loaded
-    assert backend.health() and not w.model.loaded  # asking again must not reload it
+    assert not m._model.model.loaded
+
+
+def test_memory_goes_back_to_windows_after_a_model_leaves(timers, monkeypatch):
+    released = []
+    monkeypatch.setattr(stt_fast.trim, "release", lambda: released.append(1))
+    stt_fast.IdleModel(FakeWhisper(), idle_s=300)
+    assert released == []
+    timers[-1].fn()
+    assert released == [1]

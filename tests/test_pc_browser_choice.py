@@ -69,35 +69,6 @@ def test_named_pages_count_as_the_users_page():
     )
 
 
-def test_brain_falls_back_to_the_combo_when_its_model_fails(monkeypatch):
-    import contextlib
-
-    from ultron.server import ultron_brain as b
-
-    asked = []
-
-    @contextlib.contextmanager
-    def fake_stream(method, url, json, timeout, headers=None):
-        asked.append(json["model"])
-        if json["model"] == "some/other-model":
-            raise b.httpx.ConnectError("down")
-
-        class R:
-            def raise_for_status(self):
-                pass
-
-            def iter_lines(self):
-                yield 'data: {"choices":[{"delta":{"content":"Hi."}}]}'
-                yield "data: [DONE]"
-
-        yield R()
-
-    monkeypatch.setattr(b.httpx, "stream", fake_stream)
-    gen = b._chat_stream([{"role": "user", "content": "hi"}], model="some/other-model")
-    assert next(gen) == "Hi."
-    assert asked == ["some/other-model", b.CLOUD_MODEL]
-
-
 def test_claimed_actions_without_a_tool_are_caught():
     from ultron.server import ultron_brain as b
 

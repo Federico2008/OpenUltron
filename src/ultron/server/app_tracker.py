@@ -1,7 +1,7 @@
 """Windows app-usage tracker for Ultron ("what apps did I use today?").
 
-Every 5 s, records which app is in the foreground, unless the user has been
-idle for 2+ minutes. Only app names are stored (never window titles: they can
+Every 10 s, notes which app is in the foreground, unless the user has been idle
+for 2+ minutes; the disk is written once a minute. Only app names are stored (never window titles: they can
 hold email subjects or document names that would then reach the cloud model).
 Data stays in ~/.openjarvis/app_usage.db as seconds per app per day.
 """
@@ -13,6 +13,8 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import Counter
+from contextlib import closing
 from datetime import date, timedelta
 from typing import Any
 
@@ -21,7 +23,8 @@ from ultron.core.paths import get_config_dir
 logger = logging.getLogger(__name__)
 
 DB_PATH = get_config_dir() / "app_usage.db"
-INTERVAL_S = 5
+INTERVAL_S = 10
+SAVE_EVERY = 6  # samples between two writes to disk
 IDLE_LIMIT_S = 120
 
 # Friendly names for common executables; anything else is title-cased.
@@ -74,6 +77,7 @@ _IGNORE = {
 _started = False
 _lock = threading.Lock()
 _current = ""
+_unsaved: Counter[tuple[str, str]] = Counter()  # (day, app) -> seconds
 
 
 def _db() -> sqlite3.Connection:
@@ -116,19 +120,36 @@ def _foreground_app() -> str | None:
     return _NAMES.get(key, key.replace("_", " ").title())
 
 
-def _loop() -> None:
+def _save() -> None:
+    """Move what was counted so far to the database."""
+    with _lock:
+        rows = [(day, app, s, s) for (day, app), s in _unsaved.items()]
+        if rows:
+            with closing(_db()) as con, con:
+                con.executemany(
+                    "INSERT INTO usage VALUES (?, ?, ?) ON CONFLICT(day, app) DO UPDATE SET seconds = seconds + ?",
+                    rows,
+                )
+            _unsaved.clear()
+
+
+def _sample() -> None:
     global _current
-    con = _db()
+    app = _foreground_app()
+    _current = app or ""
+    if app:
+        with _lock:
+            _unsaved[date.today().isoformat(), app] += INTERVAL_S
+
+
+def _loop() -> None:
+    n = 0
     while True:
         try:
-            app = _foreground_app()
-            _current = app or ""
-            if app:
-                con.execute(
-                    "INSERT INTO usage VALUES (?, ?, ?) ON CONFLICT(day, app) DO UPDATE SET seconds = seconds + ?",
-                    (date.today().isoformat(), app, INTERVAL_S, INTERVAL_S),
-                )
-                con.commit()
+            _sample()
+            n += 1
+            if n % SAVE_EVERY == 0:
+                _save()
         except Exception:
             logger.debug("App tracker sample failed", exc_info=True)
         time.sleep(INTERVAL_S)
@@ -154,7 +175,8 @@ def usage(day: str = "today", top: int = 10) -> dict[str, Any]:
             d = date.fromisoformat(str(day).strip())
         except ValueError:
             d = date.today()
-    with _db() as con:
+    _save()
+    with closing(_db()) as con:
         rows = con.execute(
             "SELECT app, seconds FROM usage WHERE day = ? ORDER BY seconds DESC LIMIT ?",
             (d.isoformat(), max(1, min(int(top or 10), 30))),
@@ -165,8 +187,3 @@ def usage(day: str = "today", top: int = 10) -> dict[str, Any]:
         "apps": [{"app": a, "minutes": round(s / 60, 1)} for a, s in rows],
         "current_app": _current or None,
     }
-
-
-if __name__ == "__main__":  # self-check: one sample, then today's totals
-    print("foreground now:", _foreground_app())
-    print(usage("today", 5))

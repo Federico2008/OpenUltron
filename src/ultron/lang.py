@@ -210,18 +210,6 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
             f"perso. Dimmi sì per {_POWER_IT[m['a']][1]}, oppure annulla."
         ),
     ),
-    (
-        re.compile(
-            r"A deep scan of (?P<h>.+?) sends many active requests "
-            r"\(sensitive-path probes(?P<nu> and nuclei)?\)\. It's in scope\. "
-            r"Say yes to run it, or cancel\."
-        ),
-        lambda m: (
-            f"Una scansione approfondita di {m['h']} invia molte richieste attive "
-            f"(sonde su percorsi sensibili{' e nuclei' if m['nu'] else ''}). "
-            "È nel perimetro autorizzato. Dimmi sì per eseguirla, oppure annulla."
-        ),
-    ),
     # -- results of instant commands (and the tools they call) ----------------------
     (
         re.compile(r"It's (?P<h>\d{1,2}):(?P<m>\d\d) (?P<ap>AM|PM)\."),
@@ -272,7 +260,7 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         re.compile(r"Opened (?P<a>.+)\."),
         lambda m: f"Ho aperto {_app_it(m['a'])}.",
     ),
-    # -- results of actions the user approved (pc, desktop, browser, bug bounty, files) --
+    # -- results of actions the user approved (pc, desktop, browser, files) --
     (re.compile(r"Closed (?P<a>.+)\."), lambda m: f"Ho chiuso {m['a']}."),
     (
         re.compile(
@@ -359,25 +347,6 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         lambda m: f"Non ho trovato {m['t']} in questa pagina.",
     ),
     (
-        re.compile(
-            r"Deep scan of (?P<h>.+?) done\. (?P<n>\d+) finding\(s\) recorded\. "
-            r"Ask me for the findings or a report\."
-        ),
-        lambda m: (
-            f"Scansione approfondita di {m['h']} completata. "
-            + (
-                "1 risultato registrato. "
-                if m["n"] == "1"
-                else f"{m['n']} risultati registrati. "
-            )
-            + "Chiedimi i risultati o un rapporto."
-        ),
-    ),
-    (
-        re.compile(r"Refused: (?P<why>.+)\."),
-        lambda m: f"Rifiutato: {_scope_why_it(m['why'])}.",
-    ),
-    (
         re.compile(r"Moved (?P<f>.+?) to (?P<d>.+)\."),
         lambda m: f"Ho spostato {m['f']} in {m['d']}.",
     ),
@@ -441,16 +410,6 @@ def _app_it(name: str) -> str:
     return _APP_IT.get(name.lower(), name)
 
 
-def _scope_why_it(why: str) -> str:
-    if why == "no host given":
-        return "nessun host indicato"
-    if m := re.fullmatch(r"(.+) is explicitly OUT of scope \((.*)\)", why):
-        return f"{m[1]} è esplicitamente FUORI dal perimetro ({m[2]})"
-    if m := re.fullmatch(r"(.+) is not in the in-scope list for '(.*)'", why):
-        return f"{m[1]} non è nell'elenco del perimetro per '{m[2]}'"
-    return why
-
-
 # Fixed one-liners of the tools instant commands reach (exact text -> Italian).
 _FIXED_IT = {
     "PC locked.": "PC bloccato.",
@@ -463,7 +422,6 @@ _FIXED_IT = {
     "Pilot mode needs desktop control, which is off or not on Windows here.": "La modalità pilota richiede il controllo del desktop, che qui è disattivato o non è su Windows.",
     "Vision mode on. Show me anything and ask.": "Modalità visione attiva. Mostrami qualcosa e fammi una domanda.",
     "Vision mode off.": "Modalità visione disattivata.",
-    "No active bug-bounty session.": "Nessuna sessione bug bounty attiva.",
     "That window is gone.": "Quella finestra non c'è più.",
     "Developer tools are already open in the Ultron browser.": "Gli strumenti per sviluppatori sono già aperti nel browser di Ultron.",
     "Developer tools are open in the Ultron browser.": "Gli strumenti per sviluppatori sono aperti nel browser di Ultron.",
@@ -480,8 +438,6 @@ _FIXED_IT = {
     "I haven't learned your voice yet, so there's nothing to forget.": "Non ho ancora imparato la tua voce, quindi non c'è nulla da dimenticare.",
     "Opening the voice setup. Read each sentence on screen when you're ready.": "Apro la configurazione della voce. Leggi ogni frase sullo schermo quando sei pronto.",
     "Restarting now. I'll be back in about thirty seconds.": "Mi riavvio ora. Torno tra circa trenta secondi.",
-    "Owner lock is on: only you can restart me. Turn it off in Settings to allow this.": "Il blocco proprietario è attivo: solo tu puoi riavviarmi. Disattivalo nelle Impostazioni per permetterlo.",
-    "Owner lock is on: only you can change me. Turn it off in Settings to allow this.": "Il blocco proprietario è attivo: solo tu puoi modificarmi. Disattivalo nelle Impostazioni per permetterlo.",
 }
 
 

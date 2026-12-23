@@ -114,7 +114,7 @@ def launch_ultron(args: list[str], popen=subprocess.Popen) -> None:
 
 
 def pick_service_log(home: Path) -> Path:
-    """Server and Vite output (desktop-services.log), else server.log."""
+    """What the server and the HUD's build wrote, else server.log."""
     primary = home / "desktop-services.log"
     return primary if primary.exists() else home / "server.log"
 
@@ -154,7 +154,7 @@ def server_probe(desktop, tcp=_tcp_open):
 
 
 def hud_probe(desktop, tcp=_tcp_open):
-    # Vite binds IPv6 localhost only: use "localhost" like ultron_desktop._port_open.
+    # "localhost" tries both families, like ultron_desktop._port_open.
     return lambda: any(tcp("localhost", p) and desktop._is_hud(p) for p in HUD_PORTS)
 
 
@@ -340,7 +340,7 @@ _INITIAL_TITLES = {
     "python": "Python e dipendenze",
     "keys": "File delle chiavi",
     "provider": "Chiave del provider valida",
-    "ollama": "Ollama e modello locale",
+    "ollama": "Modello locale",
     "stale": "Copia di Ultron in esecuzione",
     "server": "Server di Ultron",
     "hud": "Interfaccia (HUD)",

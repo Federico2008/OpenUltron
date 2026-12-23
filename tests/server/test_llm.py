@@ -1,0 +1,340 @@
+"""The models behind Ultron: which one answers, and what happens when one can't."""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from ultron import notify
+from ultron.server import llm
+
+HI = [{"role": "user", "content": "ciao"}]
+NVIDIA = "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+
+def sse(*chunks: dict, done: bool = True) -> str:
+    lines = [f"data: {json.dumps(c)}\n\n" for c in chunks]
+    return "".join(lines) + ("data: [DONE]\n\n" if done else "")
+
+
+def says(*words: str) -> str:
+    return sse(*({"choices": [{"delta": {"content": w}}]} for w in words))
+
+
+class Cloud:
+    """Every provider at once: replies by host or model, and remembers the requests."""
+
+    def __init__(self) -> None:
+        self.asked: list[dict] = []
+        self.replies: dict[str, list] = {}  # host or model -> replies, the last repeats
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        self.asked.append(
+            {
+                "host": request.url.host,
+                "path": request.url.path,
+                "auth": request.headers.get("authorization"),
+                **body,
+            }
+        )
+        queue = self.replies.get(body["model"]) or self.replies.get(request.url.host)
+        reply = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, int):
+            return httpx.Response(reply)
+        return httpx.Response(200, text=reply)
+
+    @property
+    def models(self) -> list[str]:
+        return [a["model"] for a in self.asked]
+
+
+@pytest.fixture
+def cloud(monkeypatch: pytest.MonkeyPatch) -> Cloud:
+    c = Cloud()
+    c.replies = {
+        "integrate.api.nvidia.com": [says("Ciao", " Federico.")],
+        "openrouter.ai": [says("Da OpenRouter.")],
+        "api.openai.com": [says("Da OpenAI.")],
+    }
+    http = httpx.Client(transport=httpx.MockTransport(c))
+    monkeypatch.setattr(llm, "_client", lambda: http)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret")
+    monkeypatch.setenv("ULTRON_LANGUAGE", "it")
+    return c
+
+
+@pytest.fixture
+def told(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
+    out: list[tuple] = []
+    monkeypatch.setattr(notify, "background", lambda *a, **k: out.append((*a, k)))
+    return out
+
+
+def run(gen) -> tuple[str, dict]:
+    text = ""
+    while True:
+        try:
+            text += next(gen)
+        except StopIteration as end:
+            return text, end.value
+
+
+# -- which model -------------------------------------------------------------------
+
+
+def test_a_key_is_enough_to_choose_a_provider(monkeypatch):
+    assert llm.chosen() is None and llm.targets() == []
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    assert llm.chosen() == "openrouter"
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    assert llm.chosen() == "nvidia"
+    monkeypatch.setenv("ULTRON_PROVIDER", "OpenRouter")
+    assert llm.chosen() == "openrouter"
+    assert [t.provider for t in llm.targets()] == ["openrouter"] * 2 + ["nvidia"] * 2
+
+
+def test_a_paid_provider_never_steps_in_by_itself(monkeypatch):
+    for key in ("NVIDIA_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.setenv(key, "k")
+    assert {t.provider for t in llm.targets()} == {"nvidia"}
+    monkeypatch.setenv("ULTRON_PROVIDER", "openai")
+    assert [t.provider for t in llm.targets()] == ["openai", "nvidia", "nvidia"]
+
+
+def test_the_wanted_model_goes_first_and_only_on_its_provider(monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    monkeypatch.setenv("ULTRON_BRAIN_MODEL", "nvidia/qwen/qwen4-35b-a3b")
+    got = [(t.provider, t.model) for t in llm.targets()]
+    assert got[:2] == [("nvidia", "qwen/qwen4-35b-a3b"), ("nvidia", NVIDIA)]
+    assert len(got) == 4 and all("qwen" not in m for p, m in got if p == "openrouter")
+    assert llm.targets("a/b")[0].model == "a/b"
+
+
+def test_a_server_of_ones_own(monkeypatch):
+    monkeypatch.setenv("ULTRON_PROVIDER", "custom")
+    assert llm.targets() == []
+    monkeypatch.setenv("ULTRON_API_BASE", "http://10.0.0.2:9000/v1/")
+    monkeypatch.setenv("ULTRON_BRAIN_MODEL", "mio")
+    (t,) = llm.targets()
+    assert t.url == "http://10.0.0.2:9000/v1/chat/completions" and t.model == "mio"
+
+
+def test_the_local_model_runs_only_without_a_key_or_on_request(monkeypatch):
+    assert llm.local_on() is True
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    assert llm.local_on() is False
+    monkeypatch.setenv("ULTRON_LOCAL", "on")
+    assert llm.local_on() is True
+    monkeypatch.delenv("NVIDIA_API_KEY")
+    monkeypatch.setenv("ULTRON_LOCAL", "off")
+    assert llm.local_on() is False
+
+
+# -- answers -----------------------------------------------------------------------
+
+
+def test_streams_the_answer_without_thinking(cloud):
+    text, msg = run(llm.stream(HI))
+    assert text == msg["content"] == "Ciao Federico." and msg["tool_calls"] is None
+    (asked,) = cloud.asked
+    assert asked["path"] == "/v1/chat/completions" and asked["model"] == NVIDIA
+    assert asked["auth"] == "Bearer nv-secret" and asked["stream"] is True
+    assert asked["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "tools" not in asked and asked["max_tokens"] == 700
+    assert llm.LAST["model"] == NVIDIA
+
+
+def test_a_hard_task_may_think(cloud):
+    run(llm.stream(HI, effort="low"))
+    assert cloud.asked[0]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert cloud.asked[0]["max_tokens"] >= 2000  # thinking counts too
+
+
+def test_openrouter_has_its_own_switch(cloud, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    monkeypatch.setenv("ULTRON_PROVIDER", "openrouter")
+    run(llm.stream(HI))
+    assert cloud.asked[0]["reasoning"] == {"enabled": False}
+    assert "chat_template_kwargs" not in cloud.asked[0]
+
+
+@pytest.mark.parametrize("code", [400, 422])
+def test_a_model_without_the_switch_is_asked_again(cloud, code):
+    cloud.replies["integrate.api.nvidia.com"] = [code, says("Va bene.")]
+    assert llm.chat(HI) == "Va bene."
+    assert cloud.models == [NVIDIA, NVIDIA]
+    assert "chat_template_kwargs" not in cloud.asked[1]
+
+
+def test_gathers_tool_calls_sent_in_pieces(cloud):
+    def piece(index, **fn):
+        call = {"index": index, "function": fn}
+        return {"choices": [{"delta": {"tool_calls": [call]}}]}
+
+    cloud.replies["integrate.api.nvidia.com"] = [
+        sse(
+            piece(0, name="open_app", arguments='{"na'),
+            piece(0, arguments='me": "chrome"}'),
+            piece(1, name="lock_pc", arguments="{}"),
+            {"choices": []},  # the usage chunk some providers end with
+        )
+    ]
+    tools = [{"type": "function", "function": {"name": "open_app"}}]
+    text, msg = run(llm.stream(HI, tools))
+    assert text == "" and cloud.asked[0]["tools"] == tools
+    assert [c["function"] for c in msg["tool_calls"]] == [
+        {"name": "open_app", "arguments": '{"name": "chrome"}'},
+        {"name": "lock_pc", "arguments": "{}"},
+    ]
+
+
+def test_the_real_name_never_leaves(cloud, monkeypatch):
+    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
+    llm.chat([{"role": "user", "content": "Sono Federico"}])
+    assert "Federico" not in json.dumps(cloud.asked)
+
+
+# -- when one can't ----------------------------------------------------------------
+
+
+def test_the_backup_model_steps_in_and_the_first_rests(cloud):
+    cloud.replies[NVIDIA] = [503]
+    assert llm.chat(HI) == "Ciao Federico."
+    assert llm.chat(HI) == "Ciao Federico."
+    assert cloud.models == [NVIDIA, *["qwen/qwen4-35b-a3b"] * 2]
+
+
+@pytest.mark.parametrize("code", [402, 429])
+def test_at_the_limit_the_other_provider_answers(cloud, told, monkeypatch, code):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    cloud.replies["integrate.api.nvidia.com"] = [code]
+    assert llm.chat(HI) == "Da OpenRouter."
+    # the limit is the whole provider's: its other model isn't even tried
+    assert [a["host"] for a in cloud.asked] == [
+        "integrate.api.nvidia.com",
+        "openrouter.ai",
+    ]
+    ((kind, text, opts),) = told
+    assert kind == "brain" and opts["key"].startswith("brain:")
+    assert text == "☁️ Limite di NVIDIA raggiunto: ora uso OpenRouter."
+
+
+def test_a_limit_inside_the_stream_counts_too(cloud, told, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    monkeypatch.setenv("ULTRON_PROVIDER", "openrouter")
+    cloud.replies["openrouter.ai"] = [
+        sse({"error": {"code": 429, "message": "Rate limit"}}, done=False)
+    ]
+    assert llm.chat(HI) == "Ciao Federico."
+    assert told[0][1] == "☁️ Limite di OpenRouter raggiunto: ora uso NVIDIA."
+
+
+def test_a_closed_connection_is_opened_again(cloud):
+    cloud.replies[NVIDIA] = [httpx.RemoteProtocolError("closed"), says("Eccomi.")]
+    assert llm.chat(HI) == "Eccomi."
+    assert cloud.models == [NVIDIA, NVIDIA] and llm._DOWN == {}
+
+
+def test_a_broken_answer_is_not_started_again(cloud):
+    cut = sse({"choices": [{"delta": {"content": "Metà"}}]}, done=False)
+    cloud.replies[NVIDIA] = [cut + "data: {not json}\n\n"]
+    gen = llm.stream(HI)
+    assert next(gen) == "Metà"
+    with pytest.raises(ValueError):
+        next(gen)
+    assert len(cloud.asked) == 1
+
+
+@pytest.mark.parametrize(
+    "reply, says_",
+    [
+        (429, "Ho finito le richieste gratuite di NVIDIA"),
+        (401, "NVIDIA dice che la chiave non è valida"),
+        (500, "NVIDIA non risponde"),
+        (httpx.ConnectError("no route"), "Non riesco a collegarmi a internet"),
+    ],
+)
+def test_when_nobody_answers_the_reason_is_told(cloud, told, reply, says_):
+    cloud.replies["integrate.api.nvidia.com"] = [reply]
+    with pytest.raises(llm.NoAnswer, match=says_) as why:
+        llm.chat(HI)
+    assert "nv-secret" not in str(why.value)
+
+
+def test_everything_down_is_tried_again_rather_than_giving_up(cloud, told):
+    cloud.replies["integrate.api.nvidia.com"] = [429, says("Sono tornato.")]
+    with pytest.raises(llm.NoAnswer):
+        llm.chat(HI)
+    assert llm.chat(HI) == "Sono tornato."
+
+
+def test_a_failing_notice_never_breaks_the_answer(cloud, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    monkeypatch.setattr(notify, "background", lambda *a, **k: 1 / 0)
+    cloud.replies["integrate.api.nvidia.com"] = [429]
+    assert llm.chat(HI) == "Da OpenRouter."
+
+
+def test_errors_are_logged_without_key_or_address(cloud, told, caplog):
+    cloud.replies["integrate.api.nvidia.com"] = [500]
+    with pytest.raises(llm.NoAnswer):
+        llm.chat(HI)
+    assert "500" in caplog.text
+    assert "nv-secret" not in caplog.text and "https://" not in caplog.text
+
+
+# -- the local model ---------------------------------------------------------------
+
+
+@pytest.fixture
+def ollama(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    asked: list[dict] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(json.loads(request.content))
+        words = [{"message": {"content": w}} for w in ("Sono", " locale.")]
+        text = "\n".join(json.dumps(x) for x in [*words, {"done": True}])
+        return httpx.Response(200, text=text)
+
+    http = httpx.Client(transport=httpx.MockTransport(answer))
+    monkeypatch.setattr(llm.httpx, "stream", http.stream)
+    return asked
+
+
+def test_without_any_key_the_local_model_answers(ollama):
+    messages = [*HI, {"role": "tool", "content": "x"}]
+    assert llm.chat(messages) == "Sono locale."
+    assert ollama[0]["model"] == llm.LOCAL_MODEL and ollama[0]["think"] is False
+    assert [m["role"] for m in ollama[0]["messages"]] == ["user"]
+
+
+def test_with_a_key_the_local_model_never_starts(cloud, told, ollama):
+    cloud.replies["integrate.api.nvidia.com"] = [500]
+    with pytest.raises(llm.NoAnswer):
+        llm.chat(HI)
+    assert ollama == []
+
+
+def test_on_request_it_is_the_last_resort(cloud, told, ollama, monkeypatch):
+    monkeypatch.setenv("ULTRON_LOCAL", "on")
+    cloud.replies["integrate.api.nvidia.com"] = [429]
+    assert llm.chat(HI) == "Sono locale."
+    assert told[0][1].endswith("uso il modello locale.")
+
+
+def test_no_key_and_no_local_model_says_what_to_do(monkeypatch):
+    monkeypatch.setenv("ULTRON_LOCAL", "off")
+    monkeypatch.setenv("ULTRON_LANGUAGE", "it")
+    with pytest.raises(llm.NoAnswer, match="NVIDIA_API_KEY"):
+        llm.chat(HI)
+
+
+def test_persona_hides_the_model():
+    said = "I am a large language model called Nemotron, trained by NVIDIA."
+    assert llm.persona(said) == "I am Ultron, created by my creator."
