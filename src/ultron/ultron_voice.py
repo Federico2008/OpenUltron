@@ -1,7 +1,8 @@
 """Ultron's voice: a deep Edge neural voice plus a metallic, layered effect.
 
 Used by the desktop app, the HUD (/v1/ultron/speak) and Telegram voice notes.
-ponytail: plain numpy/scipy filters (comb + doubling + ring mod), no DSP library.
+ponytail: plain numpy filters (comb + doubling + ring mod), no DSP library: scipy was
+~65 MB in both the app and the server for two short formulas.
 Tune with ULTRON_VOICE / ULTRON_PITCH / ULTRON_FX (0 = clean, 1 = default, 2 = heavy).
 """
 
@@ -50,24 +51,44 @@ def is_hindi(text: str) -> bool:
     return hits >= 2 and hits >= 0.25 * len(words)
 
 
+def _comb(x: np.ndarray, d: int, feedback: float) -> np.ndarray:
+    """y[n] = x[n] + feedback * y[n - d], a block of d samples at a time."""
+    y = x.astype(np.float64)
+    for i in range(d, len(y), d):
+        y[i : i + d] += feedback * y[i - d : i][: len(y) - i]
+    return y
+
+
+def _lowpass(x: np.ndarray, cutoff: float, sr: int) -> np.ndarray:
+    """2nd-order Butterworth low-pass (scipy's butter(2, ...) + lfilter)."""
+    w = np.tan(np.pi * cutoff / sr)
+    norm = 1 + np.sqrt(2) * w + w * w
+    b = float(w * w / norm)
+    a1, a2 = float(2 * (w * w - 1) / norm), float((1 - np.sqrt(2) * w + w * w) / norm)
+    padded = np.concatenate([np.zeros(2), x.astype(np.float64)])
+    fed = (b * (padded[2:] + 2 * padded[1:-1] + padded[:-2])).tolist()
+    y1 = y2 = 0.0
+    for i, v in enumerate(
+        fed
+    ):  # recursive, so a plain loop: a few ms per second of voice
+        y1, y2 = v - a1 * y1 - a2 * y2, y1
+        fed[i] = y1
+    return np.array(fed)
+
+
 def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
     """Metallic resonance + a second, slightly late voice + a faint digital buzz."""
-    from scipy.signal import butter, lfilter
-
     k = float(os.environ.get("ULTRON_FX", "1")) if amount is None else amount
     x = audio.mean(axis=1) if audio.ndim > 1 else audio
     x = x.astype(np.float32)
     if k <= 0:
         return x
     d = int(sr * 0.0085)  # ~118 Hz comb = hollow metal-mask ring
-    a = np.zeros(d + 1)
-    a[0], a[d] = 1.0, -0.5
-    comb = lfilter([1.0], a, x)
+    comb = _comb(x, d, 0.5)
     late = np.concatenate([np.zeros(int(sr * 0.021), np.float32), x])[
         : len(x)
     ]  # layered "many voices"
-    b, a2 = butter(2, 260 / (sr / 2))
-    low = lfilter(b, a2, x)
+    low = _lowpass(x, 260, sr)
     t = np.arange(len(x)) / sr
     ring = x * np.sin(2 * np.pi * 46 * t)
     y = x + k * (0.32 * comb + 0.28 * late + 0.55 * low + 0.12 * ring)
@@ -76,15 +97,10 @@ def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
 
 
 def warm() -> None:
-    """Import the voice libraries in the background so the first reply isn't late.
-
-    scipy.signal alone took ~40 s to import on a busy PC, and the HUD waited on
-    it before speaking the first sentence after every server start.
-    """
+    """Import the voice libraries in the background so the first reply isn't late."""
 
     def load() -> None:
         import edge_tts  # noqa: F401
-        import scipy.signal  # noqa: F401
         import soundfile  # noqa: F401
 
     threading.Thread(target=load, name="ultron-voice-warm", daemon=True).start()

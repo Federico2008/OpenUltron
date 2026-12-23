@@ -209,7 +209,8 @@ class WhatsAppBaileysChannel(BaseChannel):
         try:
             self._stop_event.clear()
             self._process = subprocess.Popen(
-                ["node", str(bridge_js), "--auth-dir", auth],
+                # A small nursery: ~20 MB less, and the bridge is idle nearly always.
+                ["node", "--max-semi-space-size=1", str(bridge_js), "--auth-dir", auth],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,  # never fill a pipe nobody drains

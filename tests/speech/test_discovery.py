@@ -18,7 +18,7 @@ def test_get_speech_backend_explicit():
             (),
             {
                 "backend_id": "faster-whisper",
-                "health": lambda self: True,
+                "available": lambda self: True,
             },
         )()
         mock_create.return_value = mock_backend
@@ -55,9 +55,9 @@ def test_auto_discovery_skips_unhealthy_backend() -> None:
     config = UltronConfig()
     config.speech.backend = "auto"
     unhealthy = MagicMock(backend_id="faster-whisper")
-    unhealthy.health.return_value = False
+    unhealthy.available.return_value = False
     healthy = MagicMock(backend_id="openai")
-    healthy.health.return_value = True
+    healthy.available.return_value = True
 
     with patch(
         "ultron.speech._discovery._create_backend",
@@ -78,9 +78,9 @@ def test_auto_discovery_continues_when_health_check_raises() -> None:
     config = UltronConfig()
     config.speech.backend = "auto"
     broken = MagicMock(backend_id="faster-whisper")
-    broken.health.side_effect = RuntimeError("model cannot load")
+    broken.available.side_effect = RuntimeError("model cannot load")
     healthy = MagicMock(backend_id="openai")
-    healthy.health.return_value = True
+    healthy.available.return_value = True
 
     with patch(
         "ultron.speech._discovery._create_backend",
@@ -95,7 +95,7 @@ def test_explicit_unhealthy_backend_is_unavailable() -> None:
     config = UltronConfig()
     config.speech.backend = "faster-whisper"
     backend = MagicMock()
-    backend.health.return_value = False
+    backend.available.return_value = False
 
     with patch(
         "ultron.speech._discovery._create_backend",

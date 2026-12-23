@@ -26,7 +26,7 @@ LOG = Path.home() / ".openjarvis" / "startup.log"
 SERVER_PORTS = range(8000, 8010)
 HUD_PORTS = range(5173, 5183)
 SERVER_TIMEOUT = 90  # seconds
-HUD_TIMEOUT = 60  # seconds: Vite is normally up in a few seconds
+HUD_TIMEOUT = 180  # seconds: normally a few, but after an update it is built first
 CLOSE_AFTER_MS = 2000
 
 

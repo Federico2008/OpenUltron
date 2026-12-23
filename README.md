@@ -272,6 +272,8 @@ OMNIROUTE_LOCAL_FALLBACK=qwen3.5:2b
 # ULTRON_STT_IDLE_MIN is minutes before the speech model leaves (0 = never).
 ULTRON_VISION_KEEP=5m
 ULTRON_STT_IDLE_MIN=5
+# Only while editing the HUD's code: live reload through Vite (~500 MB more).
+# ULTRON_HUD_DEV=1
 
 # Optional: talk to the orb in another language (example: Brazilian Portuguese)
 ULTRON_STT_LANGUAGE=pt
@@ -297,7 +299,7 @@ default_model = "ultron-free"
 .venv\Scripts\pythonw.exe -m ultron.ultron_desktop --open
 ```
 
-or double-click **`Start Ultron.cmd`**. This starts OmniRoute and the Ultron server hidden, shows the tray icon and floating orb, and opens the HUD. Right-click the orb or tray icon for options (mute mic, private offline voice, quit).
+or double-click **`Start Ultron.cmd`**. This starts OmniRoute and the Ultron server hidden, shows the tray icon and floating orb, and opens the HUD. The first start after an update takes a little longer: the HUD is built once, then Ultron's server serves it. You can close the HUD window to free more memory; the orb keeps listening. Right-click the orb or tray icon for options (mute mic, private offline voice, quit).
 
 **Any OS (server + HUD in the browser):**
 
@@ -353,7 +355,7 @@ ULTRON_CREATOR=Federico
 | Symptom | Fix |
 |---|---|
 | Orb doesn't react to "Ultron" | A HUD tab is listening (see the note above), or the wrong mic is picked. Check `~/.openjarvis/desktop.log` for `Listening on …` and `Wake check:` lines. |
-| "Network error" opening the HUD | Vite listens on `localhost` (IPv6 on some PCs). Use `http://localhost:5173`, not `127.0.0.1`. |
+| "Network error" opening the HUD | Use `http://localhost:5173`, not `127.0.0.1`. If it still fails, see `~/.openjarvis/desktop.log` and `desktop-services.log`. |
 | Empty replies from Nemotron | Leave `OMNIROUTE_REASONING` unset (default `none`). Reasoning mode spends the whole reply on hidden thinking. |
 | Provider keys "expired" after restart | Set a fixed `STORAGE_ENCRYPTION_KEY` in `~/.omniroute/.env` and re-enter the keys once. |
 | Slow first local reply | Normal: the model loads into memory once (10–20 s), then stays warm. |

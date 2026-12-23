@@ -142,6 +142,9 @@ _KEYS = {
 }
 
 
+IDLE_S = 120  # how often an unused browser is checked for having been closed
+
+
 class _Worker:
     """Owns Playwright + the persistent Edge context on one thread."""
 
@@ -206,9 +209,29 @@ class _Worker:
             active = self._active = pages[-1] if pages else self._ctx.new_page()
         return active
 
+    def _release_if_closed(self) -> None:
+        """Stop Playwright's own Node process (~100 MB) once the user closed the browser."""
+        try:
+            self._ctx.cookies("http://localhost")  # any round trip: fails when closed
+            return
+        except Exception:
+            pass
+        try:
+            self._pw.stop()
+        except Exception:
+            pass
+        del self._pw
+        self._ctx = self._active = None
+
     def _loop(self) -> None:
         while True:
-            fn, done = self._jobs.get()
+            try:
+                fn, done = self._jobs.get(
+                    timeout=IDLE_S if hasattr(self, "_pw") else None
+                )
+            except queue.Empty:
+                self._release_if_closed()
+                continue
             try:
                 done.put((True, fn(self)))
             except Exception as exc:  # report back, keep the worker alive

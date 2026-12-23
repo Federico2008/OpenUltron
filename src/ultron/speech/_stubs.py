@@ -47,6 +47,10 @@ class SpeechBackend(ABC):
     def health(self) -> bool:
         """Check if the backend is ready."""
 
+    def available(self) -> bool:
+        """Like health(), without loading a model just to answer."""
+        return self.health()
+
     @abstractmethod
     def supported_formats(self) -> List[str]:
         """Return list of supported audio formats."""

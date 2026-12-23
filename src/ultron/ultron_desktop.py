@@ -18,6 +18,16 @@ Privacy by design:
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and not {"--child", "--check"} & set(sys.argv):
+    # The process that only watches over the app stops here, before the heavy imports.
+    from ultron import desktop_watchdog
+
+    desktop_watchdog.setup_logging()
+    desktop_watchdog.watchdog()
+    sys.exit()
+
 import collections
 import ctypes
 import json
@@ -27,7 +37,6 @@ import queue
 import re
 import socket
 import subprocess
-import sys
 import threading
 import time
 import webbrowser
@@ -37,7 +46,14 @@ from urllib.parse import urlparse
 import httpx
 import numpy as np
 
-from ultron import lang, stt_fast, voice_id
+from ultron import (
+    desktop_hud,
+    desktop_watchdog,
+    lang,
+    light_whisper,
+    stt_fast,
+    voice_id,
+)
 from ultron.core.paths import get_config_dir
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -123,12 +139,12 @@ def load_env() -> None:
         log.warning("No key file at %s", KEYS)
 
 
-def _port_open(port: int) -> bool:
+def _port_open(port: int, timeout: float = 0.5) -> bool:
     # "localhost" resolves to both ::1 and 127.0.0.1, so this sees a server
     # bound to either family. Vite (the HUD) binds IPv6 localhost only, so a
     # 127.0.0.1-only check would wrongly report it down and open a dead URL.
     try:
-        socket.create_connection(("localhost", port), 0.5).close()
+        socket.create_connection(("localhost", port), timeout).close()
         return True
     except OSError:
         return False
@@ -185,6 +201,55 @@ def _stt_language() -> str:
     return os.environ.get("ULTRON_STT_LANGUAGE", "").strip().lower() or "en"
 
 
+def _start_dev_hud(port: int, out) -> None:  # noqa: ANN001
+    """The HUD through Vite's development server: ~500 MB, so only as a fallback."""
+    if _is_hud(HUD_PORT):
+        return
+    log.info("Starting Ultron HUD (development server)")
+    _CHILDREN.append(
+        subprocess.Popen(
+            [
+                str(ROOT / ".venv" / "Scripts" / "python.exe"),
+                "-m",
+                "ultron.cli",
+                "gui",
+                "--no-browser",
+                "--no-server",
+                "--api-port",
+                str(port),
+                "--frontend-port",
+                str(HUD_PORT),
+            ],
+            cwd=ROOT,
+            stdout=out,
+            stderr=out,
+            creationflags=NOWIN,
+        )
+    )
+
+
+def _start_hud(port: int, out) -> None:  # noqa: ANN001
+    """Build the HUD if its sources changed, then have the server open its port."""
+    if desktop_hud.build(out):
+        for _ in range(180):  # the server may still be starting
+            if _is_hud(HUD_PORT):
+                return
+            try:
+                r = httpx.post(
+                    f"http://127.0.0.1:{port}/v1/ultron/hud",
+                    params={"port": HUD_PORT},
+                    timeout=5,
+                )
+                if r.is_success:
+                    log.info("HUD ready on port %d", HUD_PORT)
+                    return
+                log.warning("The server refused the HUD: %d", r.status_code)
+                break
+            except httpx.HTTPError:
+                time.sleep(1)
+    _start_dev_hud(port, out)
+
+
 def ensure_services() -> None:
     """Start OmniRoute and the Ultron server (hidden) unless already running."""
     global API, HUD, HUD_PORT
@@ -212,8 +277,7 @@ def ensure_services() -> None:
             HUD_PORT,
         )
     # The server runs straight from Ultron's own Python: `ultron gui` would start it
-    # through `uv`, which isn't installed everywhere ("uv is required"), so the HUD
-    # alone goes through `ultron gui --no-server`.
+    # through `uv`, which isn't installed everywhere ("uv is required").
     if not _port_open(port):
         log.info("Starting Ultron server")
         _CHILDREN.append(
@@ -226,28 +290,12 @@ def ensure_services() -> None:
                 creationflags=NOWIN,
             )
         )
-    if not _is_hud(HUD_PORT):
-        log.info("Starting Ultron HUD")
-        _CHILDREN.append(
-            subprocess.Popen(
-                [
-                    str(ROOT / ".venv" / "Scripts" / "python.exe"),
-                    "-m",
-                    "ultron.cli",
-                    "gui",
-                    "--no-browser",
-                    "--no-server",
-                    "--api-port",
-                    str(port),
-                    "--frontend-port",
-                    str(HUD_PORT),
-                ],
-                cwd=ROOT,
-                stdout=out,
-                stderr=out,
-                creationflags=NOWIN,
-            )
-        )
+    if os.environ.get("ULTRON_HUD_DEV") == "1":  # live reload while editing the HUD
+        _start_dev_hud(port, out)
+    else:
+        threading.Thread(
+            target=_start_hud, args=(port, out), daemon=True, name="ultron-hud"
+        ).start()
     for _ in range(180):
         if (not _uses_local_omniroute() or _port_open(20128)) and _port_open(port):
             return
@@ -367,7 +415,7 @@ class Mouth:
         self._sapi = None
         from ultron import ultron_voice
 
-        ultron_voice.warm()  # so the first reply isn't held up by scipy's import
+        ultron_voice.warm()  # so the first reply isn't held up by the imports
         threading.Thread(target=self._synth, daemon=True, name="ultron-voice").start()
         threading.Thread(target=self._loop, daemon=True, name="ultron-mouth").start()
 
@@ -573,7 +621,7 @@ class Ears:
         self.restart = threading.Event()
 
     def _models(self):
-        from faster_whisper import WhisperModel
+        WhisperModel = light_whisper.load().WhisperModel
 
         # No ready-made offline "Ultron" detector exists, so a tiny Whisper model checks the
         # first moment of every burst of speech (~0.3 s on an idle CPU), then base.en hears the rest.
@@ -612,7 +660,9 @@ class Ears:
         import sounddevice as sd
 
         wake, stt = self._models()
-        stt = stt_fast.IdleModel(stt)  # the big one; the wake model always listens
+        # Both leave memory when nobody has spoken for a while. Silence never reaches a
+        # model: the loop below only wakes them up for a loud enough sound.
+        wake, stt = stt_fast.IdleModel(wake), stt_fast.IdleModel(stt)
         log.info("Ears ready")
         voice_id.ensure_model()  # first start: fetch it now, for the voice setup
         while True:
@@ -673,6 +723,7 @@ class Ears:
                 self._hear(stream, stt, [*pre, chunk], noise, wake_word=False)
                 pre.clear()
             elif loud:
+                wake.preload()  # back in ~0.15 s, while the burst is still recording
                 frames, quiet, peak = [chunk], 0, level
                 # Up to 1.6 s, or until 0.48 s of silence. Staying in needs a lower bar than
                 # getting in: a quiet laptop mic dips below the trigger level mid-word.
@@ -857,10 +908,11 @@ def open_hud() -> None:
         # Wait for Ultron's own HUD. Another app (e.g. a different vite site) may hold
         # the default port, so check the page itself, not just that the port is open.
         url = HUD
-        for _ in range(120):
+        for _ in range(240):  # after an update the HUD is built first
             env = os.environ.get("ULTRON_HUD_PORT", "")
             ports = [int(env)] if env.isdigit() else range(5173, 5183)
-            port = next((p for p in ports if _is_hud(p)), None)
+            # A closed port costs seconds on Windows if asked over HTTP: knock first.
+            port = next((p for p in ports if _port_open(p, 0.25) and _is_hud(p)), None)
             if port:
                 url = (
                     f"http://localhost:{port}/ultron?app=1"  # app=1: the page can float
@@ -1349,40 +1401,9 @@ class UltronApp:
         Widget(self).run()
 
 
-def watchdog() -> None:
-    """Run the app in a child process and start it again if it crashes.
-
-    The audio and tray libraries are native code; a crash there (Windows heap corruption)
-    can't be caught in Python. Quit from the tray exits with 0 and ends this too.
-    """
-    args = [a for a in sys.argv[1:] if a != "--child"]
-    crashes: list[float] = []
-    while True:
-        rc = subprocess.call(
-            [sys.executable, "-m", "ultron.ultron_desktop", "--child", *args]
-        )
-        if rc == 0:
-            return
-        now = time.time()
-        crashes = [t for t in crashes if now - t < 300] + [now]
-        log.error("Ultron desktop exited with code %#x; restarting", rc & 0xFFFFFFFF)
-        if len(crashes) > 5:  # crashing over and over: stop instead of looping forever
-            log.error("Ultron desktop keeps crashing; giving up")
-            return
-        time.sleep(3)
-
-
 def main() -> None:
-    HOME_DIR.mkdir(exist_ok=True)
-    logging.basicConfig(
-        filename=HOME_DIR / "desktop.log",
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    desktop_watchdog.setup_logging()
     logging.getLogger("httpx").setLevel(logging.WARNING)  # no line per 4-second poll
-    if "--child" not in sys.argv:
-        watchdog()
-        return
     # One copy only (a second one would answer every question twice).
     ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\UltronDesktop")
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS

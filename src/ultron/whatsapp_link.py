@@ -521,12 +521,10 @@ def _get_model() -> Any:
     global _model
     with _model_lock:
         if _model is None:
-            from faster_whisper import WhisperModel
-
-            from ultron import stt_fast
+            from ultron import light_whisper, stt_fast
 
             _model = stt_fast.IdleModel(
-                WhisperModel(
+                light_whisper.load().WhisperModel(
                     stt_fast.stt_config().stt_model, device="cpu", compute_type="int8"
                 )
             )

@@ -32,6 +32,9 @@ export default defineConfig({
     react(),
     tailwindcss(),
     VitePWA({
+      // The desktop app rebuilds the page after every update: a service worker would keep
+      // showing the previous one.
+      disable: process.env.ULTRON_DESKTOP_HUD === '1',
       registerType: 'autoUpdate',
       manifest: {
         name: 'Ultron',

@@ -14,15 +14,8 @@ from __future__ import annotations
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import torch  # noqa: F401
-except ImportError as exc:
-    raise ImportError(
-        "PyTorch is required for the ColBERT memory backend. "
-        "Install it with:\n\n"
-        "    pip install torch\n"
-    ) from exc
-
+# colbert-ai before torch: with only torch installed (Kokoro's voice brings it), the
+# server used to load all of PyTorch, ~220 MB, just to find out colbert was missing.
 try:
     from colbert.modeling.checkpoint import Checkpoint  # noqa: F401
 except ImportError as exc:
@@ -30,6 +23,15 @@ except ImportError as exc:
         "The 'colbert-ai' package is required for the ColBERT "
         "memory backend. Install it with:\n\n"
         "    pip install colbert-ai\n"
+    ) from exc
+
+try:
+    import torch  # noqa: F401
+except ImportError as exc:
+    raise ImportError(
+        "PyTorch is required for the ColBERT memory backend. "
+        "Install it with:\n\n"
+        "    pip install torch\n"
     ) from exc
 
 from ultron.core.events import EventType, get_event_bus

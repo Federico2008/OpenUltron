@@ -68,7 +68,7 @@ def get_speech_backend(config: "UltronConfig") -> Optional["SpeechBackend"]:
         if backend is None:
             return None
         try:
-            return backend if backend.health() else None
+            return backend if backend.available() else None
         except Exception:
             return None
 
@@ -78,7 +78,7 @@ def get_speech_backend(config: "UltronConfig") -> Optional["SpeechBackend"]:
         if backend is None:
             continue
         try:
-            if backend.health():
+            if backend.available():
                 return backend
         except Exception:
             continue

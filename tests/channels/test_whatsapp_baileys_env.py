@@ -70,7 +70,7 @@ def test_utf8_survives_a_non_utf8_default_encoding(tmp_path, monkeypatch):
 
     def popen(cmd, **kw):  # like Windows: without an encoding, text is cp1252
         kw.setdefault("encoding", "cp1252")
-        return real([sys.executable, *cmd[1:]], **kw)
+        return real([sys.executable, *cmd[2:]], **kw)  # without Node's own flag
 
     monkeypatch.setattr("ultron.channels.whatsapp_baileys.subprocess.Popen", popen)
     got: queue.Queue[dict] = queue.Queue()

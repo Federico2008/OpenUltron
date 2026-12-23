@@ -2195,6 +2195,62 @@ def _check(request: Request, json_body: bool = False) -> None:
         raise HTTPException(status_code=415, detail="JSON required")
 
 
+@ultron_router.post("/v1/ultron/hud")
+async def ultron_hud(request: Request, port: int) -> dict[str, Any]:
+    """Serve the built HUD on its own port, from this process (see desktop_hud)."""
+    _check(request)
+    from ultron import desktop_hud
+
+    if f"http://localhost:{port}" not in _ALLOWED_ORIGINS:
+        raise HTTPException(status_code=400, detail="Not a HUD port")
+    if desktop_hud.current() is None:
+        raise HTTPException(status_code=409, detail="The HUD is not built")
+    try:
+        await desktop_hud.serve(request.app, port)
+    except OSError:
+        raise HTTPException(status_code=409, detail="Port in use") from None
+    return {"port": port}
+
+
+@ultron_router.post("/omni/v1/chat/completions")
+async def omni_chat(request: Request) -> Response:
+    """The HUD's plain chat fallback, passed on to OmniRoute as Vite's proxy did."""
+    _check(request, json_body=True)
+    body = await request.body()
+    key = os.environ.get("OMNIROUTE_API_KEY", "").strip()
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    client = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=2), trust_env=False)
+    try:
+        upstream = await client.send(
+            client.build_request(
+                "POST",
+                f"{OMNIROUTE}/v1/chat/completions",
+                content=body,
+                headers=headers,
+            ),
+            stream=True,
+        )
+    except httpx.HTTPError:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail="OmniRoute unreachable") from None
+
+    async def relay():  # noqa: ANN202
+        try:
+            async for chunk in upstream.aiter_bytes():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        relay(),
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type"),
+    )
+
+
 @ultron_router.get("/v1/ultron/apps")
 def ultron_apps(request: Request, day: str = "today") -> dict[str, Any]:
     _check(request)
@@ -2416,10 +2472,9 @@ async def ultron_voice_learn(request: Request) -> dict[str, Any]:
     import asyncio
     import io
 
-    from faster_whisper.audio import decode_audio
+    from ultron import light_whisper, voice_id
 
-    from ultron import voice_id
-
+    decode_audio = light_whisper.load().decode_audio
     form = await request.form()
     files = [f for f in form.values() if hasattr(f, "read")][:5]
     clips = []

@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+**Much less memory.** Ultron's processes hold a fraction of what they did when nobody
+is talking to it.
+
+- The HUD no longer runs through Vite's development server. The desktop app builds it
+  once, again only when its sources change, and Ultron's server serves it on the same
+  address (`src/ultron/desktop_hud.py`). `ULTRON_HUD_DEV=1` brings Vite back.
+- The server and the desktop app no longer load PyTorch, scipy or the OpenAI SDK just
+  by starting; speech-to-text in the server loads when it is first used.
+- The wake-word model leaves memory after `ULTRON_STT_IDLE_MIN` quiet minutes, like the
+  main speech model, and comes back with the next loud enough sound.
+- The process that restarts Ultron after a crash, the WhatsApp bridge and the browser
+  helper are smaller, or stop when they are not needed.
+
 ### Added
 
 **Vision mode.** Press **Vision mode** (under the core or the eye in the top bar) or

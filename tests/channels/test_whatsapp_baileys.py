@@ -122,7 +122,7 @@ class TestConnectDisconnect:
             mock_popen.assert_called_once()
             call_args = mock_popen.call_args
             assert "node" in call_args[0][0][0]
-            assert str(bridge_js) in call_args[0][0][1]
+            assert str(bridge_js) in call_args[0][0]
 
         # Cleanup.
         ch._stop_event.set()

@@ -19,7 +19,7 @@ from ultron.speech._stubs import TranscriptionResult  # noqa: E402
 def mock_speech_backend():
     backend = MagicMock()
     backend.backend_id = "mock"
-    backend.health.return_value = True
+    backend.available.return_value = True
     backend.transcribe.return_value = TranscriptionResult(
         text="Hello world",
         language="en",
@@ -126,7 +126,7 @@ def test_health_endpoint(client):
 
 
 def test_health_endpoint_includes_unavailable_reason(client, mock_speech_backend):
-    mock_speech_backend.health.return_value = False
+    mock_speech_backend.available.return_value = False
     mock_speech_backend.last_error.return_value = (
         "Install with: uv sync --extra desktop"
     )

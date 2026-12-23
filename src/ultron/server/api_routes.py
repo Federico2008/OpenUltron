@@ -1055,8 +1055,9 @@ async def transcribe_speech(request: Request):
     from ultron import voice_id
 
     if voice_id.active():  # learned the owner's voice: ignore anyone else
-        from faster_whisper.audio import decode_audio
+        from ultron import light_whisper
 
+        decode_audio = light_whisper.load().decode_audio
         clip = await asyncio.to_thread(decode_audio, io.BytesIO(audio_bytes))
         if not await asyncio.to_thread(voice_id.is_owner, clip):
             return {"text": "", "ignored": "not the owner's voice"}
@@ -1101,7 +1102,7 @@ async def speech_health(request: Request):
             "user_name": lang.user_name(),
         }
     try:
-        available = backend.health()
+        available = backend.available()
         reason = None
     except Exception as exc:
         logger.exception("Speech health check failed")

@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import io
 import os
+from importlib.util import find_spec
 from typing import List, Optional
 
 from ultron.core.registry import SpeechRegistry
 from ultron.speech._stubs import SpeechBackend, TranscriptionResult
 
-try:
-    from openai import OpenAI
-except ImportError:
+if find_spec("openai") is None:
     OpenAI = None  # type: ignore[assignment, misc]
+else:
+
+    def OpenAI(**kwargs):  # noqa: ANN003, ANN201, N802
+        # Imported on first use: the SDK is ~45 MB, and most people never pick this one.
+        from openai import OpenAI as Client
+
+        return Client(**kwargs)
 
 
 @SpeechRegistry.register("openai")
@@ -23,7 +29,7 @@ class OpenAIWhisperBackend(SpeechBackend):
 
     def __init__(self, api_key: Optional[str] = None) -> None:
         self._api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
-        self._client: Optional[OpenAI] = None
+        self._client = None
         if self._api_key and OpenAI is not None:
             self._client = OpenAI(api_key=self._api_key)
 

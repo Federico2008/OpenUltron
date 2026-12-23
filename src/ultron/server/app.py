@@ -487,7 +487,7 @@ def create_app(
     from ultron.server.ultron_brain import ultron_router
 
     app.include_router(ultron_router)
-    ultron_voice.warm()  # first spoken reply otherwise waits on scipy's import
+    ultron_voice.warm()  # first spoken reply otherwise waits on the imports
     app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
     # Before the scheduler: its first pass sends the reminders that came due while
     # the PC was off, and WhatsApp must already be there to take them.

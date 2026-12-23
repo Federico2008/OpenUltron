@@ -5,22 +5,33 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from importlib.util import find_spec
 from typing import List, Optional
 
+from ultron import light_whisper
 from ultron.core.registry import SpeechRegistry
 from ultron.speech._stubs import Segment, SpeechBackend, TranscriptionResult
 
-try:
-    from faster_whisper import WhisperModel
-except ImportError:
+# Imported on first use: ~50 MB the server would hold even if nobody ever talks to it.
+ctranslate2 = None  # type: ignore[assignment]
+if find_spec("faster_whisper") is None:
     WhisperModel = None  # type: ignore[assignment, misc]
+else:
 
-try:
-    import ctranslate2
-except ImportError:
-    ctranslate2 = None  # type: ignore[assignment]
+    def WhisperModel(*args, **kwargs):  # noqa: ANN002, ANN003, ANN201, N802
+        return light_whisper.load().WhisperModel(*args, **kwargs)
+
 
 logger = logging.getLogger(__name__)
+
+
+def _ctranslate2():  # noqa: ANN202
+    try:
+        light_whisper.load()
+        import ctranslate2 as ct2
+    except ImportError:
+        return None
+    return ct2
 
 
 @SpeechRegistry.register("faster-whisper")
@@ -38,16 +49,17 @@ class FasterWhisperBackend(SpeechBackend):
         self._model_size = model_size
         self._device = device
         self._compute_type = compute_type
-        self._model: Optional[WhisperModel] = None
+        self._model = None
         self._last_error: Optional[str] = None
 
     def _resolve_compute_type(self) -> str:
         """Pick a CTranslate2 compute type supported by the configured device."""
-        if ctranslate2 is None:
+        ct2 = ctranslate2 or _ctranslate2()
+        if ct2 is None:
             return self._compute_type
 
         try:
-            supported = set(ctranslate2.get_supported_compute_types(self._device))
+            supported = set(ct2.get_supported_compute_types(self._device))
         except Exception as exc:
             logger.debug(
                 "Could not inspect CTranslate2 compute types for %s: %s",
@@ -77,7 +89,7 @@ class FasterWhisperBackend(SpeechBackend):
         )
         return fallback
 
-    def _ensure_model(self) -> WhisperModel:
+    def _ensure_model(self):  # noqa: ANN202
         """Lazy-load the Whisper model on first use."""
         if self._model is None:
             if WhisperModel is None:
@@ -161,6 +173,12 @@ class FasterWhisperBackend(SpeechBackend):
             confidence=getattr(info, "language_probability", None),
             duration_seconds=getattr(info, "duration", 0.0),
             segments=segments,
+        )
+
+    def available(self) -> bool:
+        """Installed, and nothing has failed yet; the model loads when you speak."""
+        return WhisperModel is not None and (
+            self._model is not None or not self._last_error
         )
 
     def health(self) -> bool:
