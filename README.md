@@ -65,9 +65,9 @@ chiave in una chat.
 
 ### Avvio
 
-Doppio clic su **`Start Ultron.cmd`**. Una finestra controlla che sia tutto a posto, poi
-compaiono la sfera sul desktop e l'icona vicino all'orologio. Clic destro su una delle due
-per le opzioni e per chiudere Ultron.
+Doppio clic su **`Start Ultron.cmd`**. Ultron parte subito: compaiono la sfera sul desktop e
+l'icona vicino all'orologio, mentre una finestra controlla che sia tutto a posto. Clic destro
+su una delle due per le opzioni e per chiudere Ultron.
 
 Il primo avvio dopo un aggiornamento dura qualche secondo in più: la finestra viene
 costruita una volta sola.

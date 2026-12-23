@@ -23,6 +23,25 @@ Resta solo l'assistente, in italiano, e usa molta meno memoria.
 - Quando chiedi che cosa c'è sullo schermo, la foto va al modello nel cloud. Con
   `ULTRON_LOCAL=on` resta sul PC.
 
+### Senza attese
+
+Tempi misurati su Linux, senza contare internet e i modelli.
+
+- **Ascolto.** Dalla fine della tua frase al testo pronto passano in media 1,2 secondi
+  invece di 3,1. La parola "Ultron" viene riconosciuta più spesso.
+- **Risposta.** Ultron comincia a parlare dalla prima frase, mentre il resto arriva ancora.
+  Se un modello non risponde entro 3,5 secondi se ne chiede un altro.
+- **Finestra.** La voce suona mentre arriva, senza buchi tra le frasi. La sfera è identica e
+  manda alla scheda video un ventesimo dei dati.
+- **Avvio.** Ultron parte subito e i controlli girano insieme a lui: tutto pronto in 0,9
+  secondi invece di 2,2, e un internet lento non lo ferma più.
+- **Promemoria** nella finestra: circa 0,3 secondi, prima fino a 4.
+- **Calendario, meteo e risposte** usano la stessa connessione, tenuta aperta. I calendari
+  vengono letti insieme.
+- **WhatsApp.** Il collegamento non scarica più le vecchie chat e non ti fa risultare
+  online. Se lo usi, ripeti i due comandi `npm.cmd` della
+  [guida](docs/user-guide/whatsapp-it.md).
+
 ### Nuovo
 
 - **Che cosa occupa la RAM**: a voce, nella finestra o con
@@ -30,6 +49,11 @@ Resta solo l'assistente, in italiano, e usa molta meno memoria.
 
 ### Corretto
 
+- **Sicurezza:** le conferme prima dei clic pericolosi e i campi con dati segreti venivano
+  riconosciuti solo in inglese. Ora anche in italiano.
+- In modalità pilota la sfera si bloccava e la barra in alto non compariva.
+- La finestra di avvio diceva "Chiave NVIDIA valida" con qualunque chiave.
+- "Che notizie ci sono" non cercava sul web e "cerca gattini su YouTube" non apriva nulla.
 - Con la finestra nascosta e il microfono acceso rispondevano sia la finestra sia la sfera.
 - "Ha" valeva come un sì a una conferma: era una parola hindi.
 - Ultron correggeva "creato da NVIDIA" anche nelle frasi che parlavano d'altro.
