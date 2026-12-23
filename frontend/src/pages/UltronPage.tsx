@@ -4,19 +4,21 @@ import { ActivityDrawer, RamDrawer, SettingsDrawer, type Look } from '../compone
 import { Card, Clock, FollowUp, Meter, NowBody, SystemBody, type Stats } from '../components/Panels';
 import type { TourStart } from '../components/UltronTour';
 import type { Float } from '../components/VisionMode';
-import { getJson, send, transcribe, ultronSpeech } from '../lib/api';
+import { getJson, send, transcribe, ultronSpeech, type Heard } from '../lib/api';
+import { Ears, wav } from '../lib/ears';
 import { cutEcho, isBargeIn, isLiveEcho, isPastEcho, isShortAnswer } from '../lib/echo';
 import { shouldAutoStartMic, standbyHint } from '../lib/handsFree';
+import { Mouth, type Sound } from '../lib/mouth';
 import { NeuralOrb } from '../lib/neuralOrb';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { OrbParams, resolveOrbState, splitStatusFrames, type Effort, type HudPhase, type OrbEvent, type OrbState } from '../lib/orbStates';
 import { ACCENTS, loadSettings, saveSettings, type Settings } from '../lib/settings';
 import {
-  afterWakeWord, cleanForSpeech, fillName, FRESH, hidePartialPlaceholder, isHallucination, isStopWord, maskNames, NEW_CHAT, pickVoice,
-  systemPrompt, WAKE_REPLY, WHO_AM_I, WHO_ARE_YOU, type HudLang,
+  afterWakeWord, cleanForSpeech, fillName, FRESH, hidePartialPlaceholder, isHallucination, isStopWord, isUnfinished, maskNames, NEW_CHAT,
+  nextSentence, pickVoice, systemPrompt, WAKE_REPLY, WHO_AM_I, WHO_ARE_YOU, type HudLang,
 } from '../lib/ultron-lang';
 import { IN_APP, visionFrame } from '../lib/vision';
-import { checkNoAudio, checkOwnerPcm, ignoredNote, isOwnerBlob, type Verdict } from '../lib/voiceCheck';
+import { checkNoAudio, checkOwnerPcm, ignoredNote, verdict, type Verdict } from '../lib/voiceCheck';
 
 /**
  * Ultron's window: a holographic HUD around a reactive core.
@@ -29,23 +31,33 @@ const UltronTour = lazy(() => import('../components/UltronTour').then((m) => ({ 
 
 type Line = { role: 'user' | 'ultron' | 'system'; text: string };
 type Events = {
+  tag: string; // names this state: the next answer comes when it is no longer this one
   events: { text: string }[];
   look: Look;
+  state: string; // what the desktop app is doing
   voice_setup_at: number;
   vision_at: number;
   vision_on: boolean;
   pilot_on: boolean;
   pilot_status: string;
 };
-/** The last 20 s of microphone audio, for the voice check. */
-type Ring = { buf: Float32Array; pos: number; rate: number; stop: () => void };
+/** What the browser has understood of the sentence being said, and where that is in the microphone's sound. */
+type Words = { final: string; interim: string; from: number; to: number; owner: Promise<Verdict> | null };
+const nothing = (): Words => ({ final: '', interim: '', from: -1, to: 0, owner: null });
+const spaced = (t: string) => t.replace(/\s+/g, ' ').trim();
+/** Whisper: the sentence being recorded. Places are samples of the microphone, -1 = not yet. */
+type Take = { floor: number; after: number; loud: number; start: number; quiet: number; guess: Guess | null };
+/** A sentence sent to Whisper at the first pause: used if it was the end, thrown away if you go on. */
+type Guess = { stop: AbortController; heard?: Heard; error?: Error };
 
-const ONSET_MS = 120;
-const MAX_UTTERANCE_MS = 20000;
-const IDLE_RECORDER_RESET_MS = 12000;
+const FIRST_PAUSE_S = 0.35;
+const END_S = 0.6; // the silence that ends a sentence that sounds finished
+const MAX_UTTERANCE_S = 20;
 const HISTORY_LIMIT = 12;
 const FOLLOW_UP_MS = 30000; // wake word needed again after 30 s of quiet
-const POLL_MS = 4000; // the server thinks this window stopped listening after 8 s of silence
+const WAIT_S = 20; // the server answers sooner if anything happens
+const RETRY_MS = 2000;
+const DRAW_MS = 40; // an answer is redrawn at most this often
 const THRESHOLDS = [0.035, 0.026, 0.018, 0.012, 0.008];
 
 const PILOT: Record<string, string> = {
@@ -54,17 +66,8 @@ const PILOT: Record<string, string> = {
 };
 const pilotLabel = (status: string) => PILOT[status.split(' ')[0]] ?? status.slice(0, 28);
 
-/** Is the owner talking in samples [from, to) of the ring? Raw PCM, no encoding: ~0.3 s. */
-function isOwnerVoice(ring: Ring, from: number, to: number): Promise<Verdict> {
-  const n = Math.min(Math.max(0, Math.floor(to - from)), ring.buf.length);
-  const pcm = new Int16Array(n);
-  for (let i = 0; i < n; i++) pcm[i] = Math.max(-1, Math.min(1, ring.buf[(Math.floor(from) + i) % ring.buf.length])) * 32767;
-  return checkOwnerPcm(pcm, ring.rate);
-}
-
 const scratch = new Float32Array(1024);
-function loudness(a: AnalyserNode | null): number {
-  if (!a) return 0;
+function loudness(a: AnalyserNode): number {
   a.getFloatTimeDomainData(scratch);
   let s = 0;
   for (const x of scratch) s += x * x;
@@ -151,15 +154,16 @@ export function UltronPage() {
     orbRef.current[b] = performance.now();
   };
 
+  // One audio context for the voice and the microphone, at the rate of Ultron's voice: nothing to convert.
   const ctxRef = useRef<AudioContext | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const micRef = useRef<AnalyserNode | null>(null);
-  const ringRef = useRef<Ring | null>(null);
-  const outRef = useRef<AnalyserNode | null>(null);
-  const sourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const vadRef = useRef({ floor: 0.01, aboveSince: 0, belowSince: 0, speech: false, speechStart: 0, recStart: 0 });
+  const mouthRef = useRef<Mouth | null>(null);
+  const earsRef = useRef<Ears | null>(null); // null: the microphone is off
+  const sound = useCallback(() => {
+    const ctx = (ctxRef.current ??= new AudioContext({ sampleRate: 24000 }));
+    return { ctx, mouth: (mouthRef.current ??= new Mouth(ctx)) };
+  }, []);
+  const wordsRef = useRef(nothing());
+  const takeRef = useRef<Take>({ floor: 0.01, after: 0, loud: -1, start: -1, quiet: -1, guess: null });
   const recogRef = useRef<any>(null);
   const netErrRef = useRef(0); // consecutive "network" errors from the recognizer
 
@@ -174,7 +178,6 @@ export function UltronPage() {
   // The latest version of callbacks that are used before they are defined.
   const heardRef = useRef<(said: string) => void>(() => undefined);
   const bargeRef = useRef<() => void>(() => undefined);
-  const pollRef = useRef<() => void>(() => undefined);
   const statsRef = useRef<() => void>(() => undefined);
 
   const lately = () => saidRef.current.filter((x) => Date.now() - x.at < 20000);
@@ -189,44 +192,47 @@ export function UltronPage() {
   };
 
   // ---------------------------------------------------------------- hearing
-  const startRecorder = useCallback(() => {
-    const stream = streamRef.current;
-    if (!stream) return;
-    const mime = 'audio/webm;codecs=opus';
-    const rec = new MediaRecorder(stream, MediaRecorder.isTypeSupported(mime) ? { mimeType: mime } : undefined);
-    chunksRef.current = [];
-    rec.ondataavailable = (e) => e.data.size && chunksRef.current.push(e.data);
-    rec.start();
-    recorderRef.current = rec;
-    Object.assign(vadRef.current, { speech: false, aboveSince: 0, belowSince: 0, recStart: performance.now() });
+  /** Forget the sentence being said; Whisper listens from now on. */
+  const dropWords = useCallback(() => {
+    wordsRef.current = nothing();
+    dueRef.current = null;
+    takeRef.current.guess?.stop.abort();
+    Object.assign(takeRef.current, { after: earsRef.current?.now ?? 0, loud: -1, start: -1, quiet: -1, guess: null });
+    setHeardLive('');
   }, []);
 
-  const stopRecorder = useCallback(
-    () =>
-      new Promise<Blob | null>((resolve) => {
-        recogRef.current?.abort();
-        recogRef.current = null;
-        const rec = recorderRef.current;
-        recorderRef.current = null;
-        if (!rec || rec.state === 'inactive') return resolve(null);
-        rec.onstop = () => resolve(new Blob(chunksRef.current, { type: rec.mimeType || 'audio/webm' }));
-        rec.stop();
-      }),
-    [],
+  // When the sentence is over. A timer keeps the time, and so does the microphone: the browser slows
+  // the timers of a hidden window down.
+  const dueRef = useRef<{ at: number; run: () => void } | null>(null);
+  const checkDue = useCallback(() => {
+    const due = dueRef.current;
+    if (!due || performance.now() < due.at) return;
+    dueRef.current = null;
+    due.run();
+  }, []);
+  const after = useCallback(
+    (ms: number, run: () => void) => {
+      dueRef.current = { at: performance.now() + ms, run };
+      window.setTimeout(checkDue, ms + 1);
+    },
+    [checkDue],
   );
+
+  /** With the wake word on, talk that doesn't say it isn't for Ultron (a follow-up is). */
+  const isForMe = (said: string): boolean => !settingsRef.current.wakeWord || Date.now() < awakeRef.current || afterWakeWord(said) !== null;
+  const isBusy = () => phaseRef.current === 'speaking' || phaseRef.current === 'thinking';
 
   /** Most likely Ultron's own voice coming back through the microphone (headphones avoid it entirely). */
   const isEcho = (heard: string): boolean => {
-    const busy = phaseRef.current === 'speaking' || phaseRef.current === 'thinking';
-    if (!busy && Date.now() - spokeAtRef.current >= 1500) return isPastEcho(heard, lately().map((x) => x.text));
+    if (!isBusy() && Date.now() - spokeAtRef.current >= 1500) return isPastEcho(heard, lately().map((x) => x.text));
     if (phaseRef.current === 'listening' && isShortAnswer(heard)) return false;
     return isLiveEcho(heard, spokenRef.current);
   };
 
   /**
    * Always-on browser speech recognition (Edge: Azure, Chrome: Google): one continuous session for
-   * as long as the mic is on, also while Ultron talks. Words accumulate until you pause for `pauseMs`,
-   * so a short breath mid-sentence doesn't cut you off. False when unsupported (then: Whisper).
+   * as long as the mic is on, also while Ultron talks. The sentence is over soon after the recognizer
+   * says so; if it stops halfway ("ricordami di..."), after `pauseMs`. False when unsupported (then: Whisper).
    */
   const startRecognition = useCallback((): boolean => {
     if (recogRef.current) return true; // already listening
@@ -237,55 +243,55 @@ export function UltronPage() {
     r.lang = langRef.current;
     r.interimResults = true;
     r.continuous = true;
-    let final = '';
-    let interim = '';
     let failed = false;
     let retryMs = 0;
-    let timer: number | undefined;
-    let from = -1; // where this sentence starts in the ring
+    /** Is it the owner? The server says so in ~0.3 s: asked while the pause is still running. */
+    const whose = ({ from, to }: Words): Promise<Verdict> => {
+      const ears = earsRef.current;
+      return ears && from >= 0 ? checkOwnerPcm(ears.clip(from, to), ears.rate) : checkNoAudio();
+    };
     const commit = () => {
-      timer = undefined;
-      let said = `${final} ${interim}`.replace(/\s+/g, ' ').trim();
-      const recent = phaseRef.current === 'speaking' || phaseRef.current === 'thinking' || Date.now() - spokeAtRef.current < 4000;
-      if (recent) said = cutEcho(said, spokenRef.current);
-      const start = from;
-      final = interim = '';
-      from = -1;
+      const heard = wordsRef.current;
+      let said = spaced(`${heard.final} ${heard.interim}`);
+      if (isBusy() || Date.now() - spokeAtRef.current < 4000) said = cutEcho(said, spokenRef.current);
+      wordsRef.current = nothing();
       setHeardLive('');
       if (!said || isEcho(said)) return;
       // Only stop words skip the voice check (stopping is harmless). Clips the server can't
       // judge pass there, except while a yes is pending.
       if (isStopWord(said, langRef.current)) return heardRef.current(said);
-      const ring = ringRef.current;
-      const check =
-        ring && start >= 0
-          ? isOwnerVoice(ring, start, ring.pos - ring.rate * (settingsRef.current.pauseMs / 1000 - 0.3))
-          : checkNoAudio();
-      void check.then((v) => (v.owner ? heardRef.current(said) : say({ role: 'system', text: ignoredNote(said, v) })));
+      if (!isBusy() && !isForMe(said)) return;
+      void (heard.owner ?? whose(heard)).then((v) => (v.owner ? heardRef.current(said) : say({ role: 'system', text: ignoredNote(said, v) })));
     };
     r.onresult = (e: any) => {
-      const ring = ringRef.current;
+      const heard = wordsRef.current;
+      const ears = earsRef.current;
+      const first = !heard.final && !heard.interim;
       // results arrive ~1 s after you start talking: start the clip that much earlier
-      if (from < 0 && ring) from = Math.max(0, ring.pos - ring.rate);
-      interim = '';
+      if (first && ears) heard.from = Math.max(0, ears.now - ears.rate);
+      heard.to = ears?.now ?? 0;
+      heard.owner = null;
+      heard.interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const t = e.results[i][0].transcript;
-        if (e.results[i].isFinal) final += ` ${t}`;
-        else interim += t;
+        if (e.results[i].isFinal) heard.final += ` ${t}`;
+        else heard.interim += t;
       }
-      const live = `${final} ${interim}`.replace(/\s+/g, ' ').trim();
+      const live = spaced(`${heard.final} ${heard.interim}`);
       if (isEcho(live)) {
-        final = interim = '';
-        from = -1;
+        wordsRef.current = nothing();
         return;
       }
       netErrRef.current = 0;
       setHeardLive(live);
       // Stop Ultron as you talk over it, not when your sentence ends.
-      const busy = phaseRef.current === 'speaking' || phaseRef.current === 'thinking';
-      if (busy && settingsRef.current.bargeIn && (isStopWord(live, langRef.current) || isBargeIn(live, spokenRef.current))) bargeRef.current();
-      window.clearTimeout(timer);
-      timer = window.setTimeout(commit, settingsRef.current.pauseMs);
+      if (isBusy() && settingsRef.current.bargeIn && (isStopWord(live, langRef.current) || isBargeIn(live, spokenRef.current))) bargeRef.current();
+      const forMe = isForMe(live);
+      if (first && forMe) void send('/v1/ultron/warm'); // a question is coming: open the way to the model
+      const closed = !heard.interim.trim(); // the recognizer has already waited for more
+      if (closed && forMe) heard.owner = whose(heard);
+      const longest = settingsRef.current.pauseMs;
+      after(isUnfinished(live) ? longest : Math.min(longest, closed ? 300 : 1000), commit);
     };
     r.onerror = (e: any) => {
       console.warn('[ultron] speech recognition error:', e.error, e.message);
@@ -295,27 +301,21 @@ export function UltronPage() {
       }
       if (['not-allowed', 'service-not-allowed', 'network', 'language-not-supported'].includes(e.error)) {
         failed = true;
-        say({ role: 'system', text: 'Il riconoscimento vocale del browser non risponde: ascolto con Whisper, sul tuo PC.' });
-        // for this session only: the choice in the settings stays
-        settingsRef.current = { ...settingsRef.current, ears: 'whisper' };
-        setSettings(settingsRef.current);
+        whisperRef.current('Il riconoscimento vocale del browser non risponde: ascolto con Whisper, sul tuo PC.');
       }
     };
     r.onend = () => {
       if (recogRef.current === r) recogRef.current = null;
-      if (!streamRef.current) {
-        window.clearTimeout(timer);
-        setHeardLive('');
-        return;
-      }
-      if (failed) {
-        if (phaseRef.current === 'listening') startRecorder();
-        return;
-      }
+      if (!earsRef.current) return dropWords();
+      if (failed) return;
       // Browsers end even "continuous" sessions now and then: restart right away.
-      // Words already heard stay pending; the pause timer still fires.
-      window.setTimeout(() => streamRef.current && settingsRef.current.ears === 'browser' && startRecognitionRef.current(), retryMs);
-      retryMs = 0;
+      // Words already heard stay pending; the end of the pause still comes.
+      const heard = wordsRef.current;
+      heard.final += ` ${heard.interim}`;
+      heard.interim = '';
+      const again = () => earsRef.current && settingsRef.current.ears === 'browser' && startRecognitionRef.current();
+      if (retryMs) window.setTimeout(again, retryMs);
+      else again();
     };
     try {
       r.start();
@@ -325,45 +325,29 @@ export function UltronPage() {
     }
     recogRef.current = r;
     return true;
-  }, [say, startRecorder]);
+  }, [after, dropWords, say]);
   const startRecognitionRef = useRef(startRecognition);
   startRecognitionRef.current = startRecognition;
+  /** For this session only: the choice in the settings stays. */
+  const whisperRef = useRef<(why: string) => void>(() => undefined);
+  whisperRef.current = (why) => {
+    say({ role: 'system', text: why });
+    settingsRef.current = { ...settingsRef.current, ears: 'whisper' };
+    setSettings(settingsRef.current);
+  };
 
   /** Back to listening if the microphone is on, else standby. */
   const resume = useCallback(() => {
-    if (!streamRef.current) {
+    if (!earsRef.current) {
       void ctxRef.current?.suspend(); // nothing to play or hear: let the sound card sleep
       return go('idle');
     }
     go('listening');
-    if (settingsRef.current.ears === 'whisper' || !startRecognition()) startRecorder();
-  }, [go, startRecognition, startRecorder]);
+    if (settingsRef.current.ears === 'whisper') dropWords();
+    else if (!startRecognition()) whisperRef.current('Questo browser non riconosce la voce: ascolto con Whisper, sul tuo PC.');
+  }, [dropWords, go, startRecognition]);
 
   // ----------------------------------------------------------------- speaking
-  /** Play a clip to its end. False if the browser won't play sound yet (nobody touched the page). */
-  const play = useCallback(async (blob: Blob, run: number): Promise<boolean> => {
-    const ctx = (ctxRef.current ??= new AudioContext());
-    if (ctx.state !== 'running') await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 1000))]).catch(() => undefined);
-    if ((ctx.state as string) !== 'running') return false;
-    if (!outRef.current) {
-      outRef.current = ctx.createAnalyser();
-      outRef.current.fftSize = 1024;
-      outRef.current.connect(ctx.destination);
-    }
-    const buffer = await ctx.decodeAudioData(await blob.arrayBuffer());
-    if (run !== runRef.current) return true;
-    await new Promise<void>((resolve) => {
-      const src = ctx.createBufferSource();
-      src.buffer = buffer;
-      src.connect(outRef.current!);
-      src.onended = () => resolve();
-      sourceRef.current = src;
-      src.start();
-    });
-    sourceRef.current = null;
-    return true;
-  }, []);
-
   const playBrowser = useCallback(
     (text: string, run: number) =>
       new Promise<void>((resolve) => {
@@ -379,25 +363,48 @@ export function UltronPage() {
     [],
   );
 
-  /** Sentences are fetched at once and played in order. */
+  /** Speaks sentences in order. Each is heard while it is still being made, and the next one is
+   * already on its way: at most two at a time, the server and the voice service don't like more. */
   const speaker = useCallback(
     (run: number, signal?: AbortSignal) => {
-      let playing: Promise<void> = Promise.resolve();
+      const { mouth } = sound();
+      let own = settingsRef.current.engine === 'ultron';
+      if (own) void mouth.ready(); // wakes the sound card up meanwhile
+      let before: Promise<void> = Promise.resolve();
+      let last: Promise<void> = before;
+      const speak = async (text: string, coming: Promise<Sound | null>, turn: Promise<void>) => {
+        await turn;
+        const clip = own ? await coming : null;
+        let some = false;
+        try {
+          for (let pcm = await clip?.next(); pcm && run === runRef.current; pcm = await clip?.next()) {
+            if (!some && !(await mouth.ready())) break;
+            if (run !== runRef.current) return;
+            some = true;
+            if (phaseRef.current !== 'speaking') go('speaking');
+            mouth.push(pcm, clip!.rate);
+          }
+        } catch {
+          /* it broke off: what came is heard, or the browser says it all */
+        }
+        if (some || run !== runRef.current) return;
+        own = false; // no voice from the server: the browser's, to the end of this answer
+        await mouth.finished();
+        if (run !== runRef.current) return;
+        go('speaking');
+        await playBrowser(text, run);
+      };
       return {
         add(text: string) {
           if (!/[\p{L}\p{N}]/u.test(text)) return;
-          const audio = settingsRef.current.engine === 'ultron' ? ultronSpeech(text, signal).catch(() => null) : Promise.resolve(null);
-          playing = playing.then(async () => {
-            const clip = await audio;
-            if (run !== runRef.current) return;
-            if (phaseRef.current !== 'speaking') go('speaking');
-            if (!clip || !(await play(clip, run).catch(() => false))) await playBrowser(text, run);
-          });
+          const coming = before.then(() => (own && run === runRef.current ? ultronSpeech(text, signal).catch(() => null) : null));
+          before = last;
+          last = speak(text, coming, last);
         },
-        done: () => playing,
+        done: () => last.then(() => mouth.finished()),
       };
     },
-    [go, play, playBrowser],
+    [go, playBrowser, sound],
   );
 
   const interrupt = useCallback(() => {
@@ -408,12 +415,7 @@ export function UltronPage() {
     abortRef.current?.abort();
     abortRef.current = null;
     speechSynthesis.cancel();
-    try {
-      sourceRef.current?.stop();
-    } catch {
-      /* already stopped */
-    }
-    sourceRef.current = null;
+    mouthRef.current?.stop();
   }, []);
 
   /** Say something that isn't an answer: a reminder, "yes?". */
@@ -472,21 +474,35 @@ export function UltronPage() {
       const voice = speaker(run, abort.signal);
       let full = '';
       let pending = '';
+      let first = true;
       let failed = false;
       say({ role: 'ultron', text: '' });
       const show = (line: string) => setLog((l) => [...l.slice(0, -1), { role: 'ultron', text: line }]);
+      let drawnAt = -Infinity;
+      let timer: number | undefined;
+      const draw = () => {
+        window.clearTimeout(timer);
+        timer = undefined;
+        if (run !== runRef.current) return;
+        drawnAt = performance.now();
+        replyRef.current = cleanForSpeech(full);
+        spokenRef.current = shown(hidePartialPlaceholder(replyRef.current));
+        show(spokenRef.current);
+      };
       // Show and voice text as it arrives, one finished sentence at a time.
       const feed = (delta: string) => {
         full += delta;
         pending += delta;
-        replyRef.current = cleanForSpeech(full);
-        spokenRef.current = shown(hidePartialPlaceholder(replyRef.current));
-        show(spokenRef.current);
-        let m: RegExpMatchArray | null;
-        while ((m = pending.match(/^([\s\S]*?[.!?…])(\s+)/))) {
-          voice.add(shown(cleanForSpeech(m[1])));
-          pending = pending.slice(m[0].length);
+        for (;;) {
+          const [ready, rest] = nextSentence(pending, first);
+          if (!ready) break;
+          pending = rest;
+          first = false;
+          voice.add(shown(cleanForSpeech(ready)));
+          drawnAt = -Infinity; // the echo filter must know these words before they are heard
         }
+        if (performance.now() - drawnAt >= DRAW_MS) draw();
+        else timer ??= window.setTimeout(draw, DRAW_MS);
       };
       const onEvent = (ev: OrbEvent) => {
         const o = orbRef.current;
@@ -524,8 +540,8 @@ export function UltronPage() {
       }
       if (run !== runRef.current) return;
       orbRef.current.tools = 0;
-      pollRef.current(); // "modalità visione" and similar commands show at once,
-      statsRef.current(); // and so does what Ultron just did
+      window.clearTimeout(timer);
+      statsRef.current(); // what Ultron just did shows at once
 
       if (!full) {
         history.pop();
@@ -539,7 +555,8 @@ export function UltronPage() {
         }
       } else {
         // The stream may have ended on what looked like half a placeholder: show it whole.
-        show(shown(cleanForSpeech(full)));
+        spokenRef.current = shown(cleanForSpeech(full));
+        show(spokenRef.current);
         voice.add(shown(cleanForSpeech(pending)));
         history.push({ role: 'assistant', content: cleanForSpeech(full) }); // without the name
         await voice.done();
@@ -586,108 +603,109 @@ export function UltronPage() {
     resume();
   };
 
-  /** Local Whisper: the recorded sentence is over. */
-  const finishUtterance = useCallback(async () => {
-    go('thinking');
-    const clip = await stopRecorder();
-    if (!clip || clip.size < 2000) return resume();
-    try {
-      const [said, v] = await Promise.all([transcribe(clip, langRef.current.slice(0, 2)), isOwnerBlob(clip)]);
-      go('listening'); // this was the user's sentence, not an answer to talk over
-      if (said && !v.owner && !isStopWord(said, langRef.current)) {
-        say({ role: 'system', text: ignoredNote(said, v) });
-        return resume();
-      }
-      handleHeard(said);
-    } catch (e) {
-      beat('errorAt');
-      say({ role: 'system', text: `Non ho capito: ${(e as Error).message}` });
-      resume();
-    }
-  }, [go, handleHeard, resume, say, stopRecorder]);
+  /** Local Whisper: a sentence, with who said it. */
+  const finishTake = useCallback(
+    (heard: Heard) => {
+      dropWords();
+      const said = heard.text;
+      if (!said || (!isStopWord(said, langRef.current) && !isForMe(said))) return;
+      const v = verdict(heard);
+      if (v.owner || isStopWord(said, langRef.current)) handleHeard(said);
+      else say({ role: 'system', text: ignoredNote(said, v) });
+    },
+    [dropWords, handleHeard, say],
+  );
 
-  /** Local Whisper: has the sentence started, or ended? Runs every 50 ms while the mic is on. */
+  /** Local Whisper: has the sentence started, or ended? Runs at every block of the microphone. The
+   * sentence is written down at the first short pause, so when it turns out to be over the words are there. */
   const listenStep = useCallback(() => {
-    if (phaseRef.current !== 'listening' || !recorderRef.current) return;
-    const t = performance.now();
-    const v = vadRef.current;
-    const level = loudness(micRef.current);
-    const threshold = Math.max(THRESHOLDS[settingsRef.current.sensitivity - 1] ?? 0.018, v.floor * 3);
-    if (!v.speech) v.floor = v.floor * 0.98 + Math.min(level, 0.05) * 0.02;
-    if (level > threshold) {
-      v.belowSince = 0;
-      v.aboveSince ||= t;
-      if (!v.speech && t - v.aboveSince > ONSET_MS) {
-        v.speech = true;
-        v.speechStart = t;
+    const ears = earsRef.current;
+    if (!ears || phaseRef.current !== 'listening' || settingsRef.current.ears !== 'whisper') return;
+    const t = takeRef.current;
+    const { now, rate, level } = ears;
+    if (t.start < 0) t.floor = t.floor * 0.97 + Math.min(level, 0.05) * 0.03;
+    if (level > Math.max(THRESHOLDS[settingsRef.current.sensitivity - 1] ?? 0.018, t.floor * 3)) {
+      if (t.loud < 0) t.loud = now;
+      else if (t.start < 0) {
+        // two loud blocks in a row: a voice, not a click
+        t.start = Math.max(t.after, t.loud - 0.4 * rate); // the first sound comes before the loud one
+        void send('/v1/ultron/warm'); // a question is coming: open the way to the model
+      }
+      t.quiet = -1;
+      if (t.guess && now - t.start < MAX_UTTERANCE_S * rate) {
+        t.guess.stop.abort(); // it goes on
+        t.guess = null;
+        setHeardLive('');
       }
     } else {
-      v.aboveSince = 0;
-      v.belowSince ||= t;
+      t.loud = -1;
+      if (t.quiet < 0) t.quiet = now;
     }
-    if (v.speech && ((v.belowSince && t - v.belowSince > settingsRef.current.pauseMs) || t - v.speechStart > MAX_UTTERANCE_MS)) void finishUtterance();
-    else if (!v.speech && t - v.recStart > IDLE_RECORDER_RESET_MS) void stopRecorder().then(() => phaseRef.current === 'listening' && startRecorder());
-  }, [finishUtterance, startRecorder, stopRecorder]);
+    if (t.start < 0) return;
+    const tooLong = now - t.start >= MAX_UTTERANCE_S * rate;
+    const silence = t.quiet < 0 ? 0 : (now - t.quiet) / rate;
+    if (!t.guess && (tooLong || silence >= FIRST_PAUSE_S)) {
+      const guess: Guess = { stop: new AbortController() };
+      t.guess = guess;
+      setHeardLive('…');
+      transcribe(wav(ears.clip(t.start), rate), langRef.current.slice(0, 2), guess.stop.signal).then(
+        (heard) => {
+          guess.heard = heard;
+          if (takeRef.current.guess === guess) setHeardLive(heard.text);
+        },
+        (e) => (guess.error = e as Error),
+      );
+    }
+    const error = t.guess?.error;
+    if (error) {
+      dropWords();
+      beat('errorAt');
+      say({ role: 'system', text: `Non ho capito: ${error.message}` });
+    } else if (t.guess?.heard) {
+      const longest = settingsRef.current.pauseMs / 1000;
+      const said = t.guess.heard.text;
+      if (tooLong || silence >= (isUnfinished(said) ? longest : Math.min(longest, END_S))) finishTake(t.guess.heard);
+    }
+  }, [dropWords, finishTake, say]);
+  const beatRef = useRef<() => void>(() => undefined);
+  beatRef.current = () => {
+    checkDue();
+    listenStep();
+  };
 
   // ---------------------------------------------------------------- microphone
   const startMic = useCallback(async () => {
-    if (streamRef.current) return;
+    if (earsRef.current) return;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      const ctx = (ctxRef.current ??= new AudioContext());
-      await ctx.resume().catch(() => undefined);
-      const mic = ctx.createAnalyser();
-      mic.fftSize = 1024;
-      const src = ctx.createMediaStreamSource(stream);
-      src.connect(mic);
-      // Keep the last 20 s of raw audio, so the voice check gets exactly the sentence the
-      // browser heard. ponytail: ScriptProcessor is deprecated but needs no extra worklet file.
-      const tap = ctx.createScriptProcessor(4096, 1, 1);
-      const mute = ctx.createGain();
-      mute.gain.value = 0;
-      const ring: Ring = {
-        buf: new Float32Array(ctx.sampleRate * 20),
-        pos: 0,
-        rate: ctx.sampleRate,
-        stop: () => (src.disconnect(), tap.disconnect(), mute.disconnect()),
-      };
-      tap.onaudioprocess = (e) => {
-        const x = e.inputBuffer.getChannelData(0);
-        for (let i = 0; i < x.length; i++) ring.buf[(ring.pos + i) % ring.buf.length] = x[i];
-        ring.pos += x.length;
-      };
-      src.connect(tap);
-      tap.connect(mute);
-      mute.connect(ctx.destination);
-      ringRef.current = ring;
-      streamRef.current = stream;
-      micRef.current = mic;
-      vadRef.current.floor = 0.01;
+      const { ctx, mouth } = sound();
+      const [stream] = await Promise.all([
+        navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }),
+        mouth.ready(),
+      ]);
+      if (earsRef.current) return stream.getTracks().forEach((t) => t.stop()); // asked twice
+      earsRef.current = new Ears(ctx, stream, () => beatRef.current());
+      takeRef.current.floor = 0.01;
       setMicOn(true);
       if (phaseRef.current === 'idle') resume();
     } catch (e) {
       beat('errorAt');
       say({ role: 'system', text: `Microfono non disponibile: ${(e as Error).message}` });
     }
-  }, [resume, say]);
+  }, [resume, say, sound]);
 
   const stopMic = useCallback(() => {
-    void stopRecorder();
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-    ringRef.current?.stop();
-    ringRef.current = null;
-    micRef.current = null;
+    earsRef.current?.close();
+    earsRef.current = null;
+    recogRef.current?.abort();
+    dropWords();
     setMicOn(false);
     if (phaseRef.current === 'listening') resume(); // standby
-  }, [resume, stopRecorder]);
+  }, [dropWords, resume]);
 
   /** Core / Space: start listening, stop listening, or interrupt an answer. */
   const onCore = useCallback(() => {
     if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') bargeRef.current();
-    else if (streamRef.current) stopMic();
+    else if (earsRef.current) stopMic();
     else void startMic();
   }, [startMic, stopMic]);
 
@@ -697,7 +715,8 @@ export function UltronPage() {
     if (!t) return;
     setDraft('');
     interrupt();
-    void stopRecorder();
+    dropWords();
+    recogRef.current?.abort(); // it starts again by itself, without the words it was hearing
     void respond(t);
   };
 
@@ -729,11 +748,16 @@ export function UltronPage() {
   const autoTried = useRef(false);
   useEffect(() => {
     if (!settings.autoListen) autoTried.current = false;
-    else if (shouldAutoStartMic({ autoListen: true, tourOpen: tour !== null, alreadyAttempted: autoTried.current, micActive: !!streamRef.current })) {
+    else if (shouldAutoStartMic({ autoListen: true, tourOpen: tour !== null, alreadyAttempted: autoTried.current, micActive: !!earsRef.current })) {
       autoTried.current = true;
       void startMic();
     }
   }, [settings.autoListen, tour, startMic]);
+  // Another way of listening, chosen in the settings or forced by the browser: change over now.
+  useEffect(() => {
+    if (settings.ears === 'whisper') recogRef.current?.abort();
+    if (phaseRef.current === 'listening') resume();
+  }, [settings.ears, resume]);
   const setHandsFree = (on: boolean) => {
     update({ autoListen: on });
     if (!on) stopMic();
@@ -759,49 +783,42 @@ export function UltronPage() {
   }, [vision, visionFloat]);
 
   const seen = useRef({ voice: -1, vision: -1 }); // -1: not asked yet
-  /** Reminders, the look, and commands said to the desktop app. While this window listens it
-   * speaks the reminders and the desktop app keeps its own microphone off (no double answers). */
-  const poll = useCallback(async () => {
-    const listening = streamRef.current || tourRef.current !== null ? 1 : 0;
-    const d = await getJson<Events>(`/v1/ultron/events?client=hud&listening=${listening}`);
-    setOnline(!!d);
-    if (!d) return;
-    setLookState(d.look === 'humanoid' ? 'humanoid' : 'orb');
-    setPilot(d.pilot_on ? d.pilot_status || 'ready' : '');
-    if (seen.current.voice >= 0 && d.voice_setup_at > seen.current.voice) setTour('voice');
-    if (seen.current.vision >= 0 && d.vision_at > seen.current.vision) setVision(d.vision_on);
-    seen.current = { voice: d.voice_setup_at, vision: d.vision_at };
-    for (const ev of d.events) {
-      if (phaseRef.current === 'idle' || phaseRef.current === 'listening') void announce(ev.text);
-      else say({ role: 'system', text: ev.text });
-    }
-  }, [announce, say]);
-  pollRef.current = () => void poll();
-
-  // The window's clock. On screen: ordinary timers. Hidden with the microphone on: a worker, because
-  // the browser slows the timers of a hidden page to one a minute and the desktop app would start
-  // answering too. Hidden with the microphone off: nothing runs at all.
-  const whisper = settings.ears === 'whisper';
+  /** What the desktop app is doing: the humanoid follows it while this window is idle. */
+  const [desktop, setDesktop] = useState('idle');
+  const follow = useCallback(
+    (d: Events) => {
+      setLookState(d.look === 'humanoid' ? 'humanoid' : 'orb');
+      setDesktop(d.state);
+      setPilot(d.pilot_on ? d.pilot_status || 'ready' : '');
+      if (seen.current.voice >= 0 && d.voice_setup_at > seen.current.voice) setTour('voice');
+      if (seen.current.vision >= 0 && d.vision_at > seen.current.vision) setVision(d.vision_on);
+      seen.current = { voice: d.voice_setup_at, vision: d.vision_at };
+      for (const ev of d.events) {
+        if (phaseRef.current === 'idle' || phaseRef.current === 'listening') void announce(ev.text);
+        else say({ role: 'system', text: ev.text });
+      }
+    },
+    [announce, say],
+  );
+  // Reminders, the look, and commands said to the desktop app: one question to the server that is
+  // answered when something happens. While this window listens it speaks the reminders, and the desktop
+  // app keeps its own microphone off (no double answers). Hidden with the microphone off: nothing runs.
+  const listens = micOn || tour !== null;
   useEffect(() => {
-    void poll();
-    if (visible) {
-      const ids = [setInterval(() => void poll(), POLL_MS)];
-      if (micOn && whisper) ids.push(setInterval(listenStep, 50));
-      return () => ids.forEach(clearInterval);
-    }
-    if (!micOn) return;
-    const every = whisper ? 50 : 1000;
-    const worker = new Worker(new URL('../lib/ticker.worker.ts', import.meta.url), { type: 'module' });
-    let sincePoll = 0;
-    worker.onmessage = () => {
-      if (whisper) listenStep();
-      if ((sincePoll += every) < POLL_MS) return;
-      sincePoll = 0;
-      void poll();
-    };
-    worker.postMessage(every);
-    return () => worker.terminate();
-  }, [listenStep, micOn, poll, visible, whisper]);
+    if (!visible && !listens) return;
+    const over = new AbortController();
+    void (async () => {
+      for (let tag = ''; !over.signal.aborted; ) {
+        const d = await getJson<Events>(`/v1/ultron/events?client=hud&listening=${listens ? 1 : 0}&wait=${WAIT_S}&seen=${tag}`, over.signal);
+        if (d) follow(d);
+        if (over.signal.aborted) return;
+        setOnline(!!d);
+        if (d) tag = d.tag;
+        else await new Promise((r) => setTimeout(r, RETRY_MS));
+      }
+    })();
+    return () => over.abort();
+  }, [follow, listens, visible]);
 
   const [folded, setFolded] = useState(() => readJson<Record<string, boolean>>('ultron.folded', {}));
   const fold = (k: string) => {
@@ -833,19 +850,10 @@ export function UltronPage() {
   // from the other local host name, so the browser gives it its own process and it never stalls this one.
   const humanoidRef = useRef<HTMLIFrameElement>(null);
   const humanoidOrigin = `${location.protocol}//${location.hostname === 'localhost' ? '127.0.0.1' : 'localhost'}:${location.port}`;
-  useEffect(() => {
-    if (look !== 'humanoid' || !visible) return;
-    const DESKTOP: Record<string, string> = { hearing: 'listening', follow: 'listening', thinking: 'thinking', speaking: 'speaking' };
-    let desktop = 'idle';
-    // sandboxed: no origin to name; it only carries a state
-    const push = () => humanoidRef.current?.contentWindow?.postMessage({ state: phase === 'idle' ? desktop : phase }, '*');
-    push();
-    const id = setInterval(async () => {
-      if (phase === 'idle') desktop = DESKTOP[(await getJson<{ state: string }>('/v1/ultron/presence'))?.state ?? ''] ?? 'idle';
-      push();
-    }, 700);
-    return () => clearInterval(id);
-  }, [look, phase, visible]);
+  const pose = phase !== 'idle' ? phase : (({ hearing: 'listening', follow: 'listening', thinking: 'thinking', speaking: 'speaking' }) as Record<string, string>)[desktop] ?? 'idle';
+  // sandboxed: no origin to name; it only carries a state
+  const strike = useCallback(() => humanoidRef.current?.contentWindow?.postMessage({ state: pose }, '*'), [pose]);
+  useEffect(() => strike(), [strike]);
 
   // ------------------------------------------------------------------- the orb
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -874,8 +882,9 @@ export function UltronPage() {
       const dt = last ? (t - last) / 1000 : 0;
       last = t;
       // Browser voices expose no audio stream, so animate a synthetic level.
-      const speaking = sourceRef.current ? loudness(outRef.current) * 4 : 0.35 + 0.25 * Math.sin(t / 90) * Math.sin(t / 233);
-      const target = p === 'speaking' ? speaking : p === 'listening' ? loudness(micRef.current) * 6 : 0;
+      const mouth = mouthRef.current;
+      const speaking = mouth?.speaking ? loudness(mouth.out) * 4 : 0.35 + 0.25 * Math.sin(t / 90) * Math.sin(t / 233);
+      const target = p === 'speaking' ? speaking : p === 'listening' ? (earsRef.current?.level ?? 0) * 6 : 0;
       level += (Math.min(target, 1) - level) * (1 - Math.exp(-dt * 17));
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -960,7 +969,7 @@ export function UltronPage() {
       {look === 'humanoid' && !fullVision && (
         <div className="jv-humanoid" aria-hidden>
           {/* its own opaque origin: code it loads from the CDN can never call Ultron's API */}
-          <iframe ref={humanoidRef} src={`${humanoidOrigin}/sentinel/index.html`} title="Figura di Ultron" tabIndex={-1} sandbox="allow-scripts" />
+          <iframe ref={humanoidRef} onLoad={strike} src={`${humanoidOrigin}/sentinel/index.html`} title="Figura di Ultron" tabIndex={-1} sandbox="allow-scripts" />
         </div>
       )}
       <div className="jv-grid" aria-hidden />

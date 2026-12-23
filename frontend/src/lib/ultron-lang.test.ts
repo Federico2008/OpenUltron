@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  afterWakeWord, cleanForSpeech, fillName, hidePartialPlaceholder, isHallucination, isStopWord, maskNames, NEW_CHAT, persona, pickVoice,
+  afterWakeWord, cleanForSpeech, fillName, hidePartialPlaceholder, isHallucination, isStopWord, isUnfinished, maskNames, NEW_CHAT, nextSentence, persona, pickVoice,
   systemPrompt, WAKE_REPLY, WHO_AM_I,
 } from './ultron-lang';
 
@@ -77,9 +77,29 @@ describe('quello che si sente', () => {
     expect(afterWakeWord('apri la posta, Ultron')).toBe('apri la posta, Ultron');
     expect(afterWakeWord('che ore sono')).toBeNull();
   });
+  it('parola di attivazione: le altre grafie sentite dai modelli', () => {
+    for (const w of ['Ustron', 'Oltron', 'Uitron', 'ultrone', 'Ultrin', 'al tron']) expect(afterWakeWord(`${w}, apri Spotify`)).toBe('apri Spotify');
+    for (const w of ['il patron', 'un elettrone', 'il trono', 'ultra']) expect(afterWakeWord(`${w} apri Spotify`)).toBeNull();
+  });
+  it('frase a metà', () => {
+    for (const s of ['ricordami di', 'apri Spotify e', 'che tempo fa a', 'cerca,', 'aspetta...', 'dimmi perché']) expect(isUnfinished(s)).toBe(true);
+    for (const s of ['che ore sono?', 'apri Spotify', 'sì', 'alza il volume.', 'chiama Andrea']) expect(isUnfinished(s)).toBe(false);
+  });
   it('nuova conversazione', () => {
     for (const s of ['nuova conversazione', 'Ultron, nuova chat.', 'ricominciamo da capo', 'new chat']) expect(NEW_CHAT.test(s)).toBe(true);
     expect(NEW_CHAT.test('apri una nuova conversazione su WhatsApp')).toBe(false);
+  });
+});
+
+describe('nextSentence', () => {
+  it('le prime parole partono già a una virgola', () => {
+    expect(nextSentence('Domani a Verona ci sarà il sole, con ', true)).toEqual(['Domani a Verona ci sarà il sole,', 'con ']);
+    expect(nextSentence('Domani a Verona ci sarà il sole, con ', false)[0]).toBe('');
+    expect(nextSentence('Sì, certo, ', true)[0]).toBe('');
+  });
+  it('poi una frase alla volta', () => {
+    expect(nextSentence('Fatto. Ho aperto Spotify. ', false)).toEqual(['Fatto.', 'Ho aperto Spotify. ']);
+    expect(nextSentence('Costa 3.50 euro', false)[0]).toBe('');
   });
 });
 

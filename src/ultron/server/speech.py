@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
 from typing import Any
@@ -27,21 +28,33 @@ def available() -> bool:
     return find_spec("faster_whisper") is not None
 
 
-def transcribe(data: bytes, language: str | None) -> dict[str, Any]:
-    """The words of a clip, unless another voice than the owner's says them. The model
-    loads now and leaves memory by itself."""
-    from ultron import stt_fast, voice_id
+_turn = threading.Lock()
+_last = 0  # number of the newest clip
 
-    audio = stt_fast.clip(io.BytesIO(data))
-    if not voice_id.active():
-        return {"text": stt_fast.write_down(audio, language)}
-    # Whose voice it is is checked while the words are read, not before.
-    with ThreadPoolExecutor(1, "voice-id") as pool:
-        owner = pool.submit(voice_id.is_owner, audio)
-        text = stt_fast.write_down(audio, language)
-        if not owner.result():
-            return {"text": "", "ignored": "not the owner's voice"}
-    return {"text": text}
+
+def transcribe(data: bytes, language: str | None) -> dict[str, Any]:
+    """The words of a clip, and whether its owner says them (see owner_verdict). The
+    model loads now and leaves memory by itself.
+
+    The window sends a sentence at the first pause, and again, longer, if it goes on:
+    a clip that is still waiting when a newer one comes is not worth reading."""
+    global _last
+    from ultron import stt_fast, voice_id
+    from ultron.server.ultron_brain import owner_verdict
+
+    _last += 1
+    mine = _last
+    with _turn:
+        if mine != _last:
+            return {"text": ""}
+        audio = stt_fast.clip(io.BytesIO(data))
+        if not voice_id.active():
+            return {"text": stt_fast.write_down(audio, language), "owner": True}
+        # Whose voice it is is checked while the words are read, not before.
+        with ThreadPoolExecutor(1, "voice-id") as pool:
+            verdict = pool.submit(owner_verdict, audio)
+            text = stt_fast.write_down(audio, language)
+            return {"text": text, **verdict.result()}
 
 
 def _too_big() -> HTTPException:

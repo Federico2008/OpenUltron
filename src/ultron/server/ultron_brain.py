@@ -2235,6 +2235,31 @@ async def ultron_voice_learn(request: Request) -> dict[str, Any]:
     return {"enrolled": True}
 
 
+def owner_verdict(clip: Any) -> dict[str, Any]:
+    """Is this the owner talking? *clip*: 16 kHz samples. A clip that can't be judged
+    passes, except while a yes is awaited."""
+    from ultron import voice_id
+
+    try:
+        score = voice_id.score(clip)
+    except Exception:  # a broken model must never make Ultron deaf
+        logger.warning("Voice check failed", exc_info=True)
+        score = None
+    if score is None and voice_id.active() and _confirm_pending():
+        # A short "yes" can't be told apart from someone else's, and right now a yes
+        # sends, posts or runs something: only a voice we could judge may answer (#81).
+        logger.info(
+            "Voice check %.1f s: too short while a yes is pending",
+            len(clip) / voice_id.SR,
+        )
+        return {"owner": False, "score": None, "too_short": True}
+    owner = score is None or score >= voice_id.THRESHOLD
+    logger.info(
+        "Voice check %.1f s: score %s, owner %s", len(clip) / voice_id.SR, score, owner
+    )
+    return {"owner": owner, "score": score}
+
+
 @ultron_router.post("/v1/ultron/voice/check")
 async def ultron_voice_check(request: Request, rate: int = 16000) -> dict[str, Any]:
     """Is this the owner talking? Body: raw 16-bit mono PCM at `rate` Hz (no decoding,
@@ -2280,24 +2305,7 @@ async def ultron_voice_check(request: Request, rate: int = 16000) -> dict[str, A
         if len(pcm)
         else np.zeros(0, np.float32)
     )
-    try:
-        score = await asyncio.to_thread(voice_id.score, clip)
-    except Exception:  # a broken model must never make Ultron deaf
-        logger.warning("Voice check failed", exc_info=True)
-        score = None
-    if score is None and _confirm_pending():
-        # A short "yes" can't be told apart from someone else's, and right now a yes
-        # sends, posts or runs something: only a voice we could judge may answer (#81).
-        logger.info(
-            "Voice check %.1f s: too short while a yes is pending",
-            len(clip) / voice_id.SR,
-        )
-        return {"owner": False, "score": None, "too_short": True}
-    owner = score is None or score >= voice_id.THRESHOLD
-    logger.info(
-        "Voice check %.1f s: score %s, owner %s", len(clip) / voice_id.SR, score, owner
-    )
-    return {"owner": owner, "score": score}
+    return await asyncio.to_thread(owner_verdict, clip)
 
 
 @ultron_router.delete("/v1/ultron/voice")

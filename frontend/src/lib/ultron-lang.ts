@@ -106,6 +106,15 @@ export function cleanForSpeech(text: string): string {
   );
 }
 
+/** What can be spoken already, and the rest. The first words of an answer don't wait for a long
+ * sentence to end: a comma will do. Same rule as the desktop app's next_sentence. */
+export function nextSentence(pending: string, first: boolean): [string, string] {
+  const found = [/^([\s\S]*?[.!?…])\s+/, /^([\s\S]{24,}?[,;:])\s+/].slice(0, first ? 2 : 1).map((r) => pending.match(r)).filter((m) => m !== null);
+  if (!found.length) return ['', pending];
+  const m = found.reduce((a, b) => (b[0].length < a[0].length ? b : a));
+  return [m[1], pending.slice(m[0].length)];
+}
+
 // ---------------------------------------------------------------- what was heard
 
 /** Words that stop Ultron mid-sentence, with no reply. */
@@ -123,9 +132,18 @@ export const isHallucination = (said: string): boolean => NOISE.test(said);
 export const NEW_CHAT =
   /^\W*(ultron\W+)?((inizia(mo)? )?(una )?nuova (conversazione|chat)|ricominciamo( da capo)?|dimentica (questa|la nostra) (conversazione|chat)|(start (a )?)?(new|fresh) (conversation|chat)|forget (this|our) (conversation|chat))\W*$/i;
 
-// ponytail: how speech-to-text tends to spell "Ultron" (same list as the desktop app's _ULTRON).
+/**
+ * What was heard isn't a whole sentence yet: it ends with a comma, or a word that wants another one.
+ * Same list as the desktop app's _UNFINISHED.
+ */
+const UNFINISHED =
+  /([,;:…]|\.\.\.|(?<![\p{L}\p{N}])(e|ed|o|oppure|ma|che|di|a|ad|da|in|con|su|per|tra|fra|il|lo|la|i|gli|le|un|uno|una|del|dello|della|dei|degli|delle|al|allo|alla|ai|agli|alle|dal|dalla|nel|nella|sul|sulla|se|quando|perch[eé]|poi|allora|quindi|anche|come|ehm|the|an|and|or|to|of|for|with|on|at|my|that|if|then))[^\p{L}\p{N}]*$/iu;
+
+export const isUnfinished = (said: string): boolean => UNFINISHED.test(said);
+
+// How speech-to-text spells "Ultron" (same list as the desktop app's _ULTRON).
 const WAKE =
-  /(?<![\p{L}\p{N}])(ultrons?|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultr[óò]n)(?![\p{L}\p{N}])[,.!?]?\s*/iu;
+  /(?<![\p{L}\p{N}])(iron ?tron|iron throne|ultr[aiòó]n|all ?tron|al ?tron|ul tron|ultra on|ultraon|old ron|[uo][\p{L}\p{N}]{0,3}[tp]ron[eis]?)(?![\p{L}\p{N}])[,.!?]?\s*/iu;
 
 /** What was asked together with the wake word: null when it wasn't said, "" for just "ehi Ultron". */
 export function afterWakeWord(said: string): string | null {

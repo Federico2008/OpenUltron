@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -56,7 +57,7 @@ def _post(client: TestClient, data: bytes = b"RIFF", **form):
 def test_transcribes_in_the_current_language(client, model):
     r = _post(client)
     assert r.status_code == 200
-    assert r.json() == {"text": "ciao Ultron", "language": "it"}
+    assert r.json() == {"text": "ciao Ultron", "language": "it", "owner": True}
     assert model.calls[0]["data"] == b"RIFF"
     assert model.calls[0]["language"] == "it"
 
@@ -83,11 +84,22 @@ def test_reports_a_failure(client, model):
     assert "missing cublas64_12.dll" in r.json()["detail"]
 
 
-def test_ignores_another_voice(client, model, monkeypatch):
+def test_tells_another_voice_from_the_owner(client, model, monkeypatch):
     monkeypatch.setattr(voice_id, "active", lambda: True)
-    monkeypatch.setattr(voice_id, "is_owner", lambda clip: False)
+    monkeypatch.setattr(voice_id, "score", lambda clip: 0.1)
     said = _post(client).json()
-    assert said["text"] == "" and "owner" in said["ignored"]
+    assert said["text"] == "ciao Ultron" and said["owner"] is False
+
+
+def test_a_short_yes_is_nobodys_while_one_is_awaited(client, model, monkeypatch):
+    from ultron.server import ultron_brain
+
+    monkeypatch.setattr(voice_id, "active", lambda: True)
+    monkeypatch.setattr(voice_id, "score", lambda clip: None)  # too short to judge
+    assert _post(client).json()["owner"] is True
+    monkeypatch.setattr(ultron_brain, "_confirm_pending", lambda: True)
+    said = _post(client).json()
+    assert said["owner"] is False and said["too_short"] is True
 
 
 def test_the_owner_is_checked_while_the_words_are_read(client, model, monkeypatch):
@@ -100,8 +112,42 @@ def test_the_owner_is_checked_while_the_words_are_read(client, model, monkeypatc
 
     monkeypatch.setattr(model, "transcribe", transcribe)
     monkeypatch.setattr(voice_id, "active", lambda: True)
-    monkeypatch.setattr(voice_id, "is_owner", lambda clip: together.wait() >= 0)
+    monkeypatch.setattr(voice_id, "score", lambda clip: together.wait() and None)
     assert _post(client).json()["text"] == "ciao Ultron"
+
+
+def test_only_the_newest_waiting_clip_is_read(model):
+    first, busy = threading.Event(), threading.Event()
+    read = model.transcribe
+
+    def transcribe(audio, **kwargs):
+        first.set()
+        busy.wait(5)
+        return read(audio, **kwargs)
+
+    model.transcribe = transcribe
+    out: dict = {}
+
+    def send(name: bytes) -> threading.Thread:
+        def work() -> None:
+            out[name] = speech.transcribe(name, "it")["text"]
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        return thread
+
+    clips = [send(b"one")]
+    assert first.wait(5)
+    for name in (b"two", b"three"):
+        before = speech._last
+        clips.append(send(name))
+        while speech._last == before:
+            time.sleep(0.001)
+    busy.set()
+    for thread in clips:
+        thread.join(5)
+    assert out == {b"one": "ciao Ultron", b"two": "", b"three": "ciao Ultron"}
+    assert [c["data"] for c in model.calls] == [b"one", b"three"]
 
 
 def test_without_whisper_it_says_so(client, model, monkeypatch):

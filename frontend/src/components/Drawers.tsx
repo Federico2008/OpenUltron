@@ -164,7 +164,7 @@ export function SettingsDrawer({ settings: s, update, lang, look, setLook, setHa
         <input value={s.callMe} onChange={(e) => update({ callMe: e.target.value })} placeholder="Il nome scelto all’installazione" />
       </label>
       <label>
-        Pausa prima di rispondere <output>{(s.pauseMs / 1000).toLocaleString('it-IT', { minimumFractionDigits: 1 })} s</output>
+        Quanto aspetto se ti fermi a metà frase <output>{(s.pauseMs / 1000).toLocaleString('it-IT', { minimumFractionDigits: 1 })} s</output>
         <input type="range" min="800" max="3000" step="100" value={s.pauseMs} onChange={(e) => update({ pauseMs: Number(e.target.value) })} />
       </label>
       {s.ears === 'whisper' && (
