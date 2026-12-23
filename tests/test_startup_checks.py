@@ -120,6 +120,9 @@ class FakeProc:
         self._now = now
         self.killed = False
 
+    def name(self):
+        return "pythonw.exe"
+
     def cmdline(self):
         if self._raises:
             raise self._raises
@@ -419,6 +422,28 @@ def test_no_matching_process_makes_no_calls():
         tcp=lambda h, p: pytest.fail("tcp"),
     )
     assert r.status == "ok" and r.why == "" and http.calls == [] and not other.killed
+
+
+def test_programs_are_only_read_when_a_copy_is_open():
+    r = check_stale(_down(), procs=lambda: pytest.fail("slow"), running=lambda: False)
+    assert r.status == "ok" and r.why == ""
+
+    class Browser(FakeProc):
+        def name(self):
+            return "msedge.exe"
+
+        def cmdline(self):
+            pytest.fail("slow")
+
+    assert check_stale(_down(), procs=lambda: [Browser([], 1, 2)]).status == "ok"
+
+
+def test_the_blocked_copy_is_looked_at_before_the_launch_the_rest_after():
+    assert sc.BEFORE_LAUNCH == [sc._check_stale]
+    assert [*sc.WHILE_STARTING, sc._check_stale] == sorted(
+        PRE_CHECKS, key=lambda c: c is sc._check_stale
+    )
+    assert sc.WHILE_STARTING[0] is sc._check_python  # run_sequence looks at it first
 
 
 def test_other_python_processes_are_never_killed():

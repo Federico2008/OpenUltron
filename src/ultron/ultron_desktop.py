@@ -36,7 +36,6 @@ import logging
 import os
 import queue
 import re
-import socket
 import subprocess
 import threading
 import time
@@ -56,8 +55,10 @@ from ultron import (
     stt_fast,
     trim,
     voice_id,
+    win,
 )
 from ultron.core.paths import get_config_dir
+from ultron.ports import is_open as _port_open
 
 ROOT = Path(__file__).resolve().parents[2]
 HOME_DIR = get_config_dir()
@@ -129,24 +130,6 @@ def load_env() -> None:
     """The keys file, for this app and the server it starts (never logged)."""
     if not keys.load():
         log.warning("No key file at %s", KEYS)
-
-
-def _port_open(port: int) -> bool:
-    """Is a program listening there? Windows is asked for its list: knocking on a closed
-    port takes it a second to say no."""
-    import psutil
-
-    try:
-        return any(
-            c.status == "LISTEN" and c.laddr.port == port
-            for c in psutil.net_connections("tcp")
-        )
-    except (psutil.Error, OSError):
-        # "localhost" tries both ::1 and 127.0.0.1, so this sees a server on either.
-        with contextlib.suppress(OSError):
-            socket.create_connection(("localhost", port), 0.5).close()
-            return True
-        return False
 
 
 _CHILDREN: list[subprocess.Popen] = []
@@ -1659,7 +1642,7 @@ def main() -> None:
     desktop_watchdog.setup_logging()
     logging.getLogger("httpx").setLevel(logging.WARNING)  # no line for every poll
     # One copy only (a second one would answer every question twice).
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\UltronDesktop")
+    ctypes.windll.kernel32.CreateMutexW(None, False, win.MUTEX)
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         if "--open" in sys.argv:  # already running: the shortcut just opens the window
             open_hud()

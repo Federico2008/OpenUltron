@@ -6,6 +6,22 @@ import ctypes
 import functools
 import time
 
+MUTEX = "Local\\UltronDesktop"  # the running copy of the desktop app holds it
+
+
+def ultron_running() -> bool:
+    """Is a copy of the desktop app open? True when this system cannot tell."""
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except AttributeError:  # not Windows
+        return True
+    kernel32.OpenMutexW.restype = ctypes.c_void_p
+    handle = kernel32.OpenMutexW(0x100000, False, MUTEX)  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() != 2  # ERROR_FILE_NOT_FOUND: nobody has it
+    kernel32.CloseHandle(ctypes.c_void_p(handle))
+    return True
+
 
 def clipboard_text() -> str:
     """The text the user copied, "" when there is none."""

@@ -54,4 +54,4 @@ def watchdog() -> None:
             log.error("Ultron desktop keeps crashing; giving up")
             return
         args = [a for a in args if a != "--open"]  # the window is the user's to open
-        time.sleep(3)
+        time.sleep(3 if len(crashes) > 1 else 0.3)  # the first may be a restart asked

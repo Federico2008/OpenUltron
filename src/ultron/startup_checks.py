@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -22,6 +21,7 @@ from typing import Any, Literal
 import httpx
 import psutil
 
+from ultron import ports, win
 from ultron.keys import read as read_keys
 
 Status = Literal["pending", "running", "ok", "warn", "fail"]
@@ -272,13 +272,9 @@ def check_ollama(
     return r
 
 
-def _tcp_open(host: str, port: int, timeout: float = 0.25) -> bool:
+def _tcp_open(_host: str, port: int) -> bool:
     """Fast prefilter: is anything listening? (skips slow HTTP on dead ports)"""
-    try:
-        socket.create_connection((host, port), timeout).close()
-        return True
-    except OSError:
-        return False
+    return ports.is_open(port)
 
 
 def _ultron_port(http: Any, tcp: Callable[[str, int], bool] = _tcp_open) -> int | None:
@@ -310,16 +306,20 @@ def check_stale(
     now=time.time,
     sleep=time.sleep,
     tcp: Callable[[str, int], bool] = _tcp_open,
+    running: Callable[[], bool] = win.ultron_running,
 ) -> CheckResult:
     r = CheckResult("stale", "Copia di Ultron in esecuzione")
     try:
-        candidates = list(procs())
+        # Reading how each program was started is slow: only when a copy is there.
+        candidates = list(procs()) if running() else []
     except Exception:
         candidates = []
     mine: list[Any] = []
     ages: list[float] = []
     for p in candidates:
         try:
+            if not p.name().lower().startswith("python"):
+                continue
             if "ultron.ultron_desktop" not in " ".join(p.cmdline()):
                 continue
             ages.append(now() - p.create_time())
@@ -530,6 +530,9 @@ PRE_CHECKS: list[Callable[[Context], CheckResult]] = [
     _check_stale,
     _check_mic,
 ]
+# A blocked copy must be gone before Ultron starts. The rest is looked at meanwhile.
+BEFORE_LAUNCH = [_check_stale]
+WHILE_STARTING = [c for c in PRE_CHECKS if c is not _check_stale]
 
 
 WA_POLL_S = 20  # how long a "connecting" bridge gets before the row warns
@@ -615,7 +618,7 @@ def check_whatsapp(
                 "WhatsApp non si è ancora collegato",
                 "Attendi un momento e premi Riprova",
             )
-        sleep(min(1, max(0, deadline - now())))
+        sleep(min(0.3, max(0, deadline - now())))
 
 
 def _relink_whatsapp(
@@ -748,7 +751,7 @@ def wait_service(
                 detail=_safe_tail(log_tail),
             )
             break
-        sleep(min(1, max(0, deadline - now())))
+        sleep(min(0.15, max(0, deadline - now())))
     on_update(result)
     return result
 
