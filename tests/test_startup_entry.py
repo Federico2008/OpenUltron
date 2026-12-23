@@ -281,10 +281,7 @@ def test_cmd_file_checks_venv_and_launches_checklist():
     text = (Path(__file__).parents[1] / "Start Ultron.cmd").read_text(encoding="ascii")
     assert "ultron.startup_check --open" in text
     assert "Avvio di Ultron" in text
-    assert (
-        "uv sync --extra desktop --extra voice --extra ultron-desktop --extra browser"
-        in text
-    )
+    assert "uv sync" in text
     assert "pythonw.exe" in text and "if not exist" in text
 
 

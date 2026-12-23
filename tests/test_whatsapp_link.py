@@ -952,7 +952,7 @@ def test_qr_route_without_qrcode_names_the_command(monkeypatch, link_env):
     link_env.bridge_says({"type": "qr", "data": "QRDATA"})
     r = _client().get("/v1/whatsapp/qr", headers={"host": "localhost"})
     assert r.status_code == 503
-    assert "uv sync --extra desktop" in r.json()["detail"]
+    assert "uv sync" in r.json()["detail"]
     assert "Internal" not in r.json()["detail"]
 
 

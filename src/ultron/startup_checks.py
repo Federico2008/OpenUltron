@@ -36,10 +36,7 @@ TAIL_BYTES = 64 * 1024
 HEALTH_WINDOW = 10  # seconds a copy gets to answer before it counts as dead
 KEYS_HEADER = "# Ultron - file delle chiavi"
 
-_INSTALL_CMD = (
-    "Esegui nella cartella del progetto: "
-    "uv sync --extra desktop --extra voice --extra ultron-desktop --extra browser"
-)
+_INSTALL_CMD = "Esegui nella cartella del progetto: uv sync"
 
 
 @dataclass

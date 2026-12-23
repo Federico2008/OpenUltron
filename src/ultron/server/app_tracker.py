@@ -1,8 +1,9 @@
 """Windows app-usage tracker for Ultron ("what apps did I use today?").
 
 Every 10 s, notes which app is in the foreground, unless the user has been idle
-for 2+ minutes; the disk is written once a minute. Only app names are stored (never window titles: they can
-hold email subjects or document names that would then reach the cloud model).
+for 2+ minutes; the disk is written once a minute. Only app names are stored (never
+window titles: they can hold email subjects or document names that would then reach
+the cloud model).
 Data stays in ~/.openjarvis/app_usage.db as seconds per app per day.
 """
 
@@ -84,7 +85,8 @@ def _db() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(DB_PATH, timeout=10)
     con.execute(
-        "CREATE TABLE IF NOT EXISTS usage (day TEXT, app TEXT, seconds INTEGER, PRIMARY KEY (day, app))"
+        "CREATE TABLE IF NOT EXISTS usage"
+        " (day TEXT, app TEXT, seconds INTEGER, PRIMARY KEY (day, app))"
     )
     return con
 
@@ -127,7 +129,8 @@ def _save() -> None:
         if rows:
             with closing(_db()) as con, con:
                 con.executemany(
-                    "INSERT INTO usage VALUES (?, ?, ?) ON CONFLICT(day, app) DO UPDATE SET seconds = seconds + ?",
+                    "INSERT INTO usage VALUES (?, ?, ?)"
+                    " ON CONFLICT(day, app) DO UPDATE SET seconds = seconds + ?",
                     rows,
                 )
             _unsaved.clear()
@@ -178,7 +181,8 @@ def usage(day: str = "today", top: int = 10) -> dict[str, Any]:
     _save()
     with closing(_db()) as con:
         rows = con.execute(
-            "SELECT app, seconds FROM usage WHERE day = ? ORDER BY seconds DESC LIMIT ?",
+            "SELECT app, seconds FROM usage WHERE day = ?"
+            " ORDER BY seconds DESC LIMIT ?",
             (d.isoformat(), max(1, min(int(top or 10), 30))),
         ).fetchall()
     return {

@@ -11,10 +11,10 @@ WhatsApp. Non legge le altre chat e non scrive mai ad altre persone.
 ## 1. Prepara il collegamento (una volta sola)
 
 **Chiudi Ultron.** Poi apri PowerShell nella cartella di Ultron e aggiorna i
-componenti (ce n'è uno nuovo che disegna il codice QR):
+componenti:
 
 ```
-uv sync --extra desktop --extra voice --extra ultron-desktop --extra browser
+uv sync
 ```
 
 Ora prepara il collegamento. Serve Node.js 22 o più recente:
@@ -82,12 +82,12 @@ Le azioni delicate chiedono conferma:
 **Chiedono il SÌ**, in breve:
 
 - aprire app, siti e file, spostare file, chiudere app;
-- mouse, tastiera, scorrimento delle pagine e Pilot;
+- mouse, tastiera, scorrimento delle pagine e modalità pilota;
 - creare, cambiare o cancellare eventi, preparare email;
 - bloccare, sospendere, riavviare o spegnere il PC, pulire i file temporanei,
   cambiare i programmi all'avvio;
-- riavviare Ultron, cambiare il suo codice o il suo aspetto, accendere la modalità
-  visione o pilota, registrare o dimenticare la tua voce.
+- riavviare Ultron, cambiare il suo aspetto, accendere la modalità visione o pilota,
+  registrare o dimenticare la tua voce.
 
 **Non lo chiedono**: volume, luminosità, musica, promemoria, cose da ricordare,
 spegnere la modalità visione o pilota e tutto ciò che si limita a leggere, come
