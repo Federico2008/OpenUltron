@@ -7,9 +7,7 @@ def test_features_and_pass_through_when_off(tmp_path, monkeypatch):
     one_second = np.random.default_rng(0).normal(0, 0.1, 16000).astype(np.float32)
     assert voice_id.fbank(one_second).shape == (98, 80)
     monkeypatch.setattr(voice_id, "PRINT", tmp_path / "none.npy")
-    voice_id._owner.cache_clear()
     assert voice_id.is_owner(one_second)  # nobody enrolled: everyone gets through
-    voice_id._owner.cache_clear()
 
 
 def test_model_download_rejects_wrong_file(tmp_path, monkeypatch):
@@ -76,7 +74,6 @@ def test_voice_check_takes_raw_pcm(tmp_path, monkeypatch):
     from ultron.server import ultron_brain
 
     monkeypatch.setattr(voice_id, "PRINT", tmp_path / "owner.npy")
-    voice_id._owner.cache_clear()
     app = FastAPI()
     app.include_router(ultron_brain.ultron_router)
     c = TestClient(app, base_url="http://127.0.0.1")
@@ -88,7 +85,6 @@ def test_voice_check_takes_raw_pcm(tmp_path, monkeypatch):
     monkeypatch.setattr(voice_id, "score", lambda clip: got.append(len(clip)) or 0.1)
     assert c.post(url, content=pcm).json()["owner"] is False
     assert got == [32000]  # resampled to 16 kHz
-    voice_id._owner.cache_clear()
 
 
 def test_short_clip_cannot_answer_a_pending_yes(monkeypatch):
@@ -187,3 +183,13 @@ def test_cached_model_with_valid_checksum_is_reused(tmp_path, monkeypatch):
 
     assert voice_id.ensure_model()
     assert voice_id.MODEL.read_bytes() == payload
+
+
+def test_a_voice_learned_by_the_other_program_is_noticed(tmp_path, monkeypatch):
+    """The window teaches it to the server; the desktop app is another process."""
+    monkeypatch.setattr(voice_id, "PRINT", tmp_path / "owner.npy")
+    assert voice_id._owner() is None
+    np.save(voice_id.PRINT, np.ones(3))
+    assert voice_id._owner().tolist() == [1, 1, 1]
+    voice_id.PRINT.unlink()
+    assert voice_id._owner() is None

@@ -9,6 +9,7 @@ The models that answer are in ``llm``.
 
 from __future__ import annotations
 
+import asyncio
 import email
 import imaplib
 import json
@@ -19,6 +20,7 @@ import smtplib
 import sys
 import time
 import unicodedata
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -1833,19 +1835,32 @@ class _SpeakRequest(BaseModel):
 
 @ultron_router.post("/v1/ultron/speak")
 def ultron_speak(req: _SpeakRequest, request: Request) -> Response:
-    """Ultron's voice for the HUD: Edge neural voice + metallic effect, as WAV."""
+    """Ultron's voice for the HUD: Edge neural voice + metallic effect. The sound goes out
+    while it is still being made: mono, 16 bit little-endian, at the rate in X-Rate."""
     _check(request, json_body=True)
     from ultron import ultron_voice
 
+    sound = ultron_voice.stream(req.text)
     try:
-        audio, sr = ultron_voice.synth(req.text)
+        first = next(sound, None)
     except Exception as exc:
         logger.warning("Ultron voice failed: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail="voice unavailable") from exc
-    return Response(
-        ultron_voice.wav_bytes(audio, sr),
-        media_type="audio/wav",
-        headers={"Cache-Control": "no-store"},
+    if first is None:  # nothing to say, like "..."
+        return Response(status_code=204)
+
+    def pcm():  # noqa: ANN202
+        yield ultron_voice.pcm16(first[0])
+        try:
+            for piece, _ in sound:
+                yield ultron_voice.pcm16(piece)
+        except Exception as exc:
+            logger.warning("Ultron voice broke off: %s", type(exc).__name__)
+
+    return StreamingResponse(
+        pcm(),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "no-store", "X-Rate": str(first[1])},
     )
 
 
@@ -2158,35 +2173,63 @@ def ultron_presence_set(request: Request, body: dict[str, Any]) -> dict[str, Any
     return {"ok": True}
 
 
-@ultron_router.get("/v1/ultron/events")
-def ultron_events(
-    request: Request, client: str = "hud", listening: bool = False
-) -> dict[str, Any]:
-    """Reminders / morning brief waiting to be spoken. The HUD reports when it
-    is listening so the background desktop app pauses its own mic (no double answers)."""
-    _check(request)
-    import time as _time
+def _status(client: str) -> dict[str, Any]:
+    """What the desktop app and the window follow while they are open."""
+    from ultron.server import assistant_tools, pilot_mode, sentinel_mode
 
-    from ultron.server import assistant_tools
-
-    if client == "hud" and listening:
-        assistant_tools._HUD_LISTENING["at"] = _time.time()
-    # A HUD tab that isn't listening leaves events for the desktop app to speak.
-    take = client != "hud" or listening
-    from ultron.server import pilot_mode, sentinel_mode
-
-    return {
-        "events": assistant_tools.pop_events() if take else [],
-        "hud_listening": _time.time() - assistant_tools._HUD_LISTENING["at"] < 8,
-        "look": sentinel_mode.look(),
+    state = {
+        "hud_listening": time.time() - assistant_tools._HUD_LISTENING["at"] < 8,
+        **sentinel_mode.presence(),
         "restart_at": _RESTART["at"],
         "voice_setup_at": _VOICE_SETUP["at"],
         "vision_at": _VISION["at"],
         "vision_on": _VISION["on"],
         "vision_mini": _VISION["mini"],
         "pilot_on": pilot_mode.active(),
-        "pilot_status": pilot_mode.STATE["status"],
-        "pilot_step": pilot_mode.STATE["step"],
-        "pilot_since": pilot_mode.STATE["since"],
-        "pilot_took": pilot_mode.STATE["took"],
+        **{
+            f"pilot_{k}": pilot_mode.STATE[k]
+            for k in ("status", "step", "since", "took")
+        },
+    }
+    if client != "hud":
+        del state["state"]  # the desktop app is the one that tells us
+    return state
+
+
+@ultron_router.get("/v1/ultron/events")
+async def ultron_events(
+    request: Request,
+    client: str = "hud",
+    listening: bool = False,
+    wait: float = 0,
+    seen: str = "",
+) -> dict[str, Any]:
+    """Reminders / morning brief waiting to be spoken, and Ultron's state. With *wait* the
+    answer comes when something is different from *seen* (the "tag" of the last answer),
+    at the latest after that many seconds. The HUD reports when it is listening so the
+    background desktop app pauses its own mic (no double answers)."""
+    _check(request)
+    from ultron.server import assistant_tools
+
+    # A HUD tab that isn't listening leaves events for the desktop app to speak.
+    take = client != "hud" or listening
+    end = time.time() + min(wait, 25)
+    while True:
+        if client == "hud" and listening:
+            assistant_tools._HUD_LISTENING["at"] = time.time()
+        state = _status(client)
+        tag = f"{zlib.crc32(repr(state).encode()):x}"
+        news = tag != seen or (take and assistant_tools._EVENTS)
+        if news or time.time() >= end:
+            break
+        await asyncio.sleep(0.1)
+        if await request.is_disconnected():
+            if listening:  # the window closed, or stopped listening
+                assistant_tools._HUD_LISTENING["at"] = time.time() - 7
+            take = False
+            break
+    return {
+        **state,
+        "tag": tag,
+        "events": assistant_tools.pop_events() if take else [],
     }

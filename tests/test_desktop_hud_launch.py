@@ -57,7 +57,7 @@ def start(monkeypatch: pytest.MonkeyPatch):
     def run(built: bool, replies: list, up: bool = False) -> tuple[list, list]:
         posts, dev = [], []
 
-        def post(url, params=None, timeout=None):
+        def post(url, params=None):
             posts.append((url, params))
             reply = replies.pop(0)
             if isinstance(reply, Exception):
@@ -67,7 +67,8 @@ def start(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(ultron_desktop, "HUD_PORT", 5173)
         monkeypatch.setattr(ultron_desktop.desktop_hud, "build", lambda out: built)
         monkeypatch.setattr(ultron_desktop, "_is_hud", lambda port: up)
-        monkeypatch.setattr(ultron_desktop.httpx, "post", post)
+        monkeypatch.setattr(ultron_desktop._http, "post", post)
+        monkeypatch.setattr(ultron_desktop, "_port_open", lambda port: True)
         monkeypatch.setattr(ultron_desktop.time, "sleep", lambda s: None)
         monkeypatch.setattr(
             ultron_desktop, "_start_dev_hud", lambda port, out: dev.append(port)

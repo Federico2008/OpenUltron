@@ -151,6 +151,8 @@ def _fake_whisper(monkeypatch):
     made = []
 
     class WM:
+        encode = None
+
         def __init__(self, name, **kw):
             made.append((name, kw))
             self.hf_tokenizer = types.SimpleNamespace(get_vocab_size=lambda: 1)

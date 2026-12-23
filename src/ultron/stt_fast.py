@@ -8,6 +8,8 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
 
 import numpy as np
 
@@ -62,11 +64,68 @@ def open_model(name: str, threads: int = 0, like=None):
         model = fw.WhisperModel(name, **options)
     if like is not None and _words(like) == _words(model):
         model.hf_tokenizer = like.hf_tokenizer
+    full = model.encode
+    model.encode = lambda features: full(fit_window(features))
     return model
 
 
 def _words(model) -> int:
     return model.hf_tokenizer.get_vocab_size()
+
+
+WINDOW_MIN, WINDOW_SPARE = 1000, 300  # 10 ms frames
+
+
+def fit_window(features: np.ndarray) -> np.ndarray:
+    """Only as much of Whisper's 30 s window as was said, and a little silence.
+
+    The model studies the whole window however short the sentence is: most of the wait.
+    On 70 Italian phone commands (742 words) 10 s windows made 131 mistakes, 30 s ones
+    127, in 40% of the time. The spare part must be real silence, not faster-whisper's
+    zeros: those are a sound, and Whisper repeats the sentence to fill it.
+    """
+    used = np.flatnonzero(features.any(axis=tuple(range(features.ndim - 1))))
+    said = int(used[-1]) + 1 if len(used) else 0
+    width = min(features.shape[-1], max(WINDOW_MIN, said + WINDOW_SPARE))
+    out = features[..., :width].copy()
+    # Whisper's log-mel scale: silence is 8 powers of ten (here 2) under the loudest
+    # point, and never lower than -1.5.
+    out[..., said:] = max(float(out[..., :said].max()) - 2, -1.5) if said else -1.5
+    return out
+
+
+def decoding(seconds: float) -> dict[str, Any]:
+    """How hard to try on a sentence this long. By itself faster-whisper starts again up
+    to five times when it isn't sure, and may write hundreds of words for a noise: the
+    slowest of 70 commands took 9.7 s, now 2.6 s, with 134 mistakes instead of 131."""
+    return {
+        "beam_size": beam_for(seconds),
+        "temperature": 0.0,
+        "max_new_tokens": min(200, int(24 + 9 * seconds)),
+        # Longer clips are read 30 s at a time, and the timestamps say where to go on.
+        "without_timestamps": seconds < 28,
+    }
+
+
+@lru_cache(maxsize=1)
+def _voice_detector():
+    from ultron import light_whisper
+
+    light_whisper.load()
+    from faster_whisper.vad import get_vad_model
+
+    return get_vad_model()
+
+
+def is_speech(audio: np.ndarray, sure: float = 0.35) -> bool:
+    """Is somebody speaking at the end of this clip? Loud isn't enough: a game or music
+    never stops. (Silero, the detector that comes with faster-whisper: 2 ms.)"""
+    try:
+        end = audio[len(audio) % 512 :]
+        return len(end) > 0 and float(_voice_detector()(end)[-4:].max()) > sure
+    except Exception:  # a broken detector must never make Ultron deaf
+        log.exception("Voice detector failed")
+        return True
 
 
 def warm(model) -> None:
@@ -181,7 +240,7 @@ def shared_model() -> IdleModel:
         return _shared
 
 
-PAUSE_SPECULATE_S = 0.35
+PAUSE_SPECULATE_S = 0.3
 
 
 class Speculative:
@@ -192,9 +251,9 @@ class Speculative:
 
     def __init__(
         self,
-        transcribe: Callable[[np.ndarray], str],
+        transcribe: Callable[[np.ndarray], Any],
         executor: Executor | None = None,
-        abortable: Callable[[np.ndarray, Callable[[], bool]], str] | None = None,
+        abortable: Callable[[np.ndarray, Callable[[], bool]], Any] | None = None,
     ) -> None:
         self._transcribe = transcribe
         # Like `transcribe` but polls should_stop(); used for speculative runs only.
@@ -242,6 +301,15 @@ class Speculative:
         with self._lock:
             return self._audio
 
+    @property
+    def ready(self) -> Any:
+        """What the speculation found, None while there is nothing (yet)."""
+        with self._lock:
+            fut = self._future
+        if fut is None or not fut.done() or fut.cancelled() or fut.exception():
+            return None
+        return fut.result()
+
     def tick(self, voice_now: bool, silent_s: float, frames: list) -> None:
         """Per-frame bookkeeping for the listening loop (call once speech started)."""
         if voice_now:
@@ -250,7 +318,7 @@ class Speculative:
         elif silent_s > PAUSE_SPECULATE_S and self.covered is None:
             self.on_pause(np.concatenate(frames).astype(np.float32) / 32768.0)
 
-    def result(self, audio: np.ndarray) -> str:
+    def result(self, audio: np.ndarray) -> Any:
         with self._lock:
             spec, fut = self._audio, self._future
         if (

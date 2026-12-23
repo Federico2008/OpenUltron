@@ -21,6 +21,8 @@ class FakeCt2:
 
 
 class FakeWhisper:
+    encode = None
+
     def __init__(self):
         self.model = FakeCt2()
 
@@ -160,6 +162,7 @@ def test_memory_goes_back_to_windows_after_a_model_leaves(timers, monkeypatch):
 class Opened:
     """Stands in for faster_whisper.WhisperModel."""
 
+    encode = None
     on_disk = {"tiny", "small"}
     words = {"tiny": 10, "small": 10, "large-v3": 11}
 

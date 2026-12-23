@@ -12,7 +12,7 @@ pytest.importorskip("PIL")
 
 def _wait() -> None:
     for t in threading.enumerate():
-        if t is not threading.current_thread() and t.daemon:
+        if t.name == "ultron-look":
             t.join(2)
 
 
