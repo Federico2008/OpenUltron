@@ -168,10 +168,14 @@ def test_scheduler_runs_battery_in_its_own_try(monkeypatch):
     class Stop(Exception):
         pass
 
-    def stop(_):
-        raise Stop
+    class Wake:
+        def clear(self):
+            pass
 
-    monkeypatch.setattr(assistant_tools.time, "sleep", stop)
+        def wait(self, _seconds):
+            raise Stop
+
+    monkeypatch.setattr(assistant_tools, "_wake", Wake())
     with pytest.raises(Stop):
         assistant_tools._scheduler()
     assert calls == ["cal", "bat"] or calls == ["bat", "cal"]

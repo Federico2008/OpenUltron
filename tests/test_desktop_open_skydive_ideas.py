@@ -130,7 +130,7 @@ def test_click_reports_whether_the_page_changed(monkeypatch):
         + [[d._El("New issue", "Button", 5, 5, False)]]
     )
     assert "; the page changed" in d.execute("click", {"name": "Issues", "at": [5, 5]})
-    pages = iter([[d._El("Play", "Button", 5, 5, False)]] * 6)  # before + 5 looks
+    pages = iter([[d._El("Play", "Button", 5, 5, False)]] * 7)  # before + 6 looks
     assert "nothing on the page changed" in d.execute(
         "click", {"name": "Play", "at": [5, 5]}
     )
@@ -404,7 +404,7 @@ def test_look_tries_the_preferred_model_first(monkeypatch):
         tried.append(kw["json"]["model"])
         raise RuntimeError("offline")
 
-    monkeypatch.setattr(v.httpx, "post", post)
+    monkeypatch.setattr(v.llm, "_client", lambda: NS(post=post))
     assert v.look("x", "q", prompt="p", local=False, prefer="nano-omni") == ""
     assert "nano-omni" in tried[0] and len(tried) == len(v.CLOUD)
 

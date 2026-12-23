@@ -22,6 +22,30 @@ from ultron.core.paths import get_config_dir
 
 HIDDEN = "[hidden]"
 
+# Names of buttons that delete, send, buy, install or allow something, on an Italian
+# screen: they need a yes, like their English twins next to where these are used.
+# "Ordina" and "Ordina per" are not here: they sort a list.
+RISKY_IT = (
+    r"elimina\w*|cancella(?!\s+voce)|rimuovi|svuota|formatta|disinstalla|installa"
+    r"|ripristina|reimposta|invia|inoltra|manda|pubblica|acquista|compra|paga|abbonati"
+    r"|(?:completa|effettua|conferma|invia)\s+(?:l['’]\s*)?(?:ordine|acquisto)"
+    r"|procedi\s+(?:al|all['’]|con)|trasferisci|disconnetti\w*|spegni|arresta|riavvia"
+    r"|disattiva|consenti|concedi|autorizza|accetta|accetto|conferma"
+    r"|esci(?!\s+da\w*\s+(?:modalità\s+)?(?:a\s+)?schermo)"
+)
+# Buttons next to a text box that say: Enter here sends what is typed.
+SENDS_IT = (
+    r"invia|inoltra|manda|pubblica|rispondi|commenta|condividi|twitta"
+    r"|acquista|compra|paga|trasferisci"
+)
+# Fields Ultron never types into.
+SECRET_FIELD = re.compile(
+    r"pass(word|code)|\bpin\b|otp|cvv|cvc|card number|parola (d['’]ordine|chiave)"
+    r"|codice (di |d['’])?(sicurezza|verifica|accesso|segreto|conferma)"
+    r"|numero (della |di )?carta",
+    re.I,
+)
+
 _PATTERNS = [
     re.compile(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
@@ -41,14 +65,17 @@ _PATTERNS = [
         r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     ),  # JWT
 ]
-# "password: hunter2", "PIN is 4821", "api key = abc..."
+# "password: hunter2", "PIN is 4821", "api key = abc...", "la password è gatto"
 _LABELLED = re.compile(
-    r"(?i)\b(password|passcode|passwd|pwd|pin|cvv|cvc|secret|api[ _-]?key|access[ _-]?token|auth[ _-]?token)"
-    r"(\s*(?:is|:|=|-)\s*)(\S+)"
+    r"(?i)\b(password|passcode|passwd|pwd|pin|cvv|cvc|secret|api[ _-]?key|access[ _-]?token|auth[ _-]?token"
+    r"|parola d'ordine|chiave api)"
+    r"(\s*(?:\bis\b|\bè(?!\w)|\be'|:|=|-)\s*)(\S+)"
 )
-# "Your OTP is 482913", "verification code: 5521"
+# "Your OTP is 482913", "verification code: 5521", "il tuo codice di verifica è 482913"
 _OTP = re.compile(
-    r"(?i)\b(otp|one[- ]time|verification|security|login|sign[- ]?in|auth\w*|confirmation)\b"
+    r"(?i)\b(otp|one[- ]time|verification|security|login|sign[- ]?in|auth\w*|confirmation"
+    r"|codice (?:di |d'|per )?(?:verifica|sicurezza|accesso|conferma|autenticazione|attivazione"
+    r"|otp|temporaneo|monouso)|(?:tuo|usa il|inserisci il) codice)\b"
     r"([^.\n\d]{0,40}?)\b(\d{4,8})\b"
 )
 _CARD = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
@@ -110,9 +137,21 @@ DB_PATH = get_config_dir() / "ultron.db"
 _lock = threading.Lock()
 
 
+_open: dict[Any, sqlite3.Connection] = {}  # the one connection, by its path
+
+
 def db() -> sqlite3.Connection:
+    """The database, kept open. Use it inside `with _lock, db() as con` only."""
+    if (con := _open.get(DB_PATH)) is not None:
+        return con
+    for old in _open.values():
+        old.close()
+    _open.clear()
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH, timeout=10)
+    con = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
+    # A write then no longer waits for the disk (a slow one takes ~50 ms each time).
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
     con.executescript(
         """
         CREATE TABLE IF NOT EXISTS actions (ts REAL, channel TEXT, tool TEXT, args TEXT, result TEXT);
@@ -121,6 +160,7 @@ def db() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
         """
     )
+    _open[DB_PATH] = con
     return con
 
 

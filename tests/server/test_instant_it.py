@@ -13,7 +13,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 from ultron import lang  # noqa: E402
-from ultron.server import instant_it, ultron_brain  # noqa: E402
+from ultron.server import instant_it, quick_it, ultron_brain  # noqa: E402
 
 SERVER = pathlib.Path(ultron_brain.__file__).parent
 
@@ -38,6 +38,16 @@ def stubs(monkeypatch):
         monkeypatch.setattr(ultron_brain, name, lambda on, n=name: f"helper:{n}({on})")
     for name in ("_forget_voice", "_voice_setup", "_restart"):
         monkeypatch.setattr(ultron_brain, name, lambda n=name: f"helper:{n}()")
+    for name in (
+        "weather",
+        "agenda",
+        "reminders",
+        "timer",
+        "remind_in",
+        "remind_at",
+        "wake",
+    ):
+        monkeypatch.setattr(quick_it, name, lambda *a, n=name: f"quick:{n}")
     return calls
 
 
@@ -111,7 +121,7 @@ TABLE = [
     ("blocca il PC", ("lock_pc", {})),
     ("blocca il computer", ("lock_pc", {})),
     ("apri Chrome", ("open_app", {"name": "chrome"})),
-    ("apri la calcolatrice", ("open_app", {"name": "calc"})),
+    ("apri la calcolatrice", ("open_app", {"name": "calculator"})),
     ("apri il blocco note", ("open_app", {"name": "notepad"})),
     (
         "cosa c'è sullo schermo",
@@ -146,6 +156,22 @@ TABLE = [
     ("quanta memoria è occupata?", ("ram_report", {})),
     ("quali programmi usano la RAM?", ("ram_report", {})),
     ("rapporto della memoria", ("ram_report", {})),
+    # answers that need no model (quick_it)
+    ("che tempo fa domani a Verona?", "quick:weather"),
+    ("domani piove?", "quick:weather"),
+    ("meteo Roma", "quick:weather"),
+    ("che impegni ho domani?", "quick:agenda"),
+    ("cosa ho in calendario", "quick:agenda"),
+    ("che promemoria ho?", "quick:reminders"),
+    ("imposta un timer di dieci minuti", "quick:timer"),
+    ("ricordami tra mezz'ora di chiamare Marco", "quick:remind_in"),
+    ("ricordami di chiamare Marco tra 20 minuti", "quick:remind_in"),
+    ("ricordami domani alle 8 di prendere il libro", "quick:remind_at"),
+    ("ricordami di prendere il libro alle 18:30", "quick:remind_at"),
+    ("svegliami alle sette e mezza", "quick:wake"),
+    ("metti una sveglia per le 7", "quick:wake"),
+    # sites, when no app has the name
+    ("apri YouTube", ("open_website", {"url_or_search": "youtube.com"})),
 ]
 
 
@@ -337,7 +363,10 @@ def test_every_english_pattern_has_an_italian_twin(it, stubs):
 def test_plain_text_rules_change_nothing_on_the_pc(it, stubs):
     """A rule that answers with bare text skips the WhatsApp yes: it may only tell the
     time or the date, or turn something off. Anything else must be a tool or _Local."""
-    free = {"helper:_pilot(False)", "helper:_vision(False)"}
+    free = {
+        *("helper:_pilot(False)", "helper:_vision(False)"),
+        *("quick:weather", "quick:agenda", "quick:reminders"),  # they only read
+    }
     clock = ("It's", "Today is", "Sono le", "È ", "Oggi è")
     for rules, samples in (
         (ultron_brain._INSTANT, EN_SAMPLES),

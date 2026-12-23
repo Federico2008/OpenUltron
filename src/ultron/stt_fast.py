@@ -9,7 +9,7 @@ from collections.abc import Callable
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 
@@ -238,6 +238,28 @@ def shared_model() -> IdleModel:
         if _shared is None:
             _shared = IdleModel(open_model(stt_config().stt_model))
         return _shared
+
+
+def clip(source: str | BinaryIO) -> np.ndarray:
+    """A sound file as the samples Whisper wants (16 kHz, one channel)."""
+    from ultron import light_whisper
+
+    return light_whisper.load().decode_audio(source)
+
+
+def write_down(audio: np.ndarray, language: str | None = None) -> str:
+    """What is said in a recorded clip, as quickly as from the microphone. A clip with
+    nobody speaking in it is not studied at all."""
+    cfg = stt_config()
+    segments, _ = shared_model().transcribe(
+        audio,
+        language=language or cfg.language,
+        vad_filter=True,
+        initial_prompt=cfg.hints,
+        hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None,
+        **decoding(len(audio) / 16000),
+    )
+    return " ".join(t for seg in segments if (t := seg.text.strip()))
 
 
 PAUSE_SPECULATE_S = 0.3

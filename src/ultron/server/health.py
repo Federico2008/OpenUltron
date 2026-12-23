@@ -44,7 +44,7 @@ def check() -> str:
     """Score the PC and Ultron (0-100 each part) and say the weakest spot."""
     from ultron.server import ultron_brain
 
-    st = ultron_brain.machine_stats(sample=0.5)
+    st = ultron_brain.machine_stats(sample=0.2)
     items = [
         ("Processore", 100 - st["cpu"], f"occupato al {st['cpu']:.0f}%"),
         (

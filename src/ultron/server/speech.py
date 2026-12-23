@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-import os
+from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
 from typing import Any
 
@@ -27,20 +27,21 @@ def available() -> bool:
     return find_spec("faster_whisper") is not None
 
 
-def transcribe(audio: Any, language: str | None) -> tuple[str, str]:
-    """(text, language) of a clip. The model loads now and leaves memory by itself."""
-    from ultron import stt_fast
+def transcribe(data: bytes, language: str | None) -> dict[str, Any]:
+    """The words of a clip, unless another voice than the owner's says them. The model
+    loads now and leaves memory by itself."""
+    from ultron import stt_fast, voice_id
 
-    cfg = stt_fast.stt_config()
-    model = stt_fast.shared_model()
-    segments, info = model.transcribe(
-        audio,
-        language=language or cfg.language,
-        initial_prompt=cfg.hints,
-        hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None,
-        beam_size=1,
-    )
-    return "".join(seg.text for seg in segments).strip(), info.language
+    audio = stt_fast.clip(io.BytesIO(data))
+    if not voice_id.active():
+        return {"text": stt_fast.write_down(audio, language)}
+    # Whose voice it is is checked while the words are read, not before.
+    with ThreadPoolExecutor(1, "voice-id") as pool:
+        owner = pool.submit(voice_id.is_owner, audio)
+        text = stt_fast.write_down(audio, language)
+        if not owner.result():
+            return {"text": "", "ignored": "not the owner's voice"}
+    return {"text": text}
 
 
 def _too_big() -> HTTPException:
@@ -70,25 +71,15 @@ async def transcribe_speech(request: Request) -> dict[str, Any]:
     if len(data) > MAX_UPLOAD_BYTES:
         raise _too_big()
 
-    from ultron import voice_id
-
+    language = str(form.get("language") or "") or lang.current()
     try:
-        if voice_id.active():  # learned the owner's voice: ignore anyone else
-            from ultron import light_whisper
-
-            decode = light_whisper.load().decode_audio
-            clip = await asyncio.to_thread(decode, io.BytesIO(data))
-            if not await asyncio.to_thread(voice_id.is_owner, clip):
-                return {"text": "", "ignored": "not the owner's voice"}
-        text, language = await asyncio.to_thread(
-            transcribe, io.BytesIO(data), str(form.get("language") or "") or None
-        )
+        said = await asyncio.to_thread(transcribe, data, language)
     except Exception as exc:
         logger.exception("Speech transcription failed")
         raise HTTPException(
             status_code=500, detail=f"Speech transcription failed: {exc}"
         ) from exc
-    return {"text": text, "language": language}
+    return {"language": language, **said}
 
 
 @speech_router.get("/health")

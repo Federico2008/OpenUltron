@@ -331,6 +331,13 @@ def _do(  # noqa: ANN001
         time.sleep(a["ms"] / 1000)
         return f"waited {a['ms']} ms"
     if cmd == "open":
+        from ultron.server import pc_control
+
+        key = a["text"].lower()
+        if key in pc_control.SITES and not pc_control.known_app(key):
+            site = pc_control.SITES[key]
+            args = {"url_or_search": site}
+            return run_tool(conv, "open_website", args, f"{said} ({site})")
         if _SITE.match(a["text"]):
             return run_tool(conv, "open_website", {"url_or_search": a["text"]}, said)
         return run_tool(conv, "open_app", {"name": a["text"]}, said)
@@ -353,8 +360,11 @@ def _do(  # noqa: ANN001
 
 # "open Calculator" / "open Calculator and add 12 and 30": the open needs no model
 _OPEN_FIRST = re.compile(
-    r"^(?:please\s+)?(?:open|launch|start|go to)\s+(.+?)"
-    r"(?:\s*(?:,|\band then\b|\band\b)\s+(.+?))?[.!]?$",
+    r"^(?:please\s+|per favore,?\s+)?"
+    r"(?:open|launch|start|go to|apri(?:mi)?|avvia|lancia|vai su)"
+    r"\s+(?:(?:il|lo|la)\s+|l['’]\s*)?(.+?)"
+    r"(?:\s*(?:,(?:\s*(?:e\s+)?poi\b)?|\band then\b|\band\b|\be poi\b|\be\b|\bpoi\b)"
+    r"\s+(.+?))?[.!]?$",
     re.I,
 )
 _NUMS = re.compile(r"\d[\d,.]*\d|\d")

@@ -196,6 +196,23 @@ _ALIASES = {
     "control panel": "control",
 }
 
+# Italian names of the apps above (and of processes to close).
+ITALIAN = {
+    "calcolatrice": "calculator",
+    "blocco note": "notepad",
+    "blocconote": "notepad",
+    "esplora file": "explorer",
+    "esplora risorse": "explorer",
+    "gestione risorse": "explorer",
+    "impostazioni": "settings",
+    "gestione attività": "task manager",
+    "gestione attivita": "task manager",
+    "terminale": "terminal",
+    "prompt dei comandi": "cmd",
+    "pannello di controllo": "control panel",
+    "disegno": "paint",
+}
+
 
 # -- helpers -------------------------------------------------------------------
 
@@ -210,7 +227,72 @@ def _app_dirs() -> list[Path]:
     ]
 
 
-def _start_menu_shortcuts() -> dict[str, Path]:
+# Well-known sites, opened without asking the model when no app has that name.
+SITES = {  # name -> address
+    "youtube": "youtube.com",
+    "gmail": "mail.google.com",
+    "google": "google.com",
+    "google maps": "google.com/maps",
+    "instagram": "instagram.com",
+    "facebook": "facebook.com",
+    "tiktok": "tiktok.com",
+    "tik tok": "tiktok.com",
+    "twitter": "twitter.com",
+    "reddit": "reddit.com",
+    "netflix": "netflix.com",
+    "twitch": "twitch.tv",
+    "spotify": "spotify.com",
+    "amazon": "amazon.it",
+    "wikipedia": "it.wikipedia.org",
+    "github": "github.com",
+    "chatgpt": "chatgpt.com",
+    "whatsapp web": "web.whatsapp.com",
+}
+_APPS: dict[str, Any] = {"at": -1e9, "found": {}}  # the last look at the Start Menu
+
+
+def _start_menu_shortcuts(newer_than: float = 300) -> dict[str, Path]:
+    """What `_find_shortcuts` found in the last *newer_than* seconds, or finds now."""
+    if time.monotonic() - _APPS["at"] > newer_than:
+        _APPS.update(at=time.monotonic(), found=_find_shortcuts())
+    return _APPS["found"]
+
+
+def _shortcut(key: str) -> Path | None:
+    """The app of that name, or whose name contains it. One installed just now counts:
+    when it isn't there, or isn't there any more, look again."""
+    for age in (300, 3):
+        lnks = _start_menu_shortcuts(age)
+        if key in lnks and not lnks[key].exists():
+            continue
+        if key in lnks:
+            return lnks[key]
+        partial = [p for n, p in lnks.items() if key in n]
+        if (
+            _MAC
+        ):  # whole words first, then the shortest name: "codex" -> Codex, not CodexBar
+            partial.sort(
+                key=lambda p: (
+                    not re.search(rf"\b{re.escape(key)}\b", p.stem.lower()),
+                    len(p.stem),
+                )
+            )
+        if partial:
+            return partial[0]
+    return None
+
+
+def known_app(key: str) -> bool:
+    """Is it surely an app of this PC? "open photoshop" names Adobe Photoshop 2026; a
+    word that several apps share, or a site, is no sure answer."""
+    apps = _start_menu_shortcuts()
+    if key in _ALIASES or key in apps:
+        return True
+    named = [n for n in apps if re.search(rf"\b{re.escape(key)}\b", n)]
+    return len(named) == 1 and len(key) >= 4 and key not in SITES
+
+
+def _find_shortcuts() -> dict[str, Path]:
     """App name -> what opens it: Start Menu shortcuts on Windows, installed apps on macOS."""
     if _MAC:
         # One level only: an .app bundle nests its own helper apps.
@@ -237,6 +319,7 @@ def _match_processes(name: str) -> list[psutil.Process]:
     from ultron.server.app_tracker import _NAMES
 
     want = name.lower().strip().removesuffix(".exe")
+    want = ITALIAN.get(want, want)
     exe_targets = {k for k, v in _NAMES.items() if want in v.lower() or want == k}
     exe_targets.add(_ALIASES.get(want, want))
     procs = []
@@ -315,10 +398,14 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         target = str(args.get("name", "")).strip()
         # "the Edge browser", "Calculator app" -> "edge", "calculator"
         key = re.sub(
-            r"^(the|my)\s+|\s+(browser|app|application|program)$", "", target.lower()
+            r"^(the|my|il|lo|la|l['’]|app|applicazione|programma)\s*\b"
+            r"|\s+(browser|app|application|program|applicazione|programma)$",
+            "",
+            target.lower(),
         ).strip()
+        key = ITALIAN.get(key, key)
         # Already open? Bring it forward rather than start one more copy each time.
-        if not re.search(r"\bnew\b|\banother\b", said, re.I) and (
+        if not re.search(r"\b(new|another|nuov[ao]|un'?altr[ao])\b", said, re.I) and (
             hwnd := _running(key)
         ):
             from ultron.server.desktop_control import focus
@@ -328,19 +415,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         if key in _ALIASES and not _MAC:  # the list holds Windows targets
             open_path(_ALIASES[key])  # a fixed allow-list target
             return f"Opened {target}."
-        lnks = _start_menu_shortcuts()
-        hit = lnks.get(key)
-        if hit is None:
-            partial = [p for n, p in lnks.items() if key in n]
-            if _MAC:  # whole words first, then the shortest name: "codex" -> Codex, not CodexBar
-                partial.sort(
-                    key=lambda p: (
-                        not re.search(rf"\b{re.escape(key)}\b", p.stem.lower()),
-                        len(p.stem),
-                    )
-                )
-            hit = partial[0] if partial else None
-        if hit:
+        if hit := _shortcut(key):
             open_path(str(hit))  # noqa: S606 -- a Start Menu shortcut / installed app
             return f"Opened {hit.stem}."
         return f"I couldn't find an app called {target} on this PC."

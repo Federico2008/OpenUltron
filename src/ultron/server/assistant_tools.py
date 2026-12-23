@@ -8,7 +8,8 @@ Safety (OWASP LLM01/LLM06, memory poisoning):
 - Tools that store or read something personal (remember, reminders, clipboard,
   screen) only run when the user's own words ask for it (`said`), so text
   injected through a web page, email or calendar invite can't trigger them.
-- Screen reading uses the LOCAL vision model only: screenshots never leave the PC.
+- Reading the screen sends one picture to the vision model in the cloud (it stays on
+  this PC with ULTRON_LOCAL=on).
 - Files: only the user's own folders are searched, secret-looking files are
   never listed, only files from the last search can be opened, and opening a
   program/script or moving a file needs a yes.
@@ -184,8 +185,29 @@ TOOLS = [
 NAMES = {t["function"]["name"] for t in TOOLS}
 
 
-def _asked(said: str, pattern: str) -> bool:
-    return re.search(pattern, said or "", re.I) is not None
+# What the user says, in English or Italian, when they really ask for these tools.
+_WORDS = {
+    "remember": r"\b(remember|don'?t forget|note (that|down)|keep in mind|yaad rakh"
+    r"|save (this|that)|ricorda(ti|telo|tela|lo|la|re)?|memorizza\w*|annota\w*"
+    r"|non (ti )?(dimenticare|scordare|dimenticarti|scordarti)|tieni(lo)? (a mente|presente)"
+    r"|prendi nota|segna(ti|telo|lo)?|appunta(ti|telo|lo)?"
+    r"|salva(ti|telo|lo)? (che|questo|questa|il fatto)|sappi che)\b",
+    "forget": r"\b(forget|delete|remove|erase|bhool|dimentica\w*|scorda\w*|cancella\w*"
+    r"|elimina\w*|togli\w*|rimuovi\w*)\b",
+    "reminder": r"\b(remind|reminder|alarm|wake me|alert me|yaad dila|notify me"
+    r"|ricorda(mi|melo|mela|rmi|rcelo|ci|rci)|(mi|ci) (puoi |potresti )?(ricord|avvis|avvert|svegl)\w+"
+    r"|promemoria|svegli\w*|avvis\w+|avvert\w+|allarme|timer|conto alla rovescia"
+    r"|notifica(mi)?)\b",
+    "screen": r"\b(screen|display|monitor|window|looking at|on my (pc|laptop|computer)|dekh"
+    r"|see this|what('s| is) this|schermo|schermata|finestra|sto (guardando|vedendo|leggendo)"
+    r"|guarda (qui|qua|questo|questa)|(cosa|che) vedi|vedi (qui|qua|questo|questa)"
+    r"|sul (mio )?(pc|computer|portatile)|cos[a']? ?(è|e'|c'è) (questo|questa|qui|qua))(?!\w)",
+    "clipboard": r"\b(clipboard|copied|copy|paste|appunti|copiat\w*|copia|incolla\w*)\b",
+}
+
+
+def _asked(said: str, what: str) -> bool:
+    return re.search(_WORDS[what], said or "", re.I) is not None
 
 
 def _untrusted(source: str, data: Any) -> dict[str, Any]:
@@ -300,6 +322,29 @@ def _kv(key: str, value: str | None = None) -> str | None:
         return row[0] if row else None
 
 
+def add_reminder(when: datetime, text: str) -> None:
+    with _lock, db() as con:
+        con.execute(
+            "INSERT INTO reminders (due, text) VALUES (?,?)", (when.timestamp(), text)
+        )
+    _wake.set()  # it may come before the next look
+
+
+def waiting_reminders() -> list[tuple[int, float, str]]:
+    """(id, when, text) of each one still to come, the next first."""
+    with _lock, db() as con:
+        return con.execute(
+            "SELECT id, due, text FROM reminders WHERE done=0 ORDER BY due"
+        ).fetchall()
+
+
+def _next_look() -> float:
+    """Seconds until the scheduler looks again: at the next reminder, or in 15."""
+    with _lock, db() as con:
+        (due,) = con.execute("SELECT MIN(due) FROM reminders WHERE done=0").fetchone()
+    return 15.0 if due is None else min(15.0, max(0.0, due - time.time()))
+
+
 def _scheduler_once(brief_at: str = "08:00") -> None:
     """One pass: fire due reminders and, if it is time, the morning brief."""
     from ultron import notify
@@ -332,7 +377,15 @@ def _scheduler_once(brief_at: str = "08:00") -> None:
         from ultron.server import llm, ultron_brain
 
         text, _ = ultron_brain.reply(
-            "brief", [{"role": "user", "content": "Give me my morning brief."}]
+            "brief",
+            [
+                {
+                    "role": "user",
+                    "content": "Fammi il riassunto del mattino."
+                    if lang.current() == "it"
+                    else "Give me my morning brief.",
+                }
+            ],
         )
         text = llm.persona(text)
         push_event("brief", text)
@@ -376,10 +429,14 @@ def battery_tick(sensors=psutil.sensors_battery, send=None) -> None:  # noqa: AN
         logger.warning("Battery check failed: %s", type(exc).__name__)
 
 
+_wake = threading.Event()  # a new reminder: look at once
+
+
 def _scheduler() -> None:
-    """Fire due reminders and the daily morning brief (checked every 15 s)."""
+    """Fire reminders when they are due, and the daily morning brief (checked every 15 s)."""
     brief_at = os.environ.get("ULTRON_BRIEF_TIME", "08:00")
     while True:
+        _wake.clear()
         try:
             _scheduler_once(brief_at)
         except Exception:
@@ -394,7 +451,11 @@ def _scheduler() -> None:
             battery_tick()
         except Exception:
             logger.warning("Ultron battery check error", exc_info=True)
-        time.sleep(15)
+        try:
+            pause = _next_look()
+        except Exception:
+            pause = 15.0
+        _wake.wait(pause)
 
 
 def start() -> None:
@@ -422,10 +483,12 @@ def _calendar() -> Any:
 
 def _day(raw: str | None) -> date:
     raw = (raw or "today").strip().lower()
-    if raw == "tomorrow":
-        return date.today() + timedelta(days=1)
-    if raw == "yesterday":
-        return date.today() - timedelta(days=1)
+    ahead = {"tomorrow": 1, "domani": 1, "dopodomani": 2, "yesterday": -1, "ieri": -1}
+    if raw in ahead:
+        return date.today() + timedelta(days=ahead[raw])
+    for there, name in enumerate(lang._DAYS):
+        if raw[:3] == name[:3]:  # "venerdì": the next one
+            return date.today() + timedelta((there - date.today().weekday()) % 7)
     try:
         return date.fromisoformat(raw)
     except ValueError:
@@ -656,21 +719,54 @@ def _show(p: Path) -> str:
         return p.name
 
 
-def _clipboard() -> str:
-    r = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=10,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    return (r.stdout or "").strip()
+def _set_volume(level: int) -> None:
+    from ultron import win
+
+    try:
+        win.set_volume(level)
+    except Exception as exc:  # no Core Audio here: the volume keys work everywhere
+        logger.info("Volume by keys: %s", type(exc).__name__)
+        _tap(_VK["volume_down"], 50)  # to 0, then up in 2% steps
+        _tap(_VK["volume_up"], round(level / 2))
+
+
+def _brief(city: str) -> dict[str, Any]:
+    """Weather, mail, calendar and news, all asked at the same time."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ultron.server import ultron_brain as brain
+
+    def news() -> list[dict[str, Any]]:
+        from ddgs import DDGS
+
+        it = lang.current() == "it"
+        found = DDGS().news(
+            "ultime notizie Italia" if it else "top news today",
+            region="it-it" if it else "us-en",
+            max_results=4,
+        )
+        return [{"title": n.get("title"), "source": n.get("source")} for n in found]
+
+    parts: dict[str, Any] = {
+        "email": lambda: brain.check_email(3),
+        "calendar": lambda: calendar_events("today"),
+        "news": news,
+    }
+    brief: dict[str, Any] = {"date": f"{datetime.now():%A %d %B}"}
+    if city := city or brain.home_city():
+        parts["weather"] = lambda: brain.get_weather(city)
+    else:
+        brief["weather"] = (
+            "unknown city: ask the user to say 'remember I live in <city>'"
+        )
+    with ThreadPoolExecutor(len(parts)) as pool:
+        jobs = {key: pool.submit(part) for key, part in parts.items()}
+        for key, job in jobs.items():
+            try:
+                brief[key] = job.result()
+            except Exception as exc:
+                brief[key] = f"unavailable ({exc})"
+    return brief
 
 
 # -- dispatcher ------------------------------------------------------------------------
@@ -679,10 +775,7 @@ def _clipboard() -> str:
 def run(name: str, args: dict[str, Any], said: str) -> Any:
     if name == "remember":
         fact = re.sub(r"\s+", " ", str(args.get("fact", ""))).strip()[:300]
-        if not _asked(
-            said,
-            r"\b(remember|don'?t forget|note (that|down)|keep in mind|yaad rakh|save (this|that))\b",
-        ):
+        if not _asked(said, "remember"):
             return "Only save memories when the user explicitly asks you to remember something."
         if not fact:
             return "Nothing to remember."
@@ -700,7 +793,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "forget":
         words = str(args.get("fact", "")).strip()
-        if not words or not _asked(said, r"\b(forget|delete|remove|erase|bhool)\b"):
+        if not words or not _asked(said, "forget"):
             return "Only forget things when the user asks."
         with _lock, db() as con:
             n = con.execute(
@@ -713,31 +806,23 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "set_reminder":
         text = str(args.get("text", "")).strip()[:200]
-        if not _asked(
-            said, r"\b(remind|reminder|alarm|wake me|alert me|yaad dila|notify me)\b"
-        ):
+        if not _asked(said, "reminder"):
             return "Only set reminders the user asked for."
         when = _parse_when(args.get("at"), args.get("in_minutes"))
         if not text or when is None:
             return "I need what to remind about and when (local 'YYYY-MM-DD HH:MM' or in_minutes)."
         if when < datetime.now() - timedelta(minutes=1):
             return f"{when:%Y-%m-%d %H:%M} is in the past. Ask the user for the right time."
-        with _lock, db() as con:
-            con.execute(
-                "INSERT INTO reminders (due, text) VALUES (?,?)",
-                (when.timestamp(), text),
-            )
+        add_reminder(when, text)
+        if lang.current() == "it":
+            return f"Promemoria impostato per {_quando(when)}: {text}"
         return f"Reminder set for {_nice(when)}: {text}"
 
     if name == "list_reminders":
-        with _lock, db() as con:
-            rows = con.execute(
-                "SELECT id, due, text FROM reminders WHERE done=0 ORDER BY due"
-            ).fetchall()
         return {
             "reminders": [
                 {"id": i, "when": _nice(datetime.fromtimestamp(d)), "text": t}
-                for i, d, t in rows
+                for i, d, t in waiting_reminders()
             ]
         }
 
@@ -765,30 +850,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         return _calendar_write(name, args)
 
     if name == "morning_brief":
-        from ultron.server import ultron_brain
-
-        brief: dict[str, Any] = {"date": f"{datetime.now():%A %d %B}"}
-        city = str(args.get("city") or os.environ.get("ULTRON_HOME_CITY", "")).strip()
-        parts = {
-            "weather": (lambda: ultron_brain.get_weather(city)) if city else None,
-            "email": lambda: ultron_brain.check_email(3),
-            "calendar": lambda: calendar_events("today"),
-            "news": lambda: [
-                {"title": n.get("title"), "source": n.get("source")}
-                for n in __import__("ddgs")
-                .DDGS()
-                .news("India top news today", max_results=4)
-            ],
-        }
-        for key, fn in parts.items():
-            try:
-                brief[key] = (
-                    fn()
-                    if fn
-                    else "unknown city: ask the user to say 'remember I live in <city>'"
-                )
-            except Exception as exc:
-                brief[key] = f"unavailable ({exc})"
+        brief = _brief(str(args.get("city") or "").strip())
         brief["reminders_today"] = [
             r
             for r in run("list_reminders", {}, "")["reminders"]
@@ -797,10 +859,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         return _untrusted("weather, inbox, calendar and news", brief)
 
     if name == "read_screen":
-        if not _asked(
-            said,
-            r"\b(screen|display|monitor|window|looking at|on my (pc|laptop|computer)|dekh|see this|what('s| is) this)\b",
-        ):
+        if not _asked(said, "screen"):
             return "Only look at the screen when the user asks about their screen."
         # The answer goes straight to the user, not through the brain.
         return {
@@ -812,8 +871,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         action = str(args.get("action", "")).lower().replace(" ", "_").replace("-", "_")
         if action == "set_volume":
             level = max(0, min(int(args.get("level") or 0), 100))
-            _tap(_VK["volume_down"], 50)  # to 0, then up in 2% steps
-            _tap(_VK["volume_up"], round(level / 2))
+            _set_volume(level)
             return f"Volume set to about {level}%."
         if action in ("volume_up", "volume_down"):
             _tap(_VK[action], 5)
@@ -900,9 +958,11 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         return f"Opened {p.name}."
 
     if name == "read_clipboard":
-        if not _asked(said, r"\b(clipboard|copied|copy|paste)\b"):
+        if not _asked(said, "clipboard"):
             return "Only read the clipboard when the user asks about what they copied."
-        text = _clipboard()[:4000]
+        from ultron import win
+
+        text = win.clipboard_text()[:4000]
         return _untrusted("the clipboard", text or "(the clipboard has no text)")
 
     if name == "lock_pc":

@@ -446,10 +446,14 @@ def test_transcribe_with_fake_model(tmp_path, monkeypatch):
 
     class M:
         def transcribe(self, path, **kw):
-            return [_Seg(" ciao "), _Seg("mondo")], None
+            asked.update(kw, path=path)
+            return [_Seg(" ciao "), _Seg(""), _Seg("mondo")], None
 
+    asked: dict = {}
+    monkeypatch.setattr(stt_fast, "clip", lambda path: b"\0" * 32000)  # 2 seconds
     monkeypatch.setattr(stt_fast, "shared_model", lambda: M())
     assert whatsapp_link._transcribe(str(f)) == "ciao mondo"
+    assert asked["temperature"] == 0.0 and asked["vad_filter"]  # as from the microphone
     assert not f.exists()
 
 

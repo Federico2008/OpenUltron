@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from fastapi import FastAPI
 
@@ -32,9 +33,10 @@ def create_app() -> FastAPI:
 def start_helpers() -> None:
     """What runs beside the API: voice, app usage, WhatsApp, reminders."""
     from ultron import trim, ultron_voice, whatsapp_link
-    from ultron.server import app_tracker, assistant_tools
+    from ultron.server import app_tracker, assistant_tools, ultron_brain
 
     ultron_voice.warm()  # first spoken reply otherwise waits on the imports
+    threading.Thread(target=ultron_brain.get_ready, name="ready", daemon=True).start()
     app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
     # Before the scheduler: its first pass sends the reminders that came due while
     # the PC was off, and WhatsApp must already be there to take them.

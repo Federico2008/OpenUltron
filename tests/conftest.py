@@ -37,3 +37,12 @@ def _no_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("PROVIDER", "API_BASE", "BRAIN_MODEL", "PILOT_MODEL", "LOCAL"):
         monkeypatch.delenv(f"ULTRON_{name}", raising=False)
     monkeypatch.setattr(llm, "_DOWN", {})
+    monkeypatch.setattr(llm, "_SLOW", {})
+
+
+@pytest.fixture(autouse=True)
+def _no_known_apps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The list of installed apps is kept a while: never from one test to the next."""
+    from ultron.server import pc_control
+
+    monkeypatch.setattr(pc_control, "_APPS", {"at": -1e9, "found": {}})

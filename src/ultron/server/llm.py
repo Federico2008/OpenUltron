@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import re
 import threading
 import time
@@ -184,6 +185,28 @@ _NO_ROUTE = (httpx.ConnectError, httpx.ConnectTimeout)
 _CLOSED = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 
 
+_used = {"at": -1e9}  # when a connection to the cloud was last open (time.monotonic)
+
+
+def warm() -> None:
+    """Open the connection to the first provider while the user is still speaking, so
+    the question doesn't wait for it. It sends no key and nothing else; never raises."""
+    if time.monotonic() - _used["at"] < 45:
+        return  # still open since the last time
+    if not (first := targets()[:1]):
+        return
+    _used["at"] = time.monotonic()
+
+    def knock() -> None:
+        try:
+            _client().head(first[0].url.removesuffix("/chat/completions"))
+        except Exception as exc:
+            _used["at"] = -1e9
+            logger.debug("Warm-up failed: %s", type(exc).__name__)
+
+    threading.Thread(target=knock, name="ultron-warm", daemon=True).start()
+
+
 def _status(exc: BaseException) -> int:
     return getattr(getattr(exc, "response", None), "status_code", 0)
 
@@ -212,6 +235,7 @@ def _chunks(target: Target, body: dict[str, Any], think: bool) -> Iterator[dict]
             json={**body, **more, "model": target.model},
             headers={"Authorization": f"Bearer {target.key}"},
         ) as r:
+            _used["at"] = time.monotonic()
             if more and r.status_code in (400, 422):
                 continue  # a model that doesn't know the thinking switch
             r.raise_for_status()
@@ -247,6 +271,55 @@ def _gather(calls: dict[int, dict], delta: dict[str, Any]) -> None:
         call["function"]["arguments"] += fn.get("arguments") or ""
 
 
+class _Try:
+    """One model being asked, on a thread of its own: what it sends goes into *inbox* as
+    (this try, chunk), then (this try, None), or the exception that ended it."""
+
+    def __init__(
+        self,
+        target: Target,
+        body: dict[str, Any],
+        think: bool,
+        inbox: queue.SimpleQueue,
+    ) -> None:
+        self.target, self.stopped = target, False
+        self._args = (target, body, think)
+        self._inbox = inbox
+        threading.Thread(target=self._run, name="ultron-model", daemon=True).start()
+
+    def _run(self) -> None:
+        end: BaseException | None = None
+        try:
+            for chunk in _chunks(*self._args):
+                if self.stopped:
+                    return  # leaving the loop closes the connection
+                self._inbox.put((self, chunk))
+        except Exception as exc:
+            end = exc
+        self._inbox.put((self, end))
+
+
+HEDGE_S = 3.5  # no word after this long: ask another model too, the first to speak wins
+HEDGE_LONG_S = 8.0  # a model that thinks first, or that the user picked
+_SLOW: dict[str, int] = {}  # model -> times in a row another one was faster
+
+
+def _another(line: list[Target], running: list[_Try]) -> Target:
+    """Who to ask next: another provider rather than the one being slow."""
+    busy = {t.target.provider for t in running}
+    t = next((t for t in line if t.provider not in busy), line[0])
+    line.remove(t)
+    return t
+
+
+def _overtaken(t: Target) -> None:
+    """It was too slow: the next questions go to the others first. The longer it stays
+    slow, the longer it rests (1 to 15 minutes)."""
+    times = _SLOW[t.model] = _SLOW.get(t.model, 0) + 1
+    _DOWN[t.model] = time.monotonic() + min(60 * 2 ** (times - 1), 900)
+    logger.info("%s (%s) was too slow", t.provider, t.model)
+
+
 def stream(  # -> Generator[str, None, dict]
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
@@ -257,7 +330,10 @@ def stream(  # -> Generator[str, None, dict]
     temperature: float = 0.2,
 ):
     """Answer the messages: yields text as it comes, returns the whole message
-    (content and tool_calls). Raises NoAnswer when nothing could answer."""
+    (content and tool_calls). Raises NoAnswer when nothing could answer.
+
+    A model that can't answer hands over to the next; one that is only slow gets
+    company, and whoever speaks first is heard."""
     think = (effort or os.environ.get("ULTRON_BRAIN_EFFORT", "none")) != "none"
     body = {
         "messages": lang.mask_messages(messages),  # last hop: no real name leaves
@@ -272,46 +348,83 @@ def stream(  # -> Generator[str, None, dict]
         for t in everyone
         if max(_DOWN.get(t.provider, 0), _DOWN.get(t.model, 0)) <= now
     ] or everyone
-    queue, dead, again = list(line), set(), set()
+    picked = model or keys.get("ULTRON_BRAIN_MODEL")
+    patience = HEDGE_LONG_S if think or picked else HEDGE_S
+    line, inbox = list(line), queue.SimpleQueue()
+    running: list[_Try] = []
+    again: set[Target] = set()
     failed: dict[str, BaseException] = {}  # provider -> its last failure
-    while queue:
-        t = queue.pop(0)
-        if t.provider in dead:
-            continue
-        content, calls, asked = "", {}, time.time()
-        try:
-            for chunk in _chunks(t, body, think):
-                if LAST.get("asked") != asked:  # the first one
-                    ms = int((time.time() - asked) * 1000)
-                    LAST.update(asked=asked, model=chunk.get("model") or t.model, ms=ms)
-                choice = (chunk.get("choices") or [{}])[0]
-                delta = choice.get("delta") or choice.get("message") or {}
-                if delta.get("content"):
-                    content += delta["content"]
-                    yield delta["content"]
-                _gather(calls, delta)
-        except Exception as exc:
-            if content or calls:
-                raise
-            if isinstance(exc, _CLOSED) and t not in again:
-                again.add(t)  # the kept connection had been closed: a new one works
-                queue.insert(0, t)
+    heard: _Try | None = None  # the one that speaks
+    content, calls, asked = "", {}, time.monotonic()
+    try:
+        while running or line:
+            if not running:
+                running.append(_Try(_another(line, running), body, think, inbox))
+                since = time.monotonic()
+            wait = None
+            if line and heard is None:
+                wait = max(0.0, since + patience - time.monotonic())
+            try:
+                who, chunk = inbox.get(timeout=wait)
+            except queue.Empty:
+                running.append(_Try(_another(line, running), body, think, inbox))
+                since = time.monotonic()
                 continue
-            failed[t.provider] = exc
-            whole, seconds = _rest(exc)
-            _DOWN[t.provider if whole else t.model] = time.monotonic() + seconds
-            why = _status(exc) or type(exc).__name__  # never the URL or the key
-            logger.warning("%s (%s) failed: %s", t.provider, t.model, why)
-            if whole:
-                dead.add(t.provider)
-                after = (o.provider for o in queue if o.provider not in dead)
-                _tell_limit(exc, t.provider, next(after, None))
-            continue
-        return {
-            "role": "assistant",
-            "content": content,
-            "tool_calls": [calls[k] for k in sorted(calls)] or None,
-        }
+            if who not in running:
+                continue  # one that was stopped
+            t = who.target
+            if isinstance(chunk, BaseException):
+                if who is heard:
+                    raise chunk
+                running.remove(who)
+                if isinstance(chunk, _CLOSED) and t not in again:
+                    again.add(t)  # the kept connection had been closed: open a new one
+                    running.append(_Try(t, body, think, inbox))
+                    continue
+                failed[t.provider] = chunk
+                whole, seconds = _rest(chunk)
+                _DOWN[t.provider if whole else t.model] = time.monotonic() + seconds
+                why = _status(chunk) or type(chunk).__name__  # never the URL or the key
+                logger.warning("%s (%s) failed: %s", t.provider, t.model, why)
+                if whole:
+                    line = [o for o in line if o.provider != t.provider]
+                    after = [*(r.target for r in running), *line]
+                    others = (o.provider for o in after if o.provider != t.provider)
+                    _tell_limit(chunk, t.provider, next(others, None))
+                continue
+            if chunk is None:  # it finished
+                running.remove(who)
+                if heard is None and running:
+                    continue  # without a word, while another one is still at it
+                return {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": [calls[k] for k in sorted(calls)] or None,
+                }
+            choice = (chunk.get("choices") or [{}])[0]
+            delta = choice.get("delta") or choice.get("message") or {}
+            text = delta.get("content")
+            if heard is None:
+                thinks = delta.get("reasoning_content") or delta.get("reasoning")
+                if not (text or thinks or delta.get("tool_calls")):
+                    continue
+                heard = who
+                ms = int((time.monotonic() - asked) * 1000)
+                LAST.update(model=chunk.get("model") or t.model, ms=ms)
+                _SLOW.pop(t.model, None)
+                for other in running:
+                    if other is not who:
+                        other.stopped = True
+                        if running.index(other) < running.index(who):
+                            _overtaken(other.target)
+                running = [who]
+            _gather(calls, delta)
+            if text:
+                content += text
+                yield text
+    finally:
+        for r in running:
+            r.stopped = True
     if local_on():
         try:
             return (yield from _local_stream(messages))

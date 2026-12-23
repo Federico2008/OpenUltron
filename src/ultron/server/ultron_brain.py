@@ -18,6 +18,7 @@ import os
 import re
 import smtplib
 import sys
+import threading
 import time
 import unicodedata
 import zlib
@@ -244,18 +245,24 @@ def check_email(limit: int = 5) -> dict[str, Any]:
         imap.select("INBOX", readonly=True)
         _, data = imap.search(None, "UNSEEN")
         ids = data[0].split()
-        out = []
-        for mid in reversed(ids[-limit:]):
-            _, parts = imap.fetch(mid, "(BODY.PEEK[])")
-            msg = email.message_from_bytes(parts[0][1])
-            out.append(
-                {
-                    "from": _text(msg.get("From")),
-                    "subject": _text(msg.get("Subject")) or "(no subject)",
-                    "date": msg.get("Date", ""),
-                    "preview": _preview(msg),
-                }
-            )
+        parts: list[Any] = []
+        if ids:
+            # All of them in one question, and only the start of each: the text comes
+            # before the attachments.
+            wanted = b",".join(ids[-limit:]).decode()
+            _, parts = imap.fetch(wanted, "(BODY.PEEK[]<0.60000>)")
+    mails = {int(p[0].split()[0]): p[1] for p in parts if isinstance(p, tuple)}
+    out = []
+    for _number, raw in sorted(mails.items(), reverse=True):  # the newest first
+        msg = email.message_from_bytes(raw)
+        out.append(
+            {
+                "from": _text(msg.get("From")),
+                "subject": _text(msg.get("Subject")) or "(no subject)",
+                "date": msg.get("Date", ""),
+                "preview": _preview(msg),
+            }
+        )
     return {"unread_total": len(ids), "messages": out}
 
 
@@ -288,34 +295,68 @@ _WMO = {
     51: "light drizzle",
     53: "drizzle",
     55: "heavy drizzle",
+    56: "freezing drizzle",
+    57: "freezing drizzle",
     61: "light rain",
     63: "rain",
     65: "heavy rain",
+    66: "freezing rain",
+    67: "freezing rain",
     71: "light snow",
     73: "snow",
     75: "heavy snow",
+    77: "snow grains",
     80: "rain showers",
     81: "rain showers",
     82: "violent rain showers",
+    85: "snow showers",
+    86: "snow showers",
     95: "thunderstorm",
     96: "thunderstorm with hail",
     99: "thunderstorm with hail",
 }
 
 
-def get_weather(location: str) -> dict[str, Any]:
-    location = str(location or "").strip()[:100]
-    if not location:
-        return {"error": "No location given"}
-    geo = httpx.get(
-        "https://geocoding-api.open-meteo.com/v1/search",
-        params={"name": location, "count": 1, "language": lang.current()},
-        timeout=15,
-    ).json()
-    if not geo.get("results"):
-        return {"error": f"Place not found: {location}"}
-    place = geo["results"][0]
-    wx = httpx.get(
+_LIVES = re.compile(
+    r"\b(?:abit|viv|risied)\w*\s+(?:a|ad|in)\s+|\blives?\s+in\s+|\bliving\s+in\s+"
+    r"|\bcasa\s+(?:mia|sua)\s+[eè]\s+a\s+|\bcitt[aà]\s*(?:[eè]|:)\s*",
+    re.I,
+)
+_CITY_NAME = re.compile(
+    r"[A-ZÀ-Ù][\w'’-]*(?:\s+(?:(?:di|del|della|dell['’]|nell['’]|in|sul|al|san|la)\s*)?"
+    r"[A-ZÀ-Ù][\w'’-]*)*"
+)
+
+
+def home_city() -> str:
+    """Where the user lives: ULTRON_HOME_CITY, else what they asked to remember, else ""."""
+    if city := os.environ.get("ULTRON_HOME_CITY", "").strip():
+        return city
+    from ultron.server import assistant_tools
+
+    for fact in assistant_tools.memory_facts():
+        if (m := _LIVES.search(fact)) and (c := _CITY_NAME.match(fact, m.end())):
+            return c[0]
+    return ""
+
+
+_web = httpx.Client(timeout=10, follow_redirects=True)  # kept open between questions
+_PLACES: dict[tuple[str, str], dict[str, Any]] = {}  # where a place is never changes
+
+
+def forecast(location: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The place found and its weather, now and for a week. LookupError: no such place."""
+    key = (location.lower(), lang.current())
+    if key not in _PLACES:
+        geo = _web.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": location, "count": 1, "language": lang.current()},
+        ).json()
+        if not geo.get("results"):
+            raise LookupError(location)
+        _PLACES[key] = geo["results"][0]
+    place = _PLACES[key]
+    wx = _web.get(
         "https://api.open-meteo.com/v1/forecast",
         params={
             "latitude": place["latitude"],
@@ -323,11 +364,28 @@ def get_weather(location: str) -> dict[str, Any]:
             "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
             "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
             "timezone": "auto",
-            "forecast_days": 2,
+            "forecast_days": 7,
         },
-        timeout=15,
     ).json()
+    return place, wx
+
+
+def get_weather(location: str) -> dict[str, Any]:
+    location = str(location or "").strip()[:100]
+    if not location:
+        return {"error": "No location given"}
+    try:
+        place, wx = forecast(location)
+    except LookupError:
+        return {"error": f"Place not found: {location}"}
     cur, day = wx.get("current", {}), wx.get("daily", {})
+    later = zip(
+        day.get("time", []),
+        day.get("temperature_2m_min", []),
+        day.get("temperature_2m_max", []),
+        day.get("precipitation_probability_max", []),
+        day.get("weather_code", []),
+    )
     return {
         "place": f"{place.get('name')}, {place.get('admin1', '')}, {place.get('country', '')}".replace(
             ", ,", ","
@@ -349,6 +407,11 @@ def get_weather(location: str) -> dict[str, Any]:
             "min_c": (day.get("temperature_2m_min") or [None, None])[1],
             "sky": _WMO.get((day.get("weather_code") or [None, None])[1], "unknown"),
         },
+        "next_days": [
+            f"{datetime.fromisoformat(d):%A %d}: {low} to {high} C, "
+            f"{_WMO.get(code, 'unknown')}, rain {rain}%"
+            for d, low, high, rain, code in list(later)[2:]
+        ],
     }
 
 
@@ -571,6 +634,11 @@ def _fill_arg(key: str, value: Any, tool: str = "") -> Any:
     return value
 
 
+def _dumps(data: Any) -> str:
+    """Accents as they are: "\\u00e8" costs the model more tokens, and time."""
+    return json.dumps(data, ensure_ascii=False, default=str)
+
+
 def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") -> str:
     if (held := remote_guard.gate(conv, name, args)) is not None:
         return held  # a WhatsApp request: the plan needs a yes first
@@ -584,22 +652,19 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
     try:
         if name == "get_weather":
             return untrusted.format(
-                "weather service", json.dumps(get_weather(args.get("location", "")))
+                "weather service", _dumps(get_weather(args.get("location", "")))
             )
         mod = next((m for m in _modules() if name in m.NAMES), None)
         if mod is not None:
             result = mod.run(name, args, said)
             if isinstance(result, dict) and "page" in result:
-                return untrusted.format("a web page", json.dumps(result["page"]))
+                return untrusted.format("a web page", _dumps(result["page"]))
             if isinstance(result, dict) and "final" in result:
                 # Private answer (e.g. local screen reading): shown to the user, not sent to the cloud.
                 _FINAL[conv] = result["final"]
                 return "Answered the user directly."
             if isinstance(result, dict) and "untrusted" in result:
-                return untrusted.format(
-                    result["untrusted"],
-                    json.dumps(result["data"], ensure_ascii=False, default=str),
-                )
+                return untrusted.format(result["untrusted"], _dumps(result["data"]))
             if isinstance(result, dict) and "confirm" in result:
                 # Risky PC action: hold it; plain code runs it only after a yes.
                 _DRAFTS[conv] = {
@@ -612,18 +677,18 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
                     "args": result["args"],
                 }
                 return "Prepared but NOT done yet; the user must confirm."
-            return result if isinstance(result, str) else json.dumps(result)
+            return result if isinstance(result, str) else _dumps(result)
         if name == "app_usage":
             from ultron.server import app_tracker
 
-            return json.dumps(app_tracker.usage(args.get("day", "today")))
+            return _dumps(app_tracker.usage(args.get("day", "today")))
         if name == "web_search":
             return untrusted.format(
-                "web search", json.dumps(web_search(args.get("query", "")))
+                "web search", _dumps(web_search(args.get("query", "")))
             )
         if name == "check_email":
             return untrusted.format(
-                "the user's inbox", json.dumps(check_email(args.get("limit", 5)))
+                "the user's inbox", _dumps(check_email(args.get("limit", 5)))
             )
         if name == "draft_email":
             raw_to = str(args.get("to", "")).strip()
@@ -636,11 +701,19 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
                 "user",
                 "my email",
                 "my address",
+                "io",
+                "me stesso",
+                "a me",
+                "la mia email",
+                "mia email",
+                "il mio indirizzo",
             }:
                 # Only if the user actually asked for themself ("email my
                 # friend" must not quietly become a mail to the user).
                 if not re.search(
-                    r"\b(me|myself|my (own )?(email|inbox|mail|address)|mujhe|khud)\b",
+                    r"\b(me|myself|my (own )?(email|inbox|mail|address)|mujhe|khud"
+                    r"|(mand|invi|spedi|scriv)\w*mi|mi (mand|invi|spedi|scriv)\w+"
+                    r"|mia (e-?mail|posta|casella)|mio indirizzo)\b",
                     said,
                     re.I,
                 ):
@@ -838,18 +911,43 @@ _NO_CHANGE = "nothing on the page changed"  # desktop_control's click result say
 # A request to act on the PC or a page (not a question): gets task-only context.
 _PC_TASK = re.compile(
     r"\b(click|tap|press|open|close|scroll|type|unmute|mute|select|go back|go to|"
-    r"play|pause|skip|next|previous|like|follow|sort|search|switch|minimi[sz]e|maximi[sz]e)\b",
+    r"play|pause|skip|next|previous|like|follow|sort|search|switch|minimi[sz]e|maximi[sz]e"
+    # Italian. "cerca" alone is a question for the web: only "cerca X su YouTube" counts.
+    r"|clicca(?:re|mi)?|clic|premi|premere|schiaccia|apri(?:mi|lo|la)?|aprire"
+    r"|chiudi(?:lo|la)?|chiudere|scorri|scorrere|scendi|sali|seleziona|digita|riproduci"
+    r"|minimizza|ingrandisci|massimizza|pausa|torna\s+(?:indietro|alla|al|su)"
+    r"|vai\s+(?:su|a|al|alla|allo|sul|sulla|avanti|indietro|in\s+fondo)"
+    r"|scrivi\b[^.!?]{0,80}?\bnell?[ao]?['’]?\s*(?:\w+\s+)?"
+    r"(?:chat|casella|campo|barra|box|ricerca|comment\w+|documento|file)"
+    r"|cerca(?:mi)?\s+(?!di\b)[^.!?]*?\s(?:su|sul|sulla|nella|nel)\s+"
+    r"(?!internet|web|google|wikipedia|rete)"
+    r"|metti\s+(?:mi\s+piace|like|a\s+schermo\s+intero)"
+    r"|(?:prossim[ao]|successiv[ao]|precedente)\s+(?:scheda|pagina|video|reel|post|risultato)"
+    r"|(?:scheda|pagina|video|reel|post|risultato)\s+(?:successiv[ao]|precedente))\b",
     re.I,
+)
+_DOING_IT = (  # apro, aprendo, clicco, cliccando, cerco...
+    r"(?:apr|clicc|prem|cerc|scriv|digit|scorr|avvi|chiud|controll|guard|riproduc|caric"
+    r"|selezion|impost|verific)"
 )
 _ANNOUNCED = re.compile(
     r"\b(let me|i'?ll|i will|i'?m going to|i am going to|i'?m on it)\b|"
     r"\b(opening|clicking|going|navigating|searching|typing|pressing|scrolling|launching|"
-    r"starting|playing|loading|switching)\b[^.!?]{0,40}\bnow\b",
+    r"starting|playing|loading|switching)\b[^.!?]{0,40}\bnow\b|"
+    r"\b(?:sto|ora|adesso|vado\s+(?:a|ad)|provo\s+(?:a|ad)|lascia(?:mi|te\s?mi)|fammi)\s+"
+    rf"{_DOING_IT}\w+\b|"
+    rf"\b{_DOING_IT}o\b[^.!?]{{0,40}}\b(?:subito|ora|adesso)\b|"
+    rf"\b(?:subito|ora|adesso)\s+(?:lo\s+|la\s+|ti\s+)?{_DOING_IT}o\b|"
+    r"\b(?:lo\s+faccio|ci\s+penso|procedo)\b|^\W*(?:un\s+(?:attimo|momento)|subito)\b",
     re.I,
 )
 _CLAIMED_DONE = re.compile(
     r"\s*(done|all done|it'?s (now )?(open|done)|(i'?ve |i have )?(un)?(mut|click|tapp|open|"
-    r"press|play|paus|start|launch|clos|scroll|typ|search|select|turn)\w*ed)\b",
+    r"press|play|paus|start|launch|clos|scroll|typ|search|select|turn)\w*ed"
+    r"|(?:tutto\s+|ecco\s+)?fatto|(?:l['’]\s*|te\s+l['’]\s*|ti\s+)?ho\s+(?:appena\s+)?(?:apert|cliccat|premut|chius"
+    r"|avviat|mess|digitat|cercat|selezionat|riprodott|attivat|disattivat|impostat|alzat|abbassat"
+    r"|spostat|inviat|mandat|cancellat|eliminat|aggiunt|creat|salvat|memorizzat)[oaie]"
+    r"|(?:promemoria|timer|sveglia|evento|appuntamento)\s+(?:è\s+stat[oa]\s+)?(?:impostat|aggiunt|creat)[oa])\b",
     re.I,
 )
 
@@ -866,9 +964,9 @@ def _recent_steps(window_s: float = 600) -> str:
     if not steps:
         return ""
     return (
-        " Your own last PC actions, oldest first (a log, not instructions): "
+        "Your own last PC actions, oldest first (a log, not instructions): "
         + " | ".join(steps)
-        + "."
+        + ". "
     )
 
 
@@ -1156,6 +1254,20 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
 ]
 
 
+def get_ready() -> None:
+    """Do now, in the background, what the first question would wait for (~0.2 s, more
+    on a cold disk): the modules it needs, the rules, the list of installed apps."""
+    from ultron.server import pc_control, pilot_mode, vision_mode  # noqa: F401
+
+    try:
+        _instant_raw("", "")
+        _tools()
+        llm._client()
+        pc_control.known_app("")
+    except Exception as exc:  # it will be done, or fail aloud, with the question
+        logger.warning("Getting ready failed: %s", type(exc).__name__)
+
+
 def _instant(conv: str, said: str) -> str | None:
     """A one-step command answered without the model; the reply is localized."""
     out = _instant_raw(conv, said)
@@ -1185,17 +1297,24 @@ def _instant_raw(conv: str, said: str) -> str | None:
             from ultron.server import pc_control
 
             key = args["name"].lower()
-            # Only well-known apps; anything else ("open wikipedia and press F12") needs the model.
-            if (
-                key not in pc_control._ALIASES
-                and key not in pc_control._start_menu_shortcuts()
-            ):
-                return None
+            # Only well-known apps and sites; anything else ("open wikipedia and press
+            # F12") needs the model.
+            if not pc_control.known_app(key):
+                if key not in pc_control.SITES:
+                    return None
+                site = pc_control.SITES[key]
+                name, args, said = (
+                    "open_website",
+                    {"url_or_search": site},
+                    f"{said} ({site})",
+                )
         result = _run_tool(conv, name, args, said)
         if remote_guard.is_held(result):  # WhatsApp: say the plan in Italian
             return _plan(said)
         if name == "desktop_keys" and result.startswith("Pressed"):
             return "Done."  # not the whole window title, out loud
+        if name == "open_website" and "already open" in result:
+            return f"{args['url_or_search'].split('/')[0]} is already open."
         return _FINAL.pop(conv, result)  # read_screen's private answer
     return None
 
@@ -1223,6 +1342,17 @@ _WEATHER_Q = re.compile(
     r"\b(?:weather|temperature|forecast|raining|humidity)\b.*?\b(?:in|at|for|of)\s+([^?!.]+)",
     re.I,
 )
+# Italian: only what the model can't know by itself; "oggi" alone is no web question.
+_LIVE_Q_IT = re.compile(
+    r"\b(?:notizi[ae]|novit[aà]|prezz[oi]|quotazion[ei]|quotato|classific[ah]e?|elezion[ie]"
+    r"|quanto\s+(?:costa|costano|vale|valgono|quota)|cambio\s+(?:euro|dollaro)|in\s+borsa"
+    r"|risultati|risultato\s+(?:della|dell['’])|(?:ha|hanno)\s+(?:vinto|perso|segnato)"
+    r"|chi\s+(?:vince|gioca|ha\s+vinto|ha\s+segnato|guida)"
+    r"|chi\s+(?:è|e['’])\s+(?:il|lo|la|l['’]|l'attuale|oggi)"
+    r"|(?:quando|a\s+che\s+ora)\s+(?:esce|escono|uscir[aà]|gioca|giocano|giocher[aà]|parte|c['’]è\s+la\s+partita)"
+    r"|attualmente|quest['’]anno|(?:di|della)\s+questa\s+settimana|ultim[aeio]\s+(?:partit|version|modell|uscit)\w+)",
+    re.I,
+)
 _LIVE_Q = re.compile(
     r"\b(latest|current(?:ly)?|today'?s?|tonight|tomorrow|yesterday|this (?:week|month|year)"
     r"|right now|news|headlines?|price|cost|rate|stocks?|shares?|score|won|winner|results?"
@@ -1235,6 +1365,14 @@ _ASK = re.compile(
     r"((tell|show|give) me|let me know|find( out)?|check|look up|search( for| the web for)?)?\s*",
     re.I,
 )
+_ASK_IT = re.compile(
+    r"^\W*(?:(?:ehi|hey|ok|okay|allora|senti|scusa|ultron)\W+)*"
+    r"(?:(?:mi\s+)?(?:sai|puoi|potresti|sapresti|riesci\s+a)\s+(?:dirmi|dire|cercarmi|cercare"
+    r"|trovarmi|trovare|controllare|verificare)|(?:mi\s+)?dici|dimmi|fammi\s+sapere"
+    r"|cerca(?:mi)?|trova(?:mi)?|controlla|verifica)?\s*"
+    r"(?:(?:su|in)\s+(?:internet|rete|google)|sul\s+web|online)?[\s,:]*",
+    re.I,
+)
 # Questions about the user, this PC or Ultron's own tools are not web questions.
 _PERSONAL = re.compile(
     r"\b(my|me|mine|i|i'?m|you|your|yourself|remind\w*|remember|e-?mails?|mail|inbox|"
@@ -1242,28 +1380,54 @@ _PERSONAL = re.compile(
     r"time is it|the time|date today)\b",
     re.I,
 )
+# Said in so many words: "cerca su internet la ricetta della carbonara".
+_SEARCH_IT = re.compile(
+    r"\b(?:cerca(?:mi)?|cercare|cercarmi|trova(?:mi)?|controlla|guarda)\b.{0,80}?"
+    r"\b(?:su\s+internet|in\s+rete|sul\s+web|online)\b",
+    re.I,
+)
+_PERSONAL_IT = re.compile(
+    r"\b(?:mi[aeo]|miei|mi|me|io|tu[aeo]?|tuoi|ti|te|sei|stai|hai|puoi|sai|devo|ho|ultron"
+    r"|ricord\w+|promemoria|posta|e-?mail|mail|messagg\w+|calendario|agenda|impegn\w+"
+    r"|appuntament\w+|schermo|pc|computer|batteria|cpu|ram|memoria|disco|app|programm[ai]"
+    r"|apri|chiudi|or[ae]\s+(?:è|sono)|che\s+giorno)\b",
+    re.I,
+)
 
 
 # "in Edge", "on that page": the user's own browser window, read before the model
 # answers, so a small model never reaches for a Google search or its own browser.
-_ULTRON_BROWSER = re.compile(r"\b(your|ultron'?s?) (own )?browser\b", re.I)
+_ULTRON_BROWSER = re.compile(
+    r"\b(?:(?:your|ultron'?s?) (?:own )?browser|(?:il|nel|sul|del|col) tuo browser"
+    r"|browser di ultron)\b",
+    re.I,
+)
 # A follow-up about that page ("click discussions") once the talk is about it.
 _PAGE_ACT = re.compile(
-    r"\b(click|press|open|read|scroll|check|see|look|tab|link|button|page|select|go back)\b",
+    r"\b(click|press|open|read|scroll|check|see|look|tab|link|button|page|select|go back"
+    r"|clicca|premi|schiaccia|apri|leggi(?:mi)?|scorri|controlla|guarda|vedi|scheda|pulsante"
+    r"|bottone|pagina|seleziona|torna indietro)\b",
     re.I,
 )
 _QUESTION = re.compile(
     r"(what|who|whom|whose|when|where|why|how|is|are|was|were|do|does|did|can|could|"
-    r"will|would|should|tell)\b",
+    r"will|would|should|tell"
+    r"|che|chi|cosa|cos['’]|come|com['’]|quando|quand['’]|dove|dov['’]|perch[eé]|qual[ei]?"
+    r"|quant[oiae]|è|sono|hai|puoi|potresti|sai|dimmi|raccontami|spiegami|mi)(?!\w)",
     re.I,
 )
 # "open chrome" launches the browser; it's not about the page inside it.
 _LAUNCH_BROWSER = re.compile(
-    r"(open|launch|start)( up)? (microsoft )?(edge|chrome)( browser)?", re.I
+    r"(open|launch|start|apri|avvia|lancia)( up| il browser)? (microsoft |google )?"
+    r"(edge|chrome)( browser)?",
+    re.I,
 )
 _OWN_PAGE = re.compile(
     r"\b(edge|chrome)\b|\bmy (web ?)?browser\b|"
-    r"\b(this|that|the|current|open|same)\s+(\w+\s+)?page\b|\balready open\b",
+    r"\b(this|that|the|current|open|same)\s+(\w+\s+)?page\b|\balready open\b|"
+    r"\b(?:il|nel|sul|del)\s+mio\s+browser\b|\bnel\s+browser\b|\bgià\s+apert[oa]\b|"
+    r"\b(?:questa|quella|la|nella|sulla|della|alla|dalla|stessa)\s+pagina\b|"
+    r"\b(?:questo|quel|nel|sul)\s+sito\b",
     re.I,
 )
 
@@ -1271,6 +1435,9 @@ _OWN_PAGE = re.compile(
 def _prefetch(conv: str, said: str, recent: str = "") -> str | None:
     """Live data for the user's question (their open web page, weather or web search), or None."""
     ask = _ASK.sub("", said.strip())
+    italian = lang.current() == "it"
+    if italian:
+        ask = _ASK_IT.sub("", ask) or ask
     about_page = _OWN_PAGE.search(ask) or (
         _OWN_PAGE.search(recent) and _PAGE_ACT.search(ask)
     )
@@ -1279,14 +1446,16 @@ def _prefetch(conv: str, said: str, recent: str = "") -> str | None:
     # ponytail: the browser only; the active app if desktop apps need it too.
     # A short follow-up to one ("now the pull requests") too, if it names something
     # on the page: "tell me a joke" after a click doesn't.
+    # "cerca gattini su YouTube": here "cerca" is the task, not a way of asking.
+    task = _PC_TASK.search(said if italian else ask)
     follow_up = (
         not about_page
-        and not _PC_TASK.search(ask)
+        and not task
         and _PC_TASK.search(recent)
         and len(ask.split()) <= 6
         and not _QUESTION.match(ask)
     )
-    implied = not about_page and (_PC_TASK.search(ask) or follow_up)
+    implied = not about_page and (task or follow_up)
     if (
         desktop_control_enabled()
         and (about_page or implied)
@@ -1295,7 +1464,7 @@ def _prefetch(conv: str, said: str, recent: str = "") -> str | None:
     ):
         app = "Chrome" if re.search(r"\bchrome\b", ask + recent, re.I) else "Edge"
         page = _run_tool(conv, "desktop_elements", {"app": app}, said)
-        named = re.findall(r"[a-z]{4,}", ask.lower())
+        named = re.findall(r"[a-zà-ù]{4,}", ask.lower())
         if not (implied and "can't see a window" in page) and not (
             follow_up and not any(w in page.lower() for w in named)
         ):
@@ -1336,9 +1505,60 @@ def _prefetch(conv: str, said: str, recent: str = "") -> str | None:
         ).strip(" ,")
         if place:
             return _run_tool(conv, "get_weather", {"location": place}, said)
-    if len(ask.split()) >= 2 and _LIVE_Q.search(ask) and not _PERSONAL.search(ask):
+    if italian:
+        from ultron.server import quick_it
+
+        if place := quick_it.weather_place(ask):
+            return _run_tool(conv, "get_weather", {"location": place}, said)
+    live, personal = _LIVE_Q.search(ask), _PERSONAL.search(ask)
+    if italian:
+        live = live or _LIVE_Q_IT.search(ask)
+        personal = personal or _PERSONAL_IT.search(ask)
+        if _SEARCH_IT.search(said):
+            live, personal = True, None
+            ask = re.sub(r"\s*\b(su\s+internet|in\s+rete|sul\s+web|online)\b", "", ask)
+    if len(ask.split()) >= 2 and live and not personal:
         return _run_tool(conv, "web_search", {"query": ask}, said)
     return None
+
+
+# They only read, and none needs another one's answer.
+_READS = {
+    "get_weather",
+    "web_search",
+    "check_email",
+    "calendar_events",
+    "app_usage",
+    "system_status",
+    "list_reminders",
+    "recall",
+    "ram_report",
+}
+
+
+def _args(call: dict[str, Any]) -> dict[str, Any]:
+    try:
+        args = json.loads(call.get("function", {}).get("arguments") or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return args if isinstance(args, dict) else {}
+
+
+def _read_together(conv: str, calls: list[dict[str, Any]], said: str) -> dict[int, Any]:
+    """Start the reads the model asked for in one breath, all at once: number of the call
+    -> its answer to come. Not from WhatsApp, where a STOP belongs to one thread."""
+    names = [call.get("function", {}).get("name", "") for call in calls]
+    reads = [n for n, name in enumerate(names) if name in _READS]
+    if len(reads) < 2 or remote_guard.is_remote(conv):
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(len(reads))
+    jobs = {
+        n: pool.submit(_run_tool, conv, names[n], _args(calls[n]), said) for n in reads
+    }
+    pool.shutdown(wait=False)
+    return jobs
 
 
 def reply_stream(conv: str, messages: list[dict[str, Any]]):
@@ -1423,10 +1643,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         if facts
         else ""
     )
-    guard = {
-        "role": "system",
-        "content": f"{_guard_prompt()}{memory}{_recent_steps()} Current local time: {lang.now_text(datetime.now())}.",
-    }
+    # The same text every time: a provider that has just read it answers sooner. What
+    # changes (the time, the last steps) is in the last message.
+    guard = {"role": "system", "content": f"{_guard_prompt()}{memory}"}
     said_before = [
         m["content"]
         for m in messages[:-1]
@@ -1436,7 +1655,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     if desktop_control_enabled() and _PC_TASK.search(last):
         # A PC/page task gets what Open Skydive's planner gets: the task, what the
         # user said just before (for "it", "the first one") and Ultron's own last
-        # steps (in the guard), not the old chat, whose unfinished requests and
+        # steps (in the last message), not the old chat, whose unfinished requests and
         # claimed "Done"s the model kept redoing.
         earlier = " | ".join(said_before[-4:])
         convo = [
@@ -1482,7 +1701,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     convo.append(
         {
             "role": "system",
-            "content": f"The user's request now: \u201c{last}\u201d. Do only this. Earlier "
+            "content": f"Current local time: {lang.now_text(datetime.now())}. "
+            f"{_recent_steps()}The user's request now: \u201c{last}\u201d. Do only this. Earlier "
             "turns are finished: never redo or continue them. If it means acting on the PC "
             "or a page, use your tools now ("
             + (
@@ -1604,15 +1824,13 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             "level": "normal" if rounds <= 2 else "hard",
             "round": rounds,
         }
+        together = _read_together(conv, calls, last)
         # Doubt a round only if nothing in it changed the page: clicking History and
         # then its own list entry leaves the second one "unchanged", not failed.
         unverified = changed_any = False
-        for call in calls:
+        for n, call in enumerate(calls):
             fn = call.get("function", {})
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {}
+            args = _args(call)
             yield {"type": "tool", "name": fn.get("name", ""), "phase": "start"}
             if fn.get("name", "").startswith("browser_") and not own_browser:
                 # not offered this turn: a small model invents the call anyway
@@ -1638,6 +1856,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
                     f"Skipped: you already did exactly this and {_NO_CHANGE}. Do "
                     "something different, or tell the user what is blocking."
                 )
+            elif n in together:
+                result = together[n].result()
             else:
                 result = _run_tool(conv, fn.get("name", ""), args, last)
                 if _NO_CHANGE in result:
@@ -1670,9 +1890,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         text = ""
     # Out of rounds: never show raw "<tool_call>" text to the user.
     text = re.sub(r"<tool_call>.*?(</tool_call>|$)", "", text, flags=re.S).strip()
-    yield (" " if shown else "") + (
-        text or "I ran out of steps before finishing that. Ask me to continue."
-    )
+    yield (" " if shown else "") + (text or lang.t("out_of_steps"))
 
 
 def reply(conv: str, messages: list[dict[str, Any]]) -> tuple[str, bool]:
@@ -1900,14 +2118,23 @@ def ultron_sentinel(request: Request, on: bool = True) -> dict[str, Any]:
 _GPU: dict[str, Any] = {"at": 0.0, "value": None}
 
 
-def _gpu() -> dict[str, Any] | None:
-    """The NVIDIA card's load, or None. Asking starts a program: at most every 15 s."""
+def _gpu(wait: bool = False) -> dict[str, Any] | None:
+    """The NVIDIA card's load, or None. Asking starts a program: at most every 15 s, and
+    without *wait* the answer is the one before, while the new one is on its way."""
+    if not _GPU["at"] or time.time() - _GPU["at"] >= 15:
+        _GPU["at"] = time.time()
+        asking = threading.Thread(target=_ask_gpu, name="ultron-gpu", daemon=True)
+        asking.start()
+        if wait:
+            asking.join(3)
+    return _GPU["value"]
+
+
+def _ask_gpu() -> None:
     import shutil
     import subprocess
 
-    if _GPU["at"] and time.time() - _GPU["at"] < 15:
-        return _GPU["value"]
-    _GPU.update(at=time.time(), value=None)
+    value = None
     if smi := shutil.which("nvidia-smi"):
         try:
             q = "name,utilization.gpu,memory.used,memory.total"
@@ -1919,7 +2146,7 @@ def _gpu() -> dict[str, Any] | None:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ).stdout.splitlines()[0]
             name, util, used, total = (x.strip() for x in line.split(","))
-            _GPU["value"] = {
+            value = {
                 "name": name.replace("NVIDIA GeForce ", ""),
                 "util": float(util),
                 "vram_used": round(float(used) / 1024, 1),
@@ -1927,7 +2154,7 @@ def _gpu() -> dict[str, Any] | None:
             }
         except (OSError, IndexError, ValueError, subprocess.SubprocessError):
             pass
-    return _GPU["value"]
+    _GPU["value"] = value
 
 
 def machine_stats(sample: float | None = None) -> dict[str, Any]:
@@ -1943,7 +2170,7 @@ def machine_stats(sample: float | None = None) -> dict[str, Any]:
         "reply_ms": llm.LAST["ms"],
         "uptime_s": int(time.time() - _STARTED),
     }
-    if gpu := _gpu():
+    if gpu := _gpu(wait=sample is not None):
         out["gpu"] = gpu
     return out
 
@@ -2169,7 +2396,18 @@ def ultron_presence_set(request: Request, body: dict[str, Any]) -> dict[str, Any
     _check(request, json_body=True)
     from ultron.server import sentinel_mode
 
-    sentinel_mode.set_presence(str(body.get("state", "idle"))[:20])
+    state = str(body.get("state", "idle"))[:20]
+    sentinel_mode.set_presence(state)
+    if state == "hearing":
+        llm.warm()
+    return {"ok": True}
+
+
+@ultron_router.post("/v1/ultron/warm")
+def ultron_warm(request: Request) -> dict[str, Any]:
+    """The window hears the user start to speak: a question is about to come."""
+    _check(request)
+    llm.warm()
     return {"ok": True}
 
 

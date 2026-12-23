@@ -13,6 +13,7 @@ import base64
 import logging
 import re
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
 import httpx
 
@@ -74,6 +75,34 @@ DOWN_FOR = (
 )
 
 
+HEDGE_S = 5.0  # no answer after this long: ask the next model too
+
+
+def _ask(base: str, key: str, model: str, text: str, b64: str) -> str:
+    picture = {"url": f"data:image/jpeg;base64,{b64}"}
+    r = llm._client().post(
+        f"{base}/chat/completions",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": model,
+            "max_tokens": 400,
+            "reasoning_effort": "none",  # 1-2 s instead of 8 s of thinking
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": text},
+                        {"type": "image_url", "image_url": picture},
+                    ],
+                }
+            ],
+        },
+        timeout=15,  # a slow provider hands over to the next quickly
+    )
+    r.raise_for_status()
+    return (r.json()["choices"][0]["message"].get("content") or "").strip()
+
+
 def look(
     image: str, question: str, prompt: str = "", local: bool = True, prefer: str = ""
 ) -> str:
@@ -82,42 +111,32 @@ def look(
     the small local model, which can't point; *prefer* tries that model first."""
     b64 = jpeg_b64(image)
     text = prompt or PROMPT.format(q=question.strip()[:400] or "What do you see?")
-    for base, key_name, model in sorted(CLOUD, key=lambda c: prefer not in c[2]):
-        key = keys.get(key_name)
-        if not key or time.time() - _DOWN.get(model, 0) < DOWN_FOR:
-            continue
-        try:
-            r = httpx.post(
-                f"{base}/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": model,
-                    "max_tokens": 400,
-                    "reasoning_effort": "none",  # 1-2 s instead of 8 s of thinking
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": text},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": f"data:image/jpeg;base64,{b64}"
-                                    },
-                                },
-                            ],
-                        }
-                    ],
-                },
-                timeout=15,  # a slow provider hands over to the next quickly
-            )
-            r.raise_for_status()
-            out = (r.json()["choices"][0]["message"].get("content") or "").strip()
-            if out:
-                return out
-        except Exception as exc:  # next provider; never log the key or the image
-            _DOWN[model] = time.time()
-            logger.warning("Vision %s failed: %s", model, type(exc).__name__)
+    line = [
+        (base, key, model)
+        for base, key_name, model in sorted(CLOUD, key=lambda c: prefer not in c[2])
+        if (key := keys.get(key_name)) and time.time() - _DOWN.get(model, 0) >= DOWN_FOR
+    ]
+    running: dict[Future[str], str] = {}
+    pool = ThreadPoolExecutor(len(line) or 1, "ultron-look")
+    try:
+        while line or running:
+            if line:  # the first one, or company for one that is slow or failed
+                base, key, model = line.pop(0)
+                running[pool.submit(_ask, base, key, model, text, b64)] = model
+            done, _ = wait(running, HEDGE_S if line else None, FIRST_COMPLETED)
+            for job in done:
+                model = running.pop(job)
+                try:
+                    out = job.result()
+                except Exception as exc:  # never log the key or the image
+                    _DOWN[model] = time.time()
+                    logger.warning("Vision %s failed: %s", model, type(exc).__name__)
+                    continue
+                if out:
+                    _DOWN.update(dict.fromkeys(running.values(), time.time()))
+                    return out
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     if local and llm.local_on():
         try:
             return llm.local_look(text, b64)
@@ -130,11 +149,19 @@ def look(
 _COMMAND = re.compile(
     r"\s*(please\s+|can you\s+|could you\s+|now\s+)?"
     r"(open|click|close|type|press|go to|navigate|search|scroll|play|pause|launch|"
-    r"start|switch|minimi[sz]e|maximi[sz]e|select|log ?in|sign ?in)\b",
+    r"start|switch|minimi[sz]e|maximi[sz]e|select|log ?in|sign ?in)\b"
+    r"|\s*(?:(?:ok|ultron|per favore|puoi|potresti|ora|adesso)[\s,]+)*"
+    r"(?:apri|aprimi|aprire|clicca\w*|premi|premere|chiudi|chiudere|scrivi|scrivere|digita"
+    r"|vai\s+(?:su|a|al|alla|avanti|indietro)|torna|cerca\w*|scorri|riproduci|pausa|metti"
+    r"|avvia|lancia|passa|minimizza|ingrandisci|massimizza|seleziona|accedi|alza|abbassa"
+    r"|ricordami|imposta|timer|svegliami|spegni|blocca|riavvia\w*|manda|invia)\b",
     re.I,
 )
 _ABOUT_VIEW = re.compile(
-    r"\b(this|these|that one|holding|camera|see|look|wearing|my (face|hand))\b", re.I
+    r"\b(this|these|that one|holding|camera|see|look|wearing|my (face|hand)"
+    r"|quest[oaie]|quell[oaie]|tengo|ho in mano|telecamera|webcam|vedi|guarda|indosso"
+    r"|(?:mia|mio|mie) (?:facci|viso|man|maglia|felpa)\w*)\b",
+    re.I,
 )
 
 

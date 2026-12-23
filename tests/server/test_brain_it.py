@@ -252,9 +252,11 @@ def test_time_in_prompt_is_italian(it, monkeypatch):
     monkeypatch.setattr(assistant_tools, "memory_facts", lambda: [])
     sent = capture_cloud_requests(monkeypatch, reply_text="Ok.")
     ultron_brain.reply("t2", [{"role": "user", "content": "ciao"}])
-    sys_text = sent[0]["messages"][0]["content"]
-    assert "Current local time:" in sys_text
-    assert any(d in sys_text for d in lang._DAYS)
+    first, *_, last = (m["content"] for m in sent[0]["messages"])
+    assert "Current local time:" in last
+    assert any(d in last for d in lang._DAYS)
+    # What comes first never changes, so a provider can keep it ready.
+    assert first == ultron_brain._guard_prompt()
 
 
 def test_approved_texts_italian(it, monkeypatch):

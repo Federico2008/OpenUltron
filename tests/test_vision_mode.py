@@ -1,4 +1,6 @@
 import base64
+import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -99,9 +101,49 @@ def slow_cloud(monkeypatch):
 
     monkeypatch.setattr(vision_mode, "CLOUD", [("https://x", "VISION_TEST_KEY", "m1")])
     monkeypatch.setenv("VISION_TEST_KEY", "k")
-    monkeypatch.setattr(vision_mode.httpx, "post", post)
+    client = SimpleNamespace(post=post)
+    monkeypatch.setattr(vision_mode.llm, "_client", lambda: client)
     monkeypatch.setattr(vision_mode, "_DOWN", {})
     return tried
+
+
+def test_a_slow_vision_model_gets_company(monkeypatch):
+    gone = threading.Event()
+
+    def post(url, **kw):
+        model = kw["json"]["model"]
+        if model == "slow":
+            gone.wait(5)
+        said = {"choices": [{"message": {"content": f"{model}: a cup"}}]}
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: said)
+
+    client = SimpleNamespace(post=post)
+    monkeypatch.setattr(vision_mode.llm, "_client", lambda: client)
+    monkeypatch.setenv("VISION_TEST_KEY", "k")
+    models = [("https://x", "VISION_TEST_KEY", m) for m in ("slow", "quick")]
+    monkeypatch.setattr(vision_mode, "CLOUD", models)
+    monkeypatch.setattr(vision_mode, "_DOWN", {})
+    monkeypatch.setattr(vision_mode, "HEDGE_S", 0.05)
+    try:
+        assert vision_mode.look(JPEG, "what?") == "quick: a cup"
+        assert "slow" in vision_mode._DOWN  # it rests: the next look starts elsewhere
+    finally:
+        gone.set()
+
+
+@pytest.mark.parametrize(
+    "said,command",
+    [
+        ("apri YouTube", True),
+        ("Ultron, clicca su Accedi", True),
+        ("ricordami di uscire alle 18", True),
+        ("cerca il prezzo di questo", False),
+        ("cosa ho in mano?", False),
+        ("com'è il mio trucco", False),
+    ],
+)
+def test_italian_commands_do_not_wait_for_the_camera(said, command):
+    assert vision_mode.is_command(said) is command
 
 
 def test_a_failed_vision_model_is_skipped_for_a_while(slow_cloud, monkeypatch):
@@ -119,8 +161,6 @@ def test_the_local_model_stays_out_of_it_unless_asked(slow_cloud, monkeypatch):
 
 
 def test_reading_the_screen_uses_the_cloud_or_stays_here(monkeypatch):
-    from types import SimpleNamespace
-
     from PIL import Image
 
     from ultron.server import assistant_tools, llm

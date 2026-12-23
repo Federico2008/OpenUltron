@@ -29,7 +29,14 @@ def main(argv: list[str] | None = None) -> None:
     app = create_app()
     start_helpers()
     # The HUD asks for something every few seconds: a line for each is only noise.
-    uvicorn.run(app, host=HOST, port=args.port, log_level="info", access_log=False)
+    uvicorn.run(
+        app,
+        host=HOST,
+        port=args.port,
+        log_level="info",
+        access_log=False,
+        timeout_graceful_shutdown=1,  # the window always has a request waiting
+    )
 
 
 if __name__ == "__main__":

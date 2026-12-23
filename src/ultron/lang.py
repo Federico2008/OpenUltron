@@ -49,6 +49,10 @@ _PHRASES: dict[str, dict[str, str]] = {
         "it": "Scusa, qualcosa è andato storto.",
         "en": "Sorry, something went wrong there.",
     },
+    "out_of_steps": {
+        "it": "Non sono riuscito a finire in tempo. Dimmi di continuare e riprendo.",
+        "en": "I ran out of steps before finishing that. Ask me to continue.",
+    },
     "action_disabled": {
         "it": "Quell'azione è disattivata.",
         "en": "That action is disabled.",
@@ -257,6 +261,11 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         lambda m: f"{_app_it(m['a'])} era già aperto: l'ho portato in primo piano.",
     ),
     (
+        re.compile(r"(?P<h>\S+) was already open; I switched to its tab\."),
+        lambda m: f"{m['h']} era già aperto: ho cambiato scheda.",
+    ),
+    (re.compile(r"(?P<h>\S+) is already open\."), lambda m: f"{m['h']} è già aperto."),
+    (
         re.compile(r"Opened (?P<t>.+) in the Ultron browser\."),
         lambda m: f"Ho aperto {m['t']} nel browser di Ultron.",
     ),
@@ -399,6 +408,7 @@ _MEDIA_IT = {
 # open_app aliases (what pc_control opens) -> how to say them in Italian.
 _APP_IT = {
     "calc": "la calcolatrice",
+    "calculator": "la calcolatrice",
     "notepad": "il blocco note",
     "explorer": "Esplora file",
     "settings": "le Impostazioni",

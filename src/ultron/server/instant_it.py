@@ -2,8 +2,8 @@
 """Italian instant commands: the twin of ``ultron_brain._INSTANT``.
 
 ``patterns(b)`` takes the ultron_brain module so the actions reuse its helpers
-(``_pilot``, ``_vision``, ``_restart`` ...) without a circular import. Like the English
-list, every pattern is matched against the *whole* sentence (after the filler words are
+(``_pilot``, ``_vision``, ``_restart`` ...) without a circular import. The answers with
+data in them (weather, calendar, reminders) are in ``quick_it``. Like the English list, every pattern is matched against the *whole* sentence (after the filler words are
 stripped), so a compound request ("alza il volume e poi dimmi che tempo fa") never
 matches and goes to the cloud model. The English list stays active next to this one.
 
@@ -21,6 +21,8 @@ from types import ModuleType
 from typing import Any
 
 from ultron import lang
+from ultron.server import quick_it
+from ultron.server.pc_control import ITALIAN
 
 Rule = tuple[re.Pattern[str], Callable[[re.Match[str]], Any]]
 
@@ -34,24 +36,6 @@ _NEXT = r"(?:prossim[ao]|successiv[ao])"
 _PREV = r"(?:precedente|di\s+prima|scorsa)"
 _THIS = r"(?:questa|questo|la|il|quella|quel)"
 _PC = r"(?:pc|computer|portatile|laptop|schermo|sistema)"
-
-# Italian app names -> the alias pc_control knows (open_app).
-_APPS = {
-    "calcolatrice": "calc",
-    "blocco note": "notepad",
-    "blocconote": "notepad",
-    "esplora file": "explorer",
-    "esplora risorse": "explorer",
-    "gestione risorse": "explorer",
-    "impostazioni": "settings",
-    "gestione attività": "task manager",
-    "gestione attivita": "task manager",
-    "terminale": "terminal",
-    "prompt dei comandi": "cmd",
-    "pannello di controllo": "control panel",
-    "disegno": "paint",
-    "paint": "paint",
-}
 
 
 def _rx(pattern: str) -> re.Pattern[str]:
@@ -90,7 +74,7 @@ def _open_app(m: re.Match[str]) -> tuple[str, dict[str, Any]]:
         "",
         m["n"].lower().strip(),
     ).strip()
-    return ("open_app", {"name": _APPS.get(key, key)})
+    return ("open_app", {"name": ITALIAN.get(key, key)})
 
 
 @functools.lru_cache(maxsize=4)
@@ -277,6 +261,28 @@ def patterns(b: ModuleType) -> list[Rule]:
             r"|(?:(?:passa|cambia)\s+(?:a|alla|in)\s+)?(?:la\s+)?(?:forma|versione)\s+"
             r"(?:umanoide|umana)",
             lambda m: ("sentinel_mode", {"on": True}),
+        ),
+        rule(quick_it.WEATHER, lambda m: quick_it.weather(m)),
+        rule(quick_it.AGENDA, lambda m: quick_it.agenda(m["day"])),
+        rule(quick_it.REMINDERS, lambda m: quick_it.reminders()),
+        rule(
+            quick_it.TIMER,
+            lambda m: b._Local("set_reminder", lambda: quick_it.timer(m)),
+        ),
+        rule(
+            quick_it.REMIND_IN,
+            lambda m: b._Local("set_reminder", lambda: quick_it.remind_in(m)),
+        ),
+        rule(
+            quick_it.REMIND_AT,
+            lambda m: b._Local("set_reminder", lambda: quick_it.remind_at(m)),
+        ),
+        rule(
+            quick_it.REMIND_AT_2,
+            lambda m: b._Local("set_reminder", lambda: quick_it.remind_at(m)),
+        ),
+        rule(
+            quick_it.WAKE, lambda m: b._Local("set_reminder", lambda: quick_it.wake(m))
         ),
         rule(
             r"(?:apri|avvia|lancia|esegui)\s+"

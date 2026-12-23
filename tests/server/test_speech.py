@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -21,7 +22,7 @@ class Model:
         self.error: Exception | None = None
 
     def transcribe(self, audio, **kwargs):
-        self.calls.append({"data": audio.read(), **kwargs})
+        self.calls.append({"data": audio, **kwargs})
         if self.error:
             raise self.error
         said = [SimpleNamespace(text=" ciao"), SimpleNamespace(text=" Ultron")]
@@ -32,6 +33,7 @@ class Model:
 def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     fake = Model()
     monkeypatch.setattr(stt_fast, "shared_model", lambda: fake)
+    monkeypatch.setattr(stt_fast, "clip", lambda source: source.read())
     monkeypatch.setattr(speech, "available", lambda: True)
     monkeypatch.setattr(voice_id, "active", lambda: False)
     monkeypatch.setenv("ULTRON_LANGUAGE", "it")
@@ -82,14 +84,24 @@ def test_reports_a_failure(client, model):
 
 
 def test_ignores_another_voice(client, model, monkeypatch):
-    from ultron import light_whisper
-
-    fake = SimpleNamespace(decode_audio=lambda f: f.read())
-    monkeypatch.setattr(light_whisper, "load", lambda: fake)
     monkeypatch.setattr(voice_id, "active", lambda: True)
     monkeypatch.setattr(voice_id, "is_owner", lambda clip: False)
-    assert _post(client).json()["text"] == ""
-    assert model.calls == []
+    said = _post(client).json()
+    assert said["text"] == "" and "owner" in said["ignored"]
+
+
+def test_the_owner_is_checked_while_the_words_are_read(client, model, monkeypatch):
+    together = threading.Barrier(2, timeout=5)
+    read = model.transcribe
+
+    def transcribe(audio, **kwargs):
+        together.wait()  # breaks unless the voice check is running too
+        return read(audio, **kwargs)
+
+    monkeypatch.setattr(model, "transcribe", transcribe)
+    monkeypatch.setattr(voice_id, "active", lambda: True)
+    monkeypatch.setattr(voice_id, "is_owner", lambda clip: together.wait() >= 0)
+    assert _post(client).json()["text"] == "ciao Ultron"
 
 
 def test_without_whisper_it_says_so(client, model, monkeypatch):

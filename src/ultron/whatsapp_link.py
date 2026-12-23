@@ -517,11 +517,7 @@ def _transcribe(path: str) -> str:
     try:
         from ultron import stt_fast
 
-        cfg = stt_fast.stt_config()
-        segments, _ = stt_fast.shared_model().transcribe(
-            path, language=cfg.language, initial_prompt=cfg.hints, beam_size=1
-        )
-        return " ".join(seg.text.strip() for seg in segments).strip()
+        return stt_fast.write_down(stt_fast.clip(path))
     except Exception as exc:
         logger.warning("Voice transcription failed: %s", type(exc).__name__)
         return ""

@@ -23,6 +23,8 @@ from typing import Any, NamedTuple
 
 import psutil
 
+from ultron.server.ultron_safety import RISKY_IT, SECRET_FIELD, SENDS_IT
+
 TOOLS = [
     {
         "type": "function",
@@ -117,8 +119,10 @@ NAMES = {t["function"]["name"] for t in TOOLS}
 
 _RISKY = re.compile(
     r"\b(delete|remove|erase|format|uninstall|install|send|post|publish|submit|buy|pay|purchase|order|"
-    r"transfer|empty recycle|reset|sign out|log ?out|shut ?down|restart|turn off|allow|grant|accept|agree)\b"
-    r"|^close( tab| window)?$",  # the browser's own Close shuts every tab
+    r"transfer|empty recycle|reset|sign out|log ?out|shut ?down|restart|turn off|allow|grant|accept|agree"
+    rf"|{RISKY_IT})\b"
+    r"|^(close( tab| window)?|chiudi( scheda| finestra)?)$"  # it shuts every tab
+    r"|^posta( tutto)?$",  # X's button in Italian
     re.I,
 )
 _TEXT_BOXES = {"Edit", "Document", "ComboBox"}
@@ -138,10 +142,13 @@ _RISKY_KEYS = {
 _SUBMIT_KEYS = {"enter", "return", "ctrl+enter", "ctrl+return"}
 _OUTBOUND = re.compile(
     r"\b(send|post|publish|submit|reply|tweet|comment|share|buy|pay|purchase|"
-    r"place order|checkout|check out|transfer)\b",
+    rf"place order|checkout|check out|transfer|{SENDS_IT})\b|^posta( tutto)?$",
     re.I,
 )
-_SEARCH_BOX = re.compile(r"search|address|find|filter|url|go to", re.I)
+_SEARCH_BOX = re.compile(
+    r"search|address|find|filter|url|go to|cerca|ricerca|indirizz|trova|filtr|vai a",
+    re.I,
+)
 
 
 # Spellings press() treats as the same key, so the approval check sees them too.
@@ -197,6 +204,14 @@ _kernel32 = ctypes.windll.kernel32
 # -- real input --------------------------------------------------------------------
 
 
+def _until(done: Any, seconds: float) -> bool:
+    """Wait for *done* to be true, looking every 10 ms, at most *seconds*."""
+    end = time.monotonic() + seconds
+    while not (ok := bool(done())) and time.monotonic() < end:
+        time.sleep(0.01)
+    return ok
+
+
 def focus(hwnd: int) -> bool:
     """Bring a window to the foreground reliably.
 
@@ -221,13 +236,19 @@ def focus(hwnd: int) -> bool:
     finally:
         for t in {fg_thread, target_thread} - {me}:
             _user32.AttachThreadInput(me, t, False)
-    time.sleep(0.15)
-    if _user32.GetForegroundWindow() != hwnd:  # last resort: the Alt-tap unlock
+
+    def in_front() -> bool:
+        return _user32.GetForegroundWindow() == hwnd
+
+    if not _until(in_front, 0.15):  # last resort: the Alt-tap unlock
         _user32.keybd_event(0x12, 0, 0, 0)
         _user32.keybd_event(0x12, 0, 2, 0)
         _user32.SetForegroundWindow(hwnd)
-        time.sleep(0.15)
-    return _user32.GetForegroundWindow() == hwnd
+        _until(in_front, 0.15)
+    if not in_front():
+        return False
+    time.sleep(0.03)  # let it take the keyboard before the first key arrives
+    return True
 
 
 def press(combo: str) -> None:
@@ -279,20 +300,21 @@ def aim(el: Any) -> None:
 
 
 def _glide(x: int, y: int) -> None:
-    """Fly the pointer and Pilot's cursor to (x, y) on a short arc: 250-450 ms."""
+    """Fly the pointer and Pilot's cursor to (x, y) on a short arc: 120-250 ms."""
     from ultron.cursor_render import flight
 
     pt = (ctypes.c_long * 2)()
     _user32.GetCursorPos(pt)
     p0 = (pt[0], pt[1])
-    ms = 250 + min(200, math.dist(p0, (x, y)) / 5)
+    seconds = 0.12 + min(0.13, math.dist(p0, (x, y)) / 8000)
     CURSOR["state"] = "flying"
-    steps = 30
-    for i in range(1, steps + 1):
-        px, py = flight(p0, (x, y), i / steps)
+    start, done = time.perf_counter(), 0.0
+    while done < 1:  # by the clock: a slow PC draws fewer steps, not a longer flight
+        done = min(1.0, (time.perf_counter() - start) / seconds)
+        px, py = flight(p0, (x, y), done)
         CURSOR.update(x=px, y=py)
         _user32.SetCursorPos(int(px), int(py))
-        time.sleep(ms / 1000 / steps)
+        time.sleep(0.008)
 
 
 def click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> None:
@@ -302,42 +324,58 @@ def click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> No
         _glide(int(x), int(y))
         CURSOR.update(x=x, y=y, state="click", click_t=time.time())
     _user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.05)
-    for _ in range(2 if double else 1):
+    time.sleep(0.03)  # a page notices the pointer before the button goes down
+    for again in range(2 if double else 1):
+        if again:
+            time.sleep(0.05)
         _user32.mouse_event(down, 0, 0, 0, 0)
         _user32.mouse_event(up, 0, 0, 0, 0)
-        time.sleep(0.05)
+
+
+class _Key(ctypes.Structure):  # KEYBDINPUT
+    _fields_ = [
+        ("wVk", w.WORD),
+        ("wScan", w.WORD),
+        ("dwFlags", w.DWORD),
+        ("time", w.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(w.ULONG)),
+    ]
+
+
+class _KeyOrMouse(ctypes.Union):
+    _fields_ = [("ki", _Key), ("pad", ctypes.c_byte * 32)]
+
+
+class _Input(ctypes.Structure):  # INPUT
+    _fields_ = [("type", w.DWORD), ("u", _KeyOrMouse)]
+
+
+def _send_text(piece: str) -> None:
+    """All its key presses in one call: nothing can get in between, and no waiting."""
+    raw = piece.encode("utf-16-le")  # an emoji is two units, each a key of its own
+    units = [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
+    keys = [
+        _Input(type=1, u=_KeyOrMouse(ki=_Key(0, unit, flags, 0, None)))
+        for unit in units
+        for flags in (0x0004, 0x0004 | 0x0002)  # KEYEVENTF_UNICODE (+ KEYUP)
+    ]
+    _user32.SendInput(len(keys), (_Input * len(keys))(*keys), ctypes.sizeof(_Input))
 
 
 def type_text(text: str, newline: str = "enter") -> None:
     """Type any Unicode text with real key events (no clipboard involved).
     *newline* is the key a line break becomes: shift+enter where Enter would send."""
-
-    class KEYBDINPUT(ctypes.Structure):
-        _fields_ = [
-            ("wVk", w.WORD),
-            ("wScan", w.WORD),
-            ("dwFlags", w.DWORD),
-            ("time", w.DWORD),
-            ("dwExtraInfo", ctypes.POINTER(w.ULONG)),
-        ]
-
-    class _U(ctypes.Union):
-        _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
-
-    class INPUT(ctypes.Structure):
-        _fields_ = [("type", w.DWORD), ("u", _U)]
-
-    for ch in text:
-        if GLIDE:  # Pilot's chip shows the text as it goes in
-            CURSOR.update(state="typing", typed=CURSOR["typed"] + ch)
-        if ch == "\n":
+    size = 4 if GLIDE else 40  # Pilot's chip shows the text as it goes in
+    for n, line in enumerate(text.replace("\r\n", "\n").split("\n")):
+        if n:
             press(newline)
-            continue
-        for flags in (0x0004, 0x0004 | 0x0002):  # KEYEVENTF_UNICODE (+ KEYUP)
-            inp = INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), flags, 0, None)))
-            _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
-        time.sleep(0.005)
+            time.sleep(0.02)
+        for i in range(0, len(line), size):
+            piece = line[i : i + size]
+            if GLIDE:
+                CURSOR.update(state="typing", typed=CURSOR["typed"] + piece)
+            _send_text(piece)
+            time.sleep(0.01)  # an app reads its keys in turn: don't drown a slow one
 
 
 # -- UI Automation -----------------------------------------------------------------
@@ -574,9 +612,13 @@ class _El(NamedTuple):
 # ponytail: positions can go stale if the window moves within those 15 s; a name
 # that isn't found, or a numbered item that moved, triggers a fresh read.
 _CACHE: dict[int, tuple[float, list[_El]]] = {}
+_SAID: dict[int, list[str]] = {}  # window -> the short texts seen in the same read
 _TTL_S = 15
 # Name, ControlType, BoundingRectangle, IsOffscreen, IsPassword, LocalizedControlType
 _PROPS = (30005, 30003, 30001, 30022, 30019, 30004)
+
+
+_HEADINGS = {"heading", "intestazione", "titolo"}  # as the page's language calls it
 
 
 def _snapshot(win: Any, fresh: bool = False, unnamed: bool = False) -> list[_El]:
@@ -603,6 +645,7 @@ def _snapshot(win: Any, fresh: bool = False, unnamed: bool = False) -> list[_El]
     # there, and as item #1 a small model took it for "the first result".
     browser = win.ClassName == "Chrome_WidgetWin_1"
     els: list[_El] = []
+    said: list[str] = []
     web: list[_El] = []  # a browser's web page: its links come before tabs and toolbars
     try:  # a window closing mid-read raises a COM error: keep what was read
         stack = [(win.Element.BuildUpdatedCache(req), False)]
@@ -627,7 +670,16 @@ def _snapshot(win: Any, fresh: bool = False, unnamed: bool = False) -> list[_El]
                 name = local[:1].upper() + local[1:]
             # Headings mark the page's sections ("Results", "Comments"), so "the first
             # result" means the first link after the Results heading, not above it.
-            heading = kind == "TextControl" and local == "heading"
+            heading = kind == "TextControl" and local in _HEADINGS
+            text = name.strip()
+            if (
+                kind == "TextControl"
+                and on_screen
+                and len(text) <= 120
+                and any(ch.isalnum() for ch in text)  # not an icon glyph
+                and text not in said
+            ):
+                said.append(text)
             into = web if in_page else els
             if (
                 (name or (unnamed and kind in _CLICKABLE))
@@ -661,6 +713,7 @@ def _snapshot(win: Any, fresh: bool = False, unnamed: bool = False) -> list[_El]
     els = web + els
     if not unnamed:
         _CACHE[hwnd] = (now, els)
+        _SAID[hwnd] = said
     return els
 
 
@@ -697,28 +750,12 @@ def window_shot():  # noqa: ANN201 - a Path, or None
 
 
 def _texts(win: Any, limit: int = 15) -> list[str]:
-    """Short text the window shows (Calculator's "Display is 42", a dialog's message):
-    the controls list only has things to click, so results would be invisible."""
-    import uiautomation as auto
-
-    if (
-        win.ClassName == "Chrome_WidgetWin_1"
-    ):  # a browser page: the browser tools read it
+    """Short text the window showed when its controls were read (Calculator's "Display is
+    42", a dialog's message): that list only has things to click, so results would be
+    invisible. A browser page is left out: the browser tools read it."""
+    if win.ClassName == "Chrome_WidgetWin_1":
         return []
-    out: list[str] = []
-    # ponytail: an uncached walk, capped at 400 controls; cache it if big windows lag
-    for n, (c, _depth) in enumerate(auto.WalkControl(win, maxDepth=15)):
-        if n > 400 or len(out) >= limit:
-            break
-        name = (c.Name or "").strip()
-        if (
-            c.ControlTypeName == "TextControl"
-            and len(name) <= 120
-            and any(ch.isalnum() for ch in name)  # not an icon glyph
-            and name not in out
-        ):
-            out.append(name)
-    return out
+    return _SAID.get(win.NativeWindowHandle, [])[:limit]
 
 
 def _elements(win: Any, limit: int = 120) -> list[_El]:
@@ -784,7 +821,7 @@ def _locate(win: Any, target: str) -> tuple[int, int] | None:
         win.NativeWindowHandle
     )  # the picture is of the screen: another app may cover it
     CURSOR["hidden"] = True  # Pilot's cursor must not be in the picture
-    time.sleep(0.3)
+    time.sleep(0.15)
     try:
         img = ImageGrab.grab(bbox=box).convert("RGB")
     finally:
@@ -985,7 +1022,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 str(args.get("text", ""))[:2000],
                 str(args.get("field", "") or "").strip(),
             )
-            if re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", field, re.I):
+            if SECRET_FIELD.search(field):
                 return "I don't type passwords, PINs, codes or card numbers. Please type that yourself."
             if args.get("id") is not None:
                 ctrl, why = _numbered(win, args["id"])
@@ -1063,15 +1100,18 @@ def execute(action: str, args: dict[str, Any]) -> str:
                 right=args.get("right", False),
             )
             # Say whether it worked, so the brain doesn't report "done" on a click
-            # that did nothing. Look a few times: GitHub swaps pages after ~1-2 s.
+            # that did nothing. Look again and again: most pages change at once, GitHub
+            # swaps them after ~1-2 s.
             # ponytail: a page slower than 2.5 s reads as unchanged.
-            changed = False
-            for _ in range(0 if GLIDE else 5):
-                time.sleep(0.5)
+            changed, new = False, set()
+            for pause in () if GLIDE else (0.1, 0.15, 0.25, 0.4, 0.6, 1.0):
+                time.sleep(pause)
                 changed = [e.name for e in _snapshot(win, fresh=True)] != before
-                if changed:
+                new = _dialogs(win) - dialogs
+                if changed or new:
                     break
-            new = _dialogs(win) - dialogs
+            if GLIDE:
+                new = _dialogs(win) - dialogs
             if new:  # e.g. Facebook's "Reel" opens Windows' file picker over the page
                 return (
                     f"Clicked “{ctrl.name}”; a window “{sorted(new)[0]}” opened over the page. If "

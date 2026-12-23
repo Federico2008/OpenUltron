@@ -25,7 +25,9 @@ logger = logging.getLogger(__name__)
 
 BOX = (560, 240)  # the window, at 100 % scale
 TIP = (70, 60)  # where the dart's tip sits inside it
+REST_S = 20  # unseen for this long, the overlay goes away; the next run starts it anew
 _thread: threading.Thread | None = None
+_lock = threading.Lock()
 
 
 class _BMI(ctypes.Structure):  # BITMAPINFOHEADER (no colour table for 32-bit)
@@ -56,9 +58,20 @@ class _Blend(ctypes.Structure):
 def start() -> None:
     """Start the overlay thread once; it shows itself only while Pilot works."""
     global _thread
-    if _thread is None or not _thread.is_alive():
-        _thread = threading.Thread(target=_run, daemon=True, name="pilot-cursor")
-        _thread.start()
+    with _lock:
+        if _thread is None or not _thread.is_alive():
+            _thread = threading.Thread(target=_run, daemon=True, name="pilot-cursor")
+            _thread.start()
+
+
+def _over() -> bool:
+    """Unseen for a while: from here on, start() starts a new thread."""
+    global _thread
+    with _lock:
+        if _visible():
+            return False
+        _thread = None
+        return True
 
 
 def _visible() -> bool:
@@ -107,7 +120,7 @@ def _loop() -> None:  # noqa: PLR0915
     size, origin = w.SIZE(bw, bh), w.POINT(0, 0)
 
     trail: collections.deque[tuple[float, float]] = collections.deque(maxlen=14)
-    shown = False
+    shown, seen = False, time.monotonic()
     msg = w.MSG()
     while True:
         while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
@@ -118,8 +131,11 @@ def _loop() -> None:  # noqa: PLR0915
                 u32.ShowWindow(hwnd, 0)
                 shown = False
                 trail.clear()
+            if time.monotonic() - seen > REST_S and _over():
+                break
             time.sleep(0.05)
             continue
+        seen = time.monotonic()
 
         c, now = dc.CURSOR, time.time()
         x, y = c["x"], c["y"]
@@ -176,3 +192,7 @@ def _loop() -> None:  # noqa: PLR0915
             shown = True
         moving = state in ("flying", "click", "thinking") or len(trail) > 1
         time.sleep(1 / 60 if moving else 1 / 20)
+    u32.DestroyWindow(hwnd)
+    g32.DeleteDC(mem)
+    g32.DeleteObject(dib)
+    u32.ReleaseDC(None, screen)

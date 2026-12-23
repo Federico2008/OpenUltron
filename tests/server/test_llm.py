@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 
 import httpx
 import pytest
@@ -287,6 +289,121 @@ def test_errors_are_logged_without_key_or_address(cloud, told, caplog):
         llm.chat(HI)
     assert "500" in caplog.text
     assert "nv-secret" not in caplog.text and "https://" not in caplog.text
+
+
+# -- when one is slow ---------------------------------------------------------------
+
+
+class Slow(httpx.SyncByteStream):
+    """An answer whose words come only when *go* is set."""
+
+    def __init__(self, text: str, go: threading.Event) -> None:
+        self.text, self.go = text, go
+
+    def __iter__(self):
+        yield b": still working\n\n"
+        self.go.wait(5)
+        yield self.text.encode()
+
+
+@pytest.fixture
+def slow(cloud, monkeypatch) -> threading.Event:
+    """NVIDIA's first model says nothing until the event is set."""
+    monkeypatch.setattr(llm, "HEDGE_S", 0.05)
+    go, answer = threading.Event(), cloud.__call__
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        got = answer(request)
+        if json.loads(request.content)["model"] == NVIDIA:
+            return httpx.Response(200, stream=Slow(got.text, go))
+        return got
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(llm, "_client", lambda: http)
+    yield go
+    go.set()
+
+
+def test_a_slow_model_gets_company_and_the_first_to_speak_is_heard(
+    cloud, slow, monkeypatch
+):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    started = time.monotonic()
+    assert llm.chat(HI) == "Da OpenRouter."  # another provider, not the same one's
+    assert time.monotonic() - started < 1
+    assert [a["host"] for a in cloud.asked] == [
+        "integrate.api.nvidia.com",
+        "openrouter.ai",
+    ]
+    llm.chat(HI)
+    assert cloud.models.count(NVIDIA) == 1  # the slow one rests meanwhile
+
+
+def test_the_slower_it_stays_the_longer_it_rests(cloud, slow, monkeypatch):
+    rests = []
+    for _ in range(6):
+        llm.chat(HI)
+        rests.append(round(llm._DOWN[NVIDIA] - time.monotonic()))
+        llm._DOWN.clear()
+    assert rests == [60, 120, 240, 480, 900, 900]
+    slow.set()  # quick again: forgotten
+    assert llm.chat(HI) == "Ciao Federico." and NVIDIA not in llm._SLOW
+
+
+def test_a_slow_model_that_speaks_first_wins(cloud, slow, monkeypatch):
+    monkeypatch.setattr(llm, "HEDGE_S", 30)
+    threading.Timer(0.1, slow.set).start()
+    assert llm.chat(HI) == "Ciao Federico."
+    assert len(cloud.asked) == 1 and llm._DOWN == {}
+
+
+def test_a_model_the_user_picked_gets_more_time(cloud, slow, monkeypatch):
+    monkeypatch.setenv("ULTRON_BRAIN_MODEL", NVIDIA)
+    threading.Timer(0.3, slow.set).start()
+    assert llm.chat(HI) == "Ciao Federico."
+    assert len(cloud.asked) == 1
+
+
+def test_when_the_company_fails_the_slow_one_is_still_heard(cloud, slow, monkeypatch):
+    cloud.replies["qwen/qwen4-35b-a3b"] = [500]
+    threading.Timer(0.3, slow.set).start()
+    assert llm.chat(HI) == "Ciao Federico."
+
+
+def test_an_answer_no_longer_wanted_is_dropped(cloud):
+    cloud.replies["integrate.api.nvidia.com"] = [says(*"abcdefgh")]
+    gen = llm.stream(HI)
+    assert next(gen) == "a"
+    gen.close()  # the user interrupted
+    for _ in range(100):
+        if not any(t.name == "ultron-model" for t in threading.enumerate()):
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("the request goes on")
+
+
+def test_the_connection_is_opened_while_the_user_speaks(monkeypatch):
+    knocks: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        knocks.append(request)
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(llm, "_client", lambda: http)
+    monkeypatch.setattr(llm, "_used", {"at": -1e9})
+    llm.warm()  # no key: nobody to call
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret")
+    for _ in range(3):  # once is enough for a while
+        llm.warm()
+    for _ in range(100):
+        if knocks:
+            break
+        time.sleep(0.01)
+    (k,) = knocks
+    assert k.method == "HEAD" and k.url.host == "integrate.api.nvidia.com"
+    assert "authorization" not in k.headers and not k.content
 
 
 # -- the local model ---------------------------------------------------------------

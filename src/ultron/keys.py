@@ -12,10 +12,19 @@ def path() -> Path:
     return get_config_dir() / "cloud-keys.env"
 
 
+_seen: dict[Path, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
 def read(file: Path | None = None) -> dict[str, str]:
-    """What the file says; empty values are left out, the last of two wins."""
+    """What the file says; empty values are left out, the last of two wins.
+    It is read again only once it has changed."""
+    file = file or path()
     try:
-        text = (file or path()).read_text(encoding="utf-8-sig")
+        stat = file.stat()
+        mark = (stat.st_mtime_ns, stat.st_size)
+        if file in _seen and _seen[file][0] == mark:
+            return dict(_seen[file][1])
+        text = file.read_text(encoding="utf-8-sig")
     except OSError:
         return {}
     out: dict[str, str] = {}
@@ -26,7 +35,8 @@ def read(file: Path | None = None) -> dict[str, str]:
             value = value[1:-1]
         if sep and value and not name.startswith("#"):
             out[name.strip()] = value
-    return out
+    _seen[file] = (mark, out)
+    return dict(out)
 
 
 def load() -> bool:
