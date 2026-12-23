@@ -310,12 +310,12 @@ def check_stale(
     now=time.time,
     sleep=time.sleep,
     tcp: Callable[[str, int], bool] = _tcp_open,
-    running: Callable[[], bool] = win.ultron_running,
+    running: Callable[[], bool] | None = None,
 ) -> CheckResult:
     r = CheckResult("stale", "Copia di Ultron in esecuzione")
     try:
         # Reading how each program was started is slow: only when a copy is there.
-        candidates = list(procs()) if running() else []
+        candidates = list(procs()) if (running or win.ultron_running)() else []
     except Exception:
         candidates = []
     mine: list[Any] = []

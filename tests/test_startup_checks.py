@@ -348,6 +348,11 @@ def test_model_missing_offers_download():
     assert r.fix_label == "Scarica llama3:8b"
 
 
+@pytest.fixture(autouse=True)
+def a_copy_is_open(monkeypatch):
+    monkeypatch.setattr(sc.win, "ultron_running", lambda: True)
+
+
 def _clock():
     t = [1000.0]
     return (lambda: t[0]), (lambda dt: t.__setitem__(0, t[0] + dt))
