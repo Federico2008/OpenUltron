@@ -63,6 +63,93 @@ def warm(model) -> None:
         log.exception("STT warm-up failed")
 
 
+def idle_seconds() -> float:
+    """How long an unused speech model stays in memory; 0 = always."""
+    try:
+        return max(0.0, float(os.environ.get("ULTRON_STT_IDLE_MIN", "") or 5) * 60)
+    except ValueError:
+        return 300.0
+
+
+class IdleModel:
+    """A WhisperModel that leaves memory after a quiet while and comes back when used.
+
+    Reloading ``small`` takes under a second, so ``preload()`` when someone starts
+    speaking hides it.
+    """
+
+    def __init__(self, model, idle_s: float | None = None) -> None:
+        self._model = model  # faster-whisper; its .model is the CTranslate2 one
+        self._idle_s = idle_seconds() if idle_s is None else idle_s
+        self._lock = threading.Lock()
+        self._busy = 0
+        self._timer: threading.Timer | None = None
+        self._loaded = True
+        self._enter()  # start the clock: it may never be used
+        self._exit()
+
+    def _enter(self) -> None:
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if not self._loaded:
+                self._model.model.load_model()
+                self._loaded = True
+            self._busy += 1
+
+    def _exit(self) -> None:
+        with self._lock:
+            self._busy -= 1
+            if self._busy == 0 and self._idle_s > 0:
+                self._timer = threading.Timer(self._idle_s, self._unload)
+                self._timer.daemon = True
+                self._timer.start()
+
+    def _unload(self) -> None:
+        with self._lock:
+            # A timer that fired just as someone came in must not take the model away.
+            if self._busy or not self._loaded or self._timer is None:
+                return
+            self._timer = None
+            try:
+                self._model.model.unload_model()
+                self._loaded = False
+                log.info("Speech model idle: memory freed")
+            except Exception:
+                log.exception("Couldn't unload the speech model")
+
+    def preload(self) -> None:
+        """Bring the model back in the background, if it left."""
+        if not self._loaded:
+            threading.Thread(target=self._touch, daemon=True, name="stt-load").start()
+
+    def _touch(self) -> None:
+        try:
+            self._enter()
+        except Exception:
+            log.exception("Couldn't reload the speech model")
+        else:
+            self._exit()
+
+    def transcribe(self, audio, **kwargs):
+        """Like WhisperModel.transcribe; the model stays until the segments are read."""
+        self._enter()
+        try:
+            segments, info = self._model.transcribe(audio, **kwargs)
+        except BaseException:
+            self._exit()
+            raise
+
+        def read():
+            try:
+                yield from segments
+            finally:
+                self._exit()
+
+        return read(), info
+
+
 PAUSE_SPECULATE_S = 0.35
 
 

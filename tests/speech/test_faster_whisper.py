@@ -136,7 +136,7 @@ def test_faster_whisper_falls_back_from_unsupported_float16():
             device="cpu",
             compute_type="float16",
         )
-        assert backend._ensure_model() is mock_model
+        assert backend._ensure_model()._model is mock_model  # wrapped to unload
 
     mock_whisper.assert_called_once_with("base", device="cpu", compute_type="int8")
 

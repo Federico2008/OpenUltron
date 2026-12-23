@@ -517,7 +517,7 @@ _model_lock = threading.Lock()
 
 
 def _get_model() -> Any:
-    """The Whisper model, built once."""
+    """The Whisper model, built once; it leaves memory between voice notes."""
     global _model
     with _model_lock:
         if _model is None:
@@ -525,8 +525,10 @@ def _get_model() -> Any:
 
             from ultron import stt_fast
 
-            _model = WhisperModel(
-                stt_fast.stt_config().stt_model, device="cpu", compute_type="int8"
+            _model = stt_fast.IdleModel(
+                WhisperModel(
+                    stt_fast.stt_config().stt_model, device="cpu", compute_type="int8"
+                )
             )
         return _model
 

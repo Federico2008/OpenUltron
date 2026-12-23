@@ -268,6 +268,10 @@ GOOGLE_CALENDAR_ICS=
 # Optional tuning
 ULTRON_HOME_CITY=
 OMNIROUTE_LOCAL_FALLBACK=qwen3.5:2b
+# Memory: models leave RAM when unused. -1 keeps the local vision model (~2.7 GB) loaded;
+# ULTRON_STT_IDLE_MIN is minutes before the speech model leaves (0 = never).
+ULTRON_VISION_KEEP=5m
+ULTRON_STT_IDLE_MIN=5
 
 # Optional: talk to the orb in another language (example: Brazilian Portuguese)
 ULTRON_STT_LANGUAGE=pt

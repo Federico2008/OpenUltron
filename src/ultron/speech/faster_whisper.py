@@ -87,10 +87,15 @@ class FasterWhisperBackend(SpeechBackend):
                 )
                 raise ImportError(self._last_error)
             compute_type = self._resolve_compute_type()
-            self._model = WhisperModel(
-                self._model_size,
-                device=self._device,
-                compute_type=compute_type,
+            from ultron.stt_fast import IdleModel
+
+            # The HUD health check loads this even if the browser does the listening.
+            self._model = IdleModel(
+                WhisperModel(
+                    self._model_size,
+                    device=self._device,
+                    compute_type=compute_type,
+                )
             )
         self._last_error = None
         return self._model

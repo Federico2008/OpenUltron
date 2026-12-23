@@ -612,6 +612,7 @@ class Ears:
         import sounddevice as sd
 
         wake, stt = self._models()
+        stt = stt_fast.IdleModel(stt)  # the big one; the wake model always listens
         log.info("Ears ready")
         voice_id.ensure_model()  # first start: fetch it now, for the voice setup
         while True:
@@ -740,6 +741,7 @@ class Ears:
         return " ".join(parts).strip()
 
     def _hear(self, stream, stt, frames, noise, wake_word: bool) -> None:
+        stt.preload()  # loads while you are still talking
         s = self.app.s
         start = last_voice = time.time()
         voiced = bool(frames)

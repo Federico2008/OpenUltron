@@ -647,7 +647,8 @@ def _local_stream(messages: list[dict[str, Any]]):
         "POST",
         f"{LOCAL_URL}/api/chat",
         json=_local_payload(messages, stream=True),
-        timeout=httpx.Timeout(120, connect=2.0, read=60),
+        # the model may have to load first (up to ~50 s) before the first word
+        timeout=httpx.Timeout(120, connect=2.0),
     ) as r:
         r.raise_for_status()
         for line in r.iter_lines():

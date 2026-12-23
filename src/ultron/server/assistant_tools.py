@@ -47,13 +47,20 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 VISION_MODEL = os.environ.get("ULTRON_VISION_MODEL", "qwen3.5:2b")
-# Loading the model takes ~17-50 s; kept loaded it answers in ~5 s. It holds
-# ~2.7 GB of the GPU's 4 GB while loaded. ponytail: "-1" (always loaded) by
-# default; set ULTRON_VISION_KEEP=30m to free the GPU for games after 30 idle minutes.
-VISION_KEEP: Any = os.environ.get("ULTRON_VISION_KEEP", "-1")
-VISION_KEEP = (
-    int(VISION_KEEP) if VISION_KEEP.lstrip("-").isdigit() else VISION_KEEP
-)  # Ollama wants -1 as a number
+
+
+# Loading the model takes ~17-50 s; kept loaded it answers in ~5 s, but holds
+# ~2.7 GB of memory (GPU, or RAM without a big enough one). So it loads on first use
+# and leaves after 5 idle minutes. ULTRON_VISION_KEEP=-1 loads it at startup and keeps
+# it; any other value ("30m") is how long it stays.
+def _vision_keep() -> int | str:
+    keep = os.environ.get("ULTRON_VISION_KEEP", "").strip() or "5m"
+    return (
+        int(keep) if keep.lstrip("-").isdigit() else keep
+    )  # Ollama wants -1 as a number
+
+
+VISION_KEEP = _vision_keep()
 
 
 def _fn(
@@ -455,9 +462,10 @@ def _warm_vision() -> None:
 
 def start() -> None:
     threading.Thread(target=_scheduler, name="ultron-scheduler", daemon=True).start()
-    threading.Thread(
-        target=_warm_vision, name="ultron-warm-vision", daemon=True
-    ).start()
+    if VISION_KEEP == -1:
+        threading.Thread(
+            target=_warm_vision, name="ultron-warm-vision", daemon=True
+        ).start()
 
 
 # -- calendar ---------------------------------------------------------------------
