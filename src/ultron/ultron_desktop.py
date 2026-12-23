@@ -1385,6 +1385,15 @@ class Widget:
         if self.app.done:
             self.root.destroy()
             return
+        try:
+            pause = self._show()
+        except Exception:  # a drawing problem must not stop the orb, nor closing Ultron
+            log.warning("Widget: this frame could not be drawn", exc_info=True)
+            pause = 5000
+        self.root.after(pause, self._frame)
+
+    def _show(self) -> int:
+        """Draw what changed. Returns the milliseconds until the next look."""
         self._pill_frame()
         state = self.app.state or "starting"
         talking = state in self.ACTIVE
@@ -1410,7 +1419,7 @@ class Widget:
                 self.canvas.itemconfigure(self.img, image=image)
         busy = self.pill_shown or (visible and talking)
         # calm states turn slowly; hidden, only a change of state matters
-        self.root.after(70 if busy else 140 if visible else 250, self._frame)
+        return 70 if busy else 140 if visible else 250
 
     def run(self):
         self.root.mainloop()

@@ -303,3 +303,32 @@ def test_pill_shows_the_status_in_italian(monkeypatch):
     assert pilot_pill.label("waiting for your yes") == "aspetto il tuo sì"
     monkeypatch.setenv("ULTRON_LANGUAGE", "en")
     assert pilot_pill.label('open "Spotify"') == 'open "Spotify"'
+
+
+def test_pill_and_cursor_draw_in_every_state(monkeypatch):
+    from PIL import Image
+
+    from ultron import cursor_render, pilot_pill
+
+    monkeypatch.setenv("ULTRON_LANGUAGE", "it")
+    for status in ("", "ready", 'open "Spotify"', "done", "waiting for your yes"):
+        img = pilot_pill.render(status, 3, 2.5, 7, 1.25)
+        assert img.size == (550, 55)
+        assert img.getpixel((0, 0)) == pilot_pill.KEY  # see-through outside the pill
+    for state in cursor_render.COLOUR:
+        img = Image.new("RGBA", (560, 240), (0, 0, 0, 0))
+        cursor_render.draw_overlay(
+            img,
+            1,
+            tip=(70, 60),
+            state=state,
+            t=1.0,
+            trail=[(60, 50), (65, 55)],
+            target=(40, 40, 120, 80),
+            lock=1.0,
+            label="Invia",
+            verb="clic",
+            step=2,
+        )
+        assert img.getpixel((84, 70))[3] == 255  # the dart
+        assert img.getpixel((559, 239))[3] == 0

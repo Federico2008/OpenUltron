@@ -69,3 +69,19 @@ def test_the_real_files_draw():
     assert len(frames) > 10 and frames[0].size == (24, 24)
     r, g, b, a = frames[0].split()
     assert list(r.getdata()) == list(g.getdata()) == list(b.getdata())
+
+
+def test_a_drawing_problem_does_not_stop_the_orb(caplog):
+    class Root:
+        waits: list[int] = []
+
+        def after(self, ms, fn):
+            self.waits.append(ms)
+
+    widget = ud.Widget.__new__(ud.Widget)
+    widget.app = type("App", (), {"done": False})()
+    widget.root = Root()
+    widget._show = lambda: 1 / 0
+    widget._frame()
+    assert widget.root.waits == [5000]
+    assert "could not be drawn" in caplog.text
