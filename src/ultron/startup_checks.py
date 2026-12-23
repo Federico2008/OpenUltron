@@ -154,13 +154,17 @@ def check_provider(env: dict[str, str], http: Any = httpx) -> CheckResult:
         r.detail = f"Chiave mancante: {key_name}"
         return r
     base = (base or llm.PROVIDERS[name].base).rstrip("/")
-    # OpenRouter lists its models to anyone: only /key tells if the key is good.
-    url = f"{base}/key" if name == "openrouter" else f"{base}/models"
+    # OpenRouter and NVIDIA list their models to anyone. OpenRouter has /key; NVIDIA
+    # looks at the key before noticing that this question has no words (400 or 422).
+    page = {"openrouter": "key", "nvidia": "chat/completions"}.get(name, "models")
+    url = f"{base}/{page}"
     host = url.split("/")[2]
+    how = {"headers": {"Authorization": f"Bearer {key}"}, "timeout": PROVIDER_TIMEOUT}
     try:
-        resp = http.get(
-            url, headers={"Authorization": f"Bearer {key}"}, timeout=PROVIDER_TIMEOUT
-        )
+        if name == "nvidia":
+            resp = http.post(url, json={"model": line[0].model}, **how)
+        else:
+            resp = http.get(url, **how)
     except Exception as e:
         r.status = "warn"
         r.why = (
@@ -181,7 +185,7 @@ def check_provider(env: dict[str, str], http: Any = httpx) -> CheckResult:
         r.status = "warn"
         r.why = f"Il provider dice: credito o limite esaurito: {instead}"
         r.todo = "Ricarica il credito o attendi il rinnovo del limite"
-    elif 200 <= code < 300:
+    elif 200 <= code < 300 or (name == "nvidia" and code in (400, 422)):
         r.status = "ok"
     else:
         r.status = "warn"

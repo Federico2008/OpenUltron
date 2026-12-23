@@ -97,11 +97,13 @@ class FakeHttp:
             code = self.codes.get(url, self.default)
         return _Resp(code, self.json_payload)
 
-    def post(self, url, json=None, timeout=None):
-        self.calls.append({"url": url, "json": json, "timeout": timeout})
+    def post(self, url, json=None, timeout=None, headers=None):
+        self.calls.append(
+            {"url": url, "json": json, "timeout": timeout, "headers": headers or {}}
+        )
         if self.raise_:
             raise self.raise_
-        return _Resp(self.default, self.json_payload)
+        return _Resp(self.codes.get(url, self.default), self.json_payload)
 
     def stream(self, method, url, json=None, timeout=None):
         self.calls.append(
@@ -221,10 +223,22 @@ def test_check_provider_none_configured():
 
 
 def test_check_provider_a_key_is_enough():
-    http = FakeHttp(default=200)
+    http = FakeHttp(default=422)
     r = check_provider({"NVIDIA_API_KEY": "SECRET"}, http)
     assert r.status == "ok" and r.title == "Chiave NVIDIA valida"
-    assert http.calls[0]["url"] == "https://integrate.api.nvidia.com/v1/models"
+
+
+def test_check_provider_a_wrong_nvidia_key_is_found_out():
+    """Its list of models answers 200 to any key: the question must be a real one."""
+    chat = "https://integrate.api.nvidia.com/v1/chat/completions"
+    http = FakeHttp({chat: 403}, default=200)
+    r = check_provider({"NVIDIA_API_KEY": "SECRET"}, http)
+    assert r.status == "fail" and "chiave sbagliata o revocata" in r.why
+    asked = http.calls[0]
+    assert asked["headers"]["Authorization"] == "Bearer SECRET"
+    assert asked["json"]["model"] and "messages" not in asked["json"]  # free
+    gone = check_provider({"NVIDIA_API_KEY": "SECRET"}, FakeHttp({chat: 410}))
+    assert gone.status == "warn" and "410" in gone.why
 
 
 def test_check_provider_says_who_answers_instead():
