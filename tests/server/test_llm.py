@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from datetime import datetime
 
 import httpx
 import pytest
@@ -46,6 +47,8 @@ class Cloud:
         reply = queue.pop(0) if len(queue) > 1 else queue[0]
         if isinstance(reply, Exception):
             raise reply
+        if isinstance(reply, httpx.Response):
+            return reply
         if isinstance(reply, int):
             return httpx.Response(reply)
         return httpx.Response(200, text=reply)
@@ -225,6 +228,26 @@ def test_at_the_limit_the_other_provider_answers(cloud, told, monkeypatch, code)
     ((kind, text, opts),) = told
     assert kind == "brain" and opts["key"].startswith("brain:")
     assert text == "☁️ Limite di NVIDIA raggiunto: ora uso OpenRouter."
+
+
+@pytest.mark.parametrize(
+    ("reset", "says_"),
+    [
+        (datetime(2026, 12, 24, 17, 0), "Ripartono alle 17:00."),
+        (datetime(2026, 12, 25, 1, 0), "Ripartono domani alle 01:00."),
+        (datetime(2026, 12, 24, 15, 3), "Riprova tra qualche minuto."),
+    ],
+)
+def test_a_daily_limit_says_when_it_ends(cloud, told, monkeypatch, reset, says_):
+    """OpenRouter gives 50 free requests a day: "in a few minutes" was not true."""
+    now = datetime(2026, 12, 24, 15, 0)
+    monkeypatch.setattr(llm.time, "time", now.timestamp)
+    headers = {"X-RateLimit-Reset": str(int(reset.timestamp() * 1000))}
+    limit = httpx.Response(429, headers=headers)
+    cloud.replies["integrate.api.nvidia.com"] = [limit]
+    with pytest.raises(llm.NoAnswer) as why:
+        llm.chat(HI)
+    assert str(why.value) == f"Ho finito le richieste gratuite di NVIDIA. {says_}"
 
 
 def test_a_limit_inside_the_stream_counts_too(cloud, told, monkeypatch):

@@ -24,7 +24,7 @@ def stats(monkeypatch):
 
 def test_names_the_weakest_part(stats):
     said = health.run("system_check", {}, "")
-    assert "Il punto debole è memoria: 12.0 GB usati su 16.0." in said
+    assert "Il punto debole è memoria: 12,0 GB usati su 16,0." in said
     parts = {i["name"]: i["score"] for i in health.LAST["items"]}
     assert parts["Processore"] == 80 and parts["Memoria"] == 25
     assert parts["Cervello"] == 100 and "Velocità" not in parts

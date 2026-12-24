@@ -430,8 +430,12 @@ _SORRY = {
         "I have no brain yet: add NVIDIA_API_KEY to the keys file and restart me.",
     ),
     "limit": (
-        "Ho finito le richieste gratuite di {0} per ora. Riprova tra qualche minuto.",
-        "I've used up {0}'s free requests for now. Try again in a few minutes.",
+        "Ho finito le richieste gratuite di {0}. Riprova tra qualche minuto.",
+        "I've used up {0}'s free requests. Try again in a few minutes.",
+    ),
+    "limit_until": (
+        "Ho finito le richieste gratuite di {0}. Ripartono {1}.",
+        "I've used up {0}'s free requests. They start again {1}.",
     ),
     "key": (
         "{0} dice che la chiave non è valida. Controllala nel file delle chiavi.",
@@ -448,20 +452,38 @@ _SORRY = {
 }
 
 
+def _until(exc: BaseException) -> str:
+    """When the provider's limit ends, to say aloud; "" when it is a matter of minutes
+    or it doesn't tell (OpenRouter does: 50 free requests a day)."""
+    headers = getattr(getattr(exc, "response", None), "headers", {})
+    try:
+        end = datetime.fromtimestamp(int(headers.get("x-ratelimit-reset", "")) / 1000)
+    except (ValueError, OSError, OverflowError):
+        return ""
+    now = datetime.fromtimestamp(time.time())
+    days = (end.date() - now.date()).days
+    if (end - now).total_seconds() < 600 or days > 1:
+        return ""
+    if lang.current() == "it":
+        return f"{'domani ' if days else ''}alle {end:%H:%M}"
+    return f"{'tomorrow ' if days else ''}at {end:%H:%M}"
+
+
 def _sorry(failed: dict[str, BaseException]) -> str:
-    kind, label = "none", ""
+    kind, label, until = "none", "", ""
     if failed:
         name, exc = next(iter(failed.items()))  # the first is the one the user chose
         label, code = PROVIDERS[name].label, _status(exc)
         if code in (402, 429):
-            kind = "limit"
+            until = _until(exc)
+            kind = "limit_until" if until else "limit"
         elif code in (401, 403):
             kind = "key"
         elif all(isinstance(e, _NO_ROUTE) for e in failed.values()):
             kind = "offline"
         else:
             kind = "down"
-    return _SORRY[kind][lang.current() != "it"].format(label)
+    return _SORRY[kind][lang.current() != "it"].format(label, until)
 
 
 def _tell_limit(exc: BaseException, name: str, after: str | None) -> None:

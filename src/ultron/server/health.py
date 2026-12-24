@@ -40,6 +40,10 @@ NAMES = {"system_check", "ram_report"}
 LAST: dict[str, Any] = {}  # the last check, for the HUD
 
 
+def _gb(used: float, total: float) -> str:
+    return f"{used} GB usati su {total}".replace(".", ",")  # read aloud in Italian
+
+
 def check() -> str:
     """Score the PC and Ultron (0-100 each part) and say the weakest spot."""
     from ultron.server import ultron_brain
@@ -50,7 +54,7 @@ def check() -> str:
         (
             "Memoria",
             100 - 100 * st["ram_used"] / st["ram_total"],
-            f"{st['ram_used']} GB usati su {st['ram_total']}",
+            _gb(st["ram_used"], st["ram_total"]),
         ),
     ]
     if gpu := st.get("gpu"):
@@ -59,7 +63,7 @@ def check() -> str:
             (
                 "Memoria video",
                 100 - 100 * gpu["vram_used"] / gpu["vram_total"],
-                f"{gpu['vram_used']} GB usati su {gpu['vram_total']}",
+                _gb(gpu["vram_used"], gpu["vram_total"]),
             ),
         ]
     disk = psutil.disk_usage(Path.home().anchor)
@@ -76,7 +80,8 @@ def check() -> str:
     )
     if ms := st["reply_ms"]:
         speed = max(0, min(100, 100 - (ms - 1500) / 100))
-        items.append(("Velocità", speed, f"{ms / 1000:.1f} s per risposta"))
+        took = f"{ms / 1000:.1f} s per risposta".replace(".", ",")
+        items.append(("Velocità", speed, took))
     scored = [
         {"name": n, "score": round(max(0, min(100, v))), "detail": d}
         for n, v, d in items
