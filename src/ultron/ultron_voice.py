@@ -237,6 +237,8 @@ def _arriving(text: str, voice: str) -> Iterator[bytes]:
 def stream(text: str, voice: str | None = None) -> Iterator[Piece]:
     """Text -> pieces of speech with the Ultron effect, each as soon as it is there.
     Needs internet (Edge TTS)."""
+    if not any(c.isalnum() for c in text):  # "...": Edge would only answer an error
+        return
     key = (voice or default_voice(), text)
     if kept := _KEPT.get(key):
         _KEPT.move_to_end(key)

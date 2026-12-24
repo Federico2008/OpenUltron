@@ -26,7 +26,7 @@ dependencies = [
     "onnxruntime>=1.17",
     "sounddevice>=0.5",
     # speaking
-    "edge-tts>=7.0",
+    "edge-tts>=7.4.2",
     "soundfile>=0.12",
     # the icon near the clock, the orb, screenshots
     "pystray>=0.19",
@@ -38,7 +38,7 @@ dependencies = [
     "tzdata>=2025.3",  # Windows has no time-zone database of its own
     "qrcode>=7",
     # Ultron's own browser, and clicking buttons in any Windows program
-    "playwright>=1.40",
+    "playwright>=1.51",
     "uiautomation>=2.0.20; sys_platform == 'win32'",
 ]
 

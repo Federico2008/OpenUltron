@@ -100,3 +100,20 @@ def test_an_error_is_told(monkeypatch):
     monkeypatch.setattr(ultron_voice, "_download", download)
     with pytest.raises(OSError, match="no internet"):
         list(ultron_voice.stream("Ciao a tutti, bella gente."))
+
+
+def test_the_installed_voice_library_takes_our_options(monkeypatch):
+    """edge-tts refuses an option it does not know: every sentence would then fail."""
+    import edge_tts
+
+    async def sound(self):  # noqa: ANN001, ANN202
+        yield {"type": "audio", "data": b"mp3"}
+
+    monkeypatch.setattr(edge_tts.Communicate, "stream", sound)
+    assert list(ultron_voice._arriving("Fatto.", "it-IT-DiegoNeural")) == [b"mp3"]
+
+
+@pytest.mark.parametrize("text", ["...", " — ", "", "🤖"])
+def test_no_words_need_no_internet(monkeypatch, text):
+    monkeypatch.setattr(ultron_voice, "_arriving", lambda *a: pytest.fail("asked"))
+    assert list(ultron_voice.stream(text)) == []
