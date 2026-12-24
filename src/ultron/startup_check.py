@@ -181,6 +181,22 @@ def post_repair_row(original, res):
     return res
 
 
+def being_prepared(row) -> bool:  # noqa: ANN001
+    """Is this the row of a WhatsApp that npm is still installing?"""
+    return row is not None and row.key == "whatsapp" and row.detail == "installing"
+
+
+def follow_install(check, update, sleep=time.sleep) -> None:  # noqa: ANN001
+    """Look again every 3 s, for 10 minutes at most, until there is something to press
+    or to say."""
+    for _ in range(200):
+        sleep(3)
+        row = check()
+        if not being_prepared(row):
+            update(row)
+            return
+
+
 SUMMARY_MAX = 1000  # the server refuses longer messages
 
 
@@ -526,6 +542,7 @@ class ChecklistWindow:
                 self.sc.httpx.Client(timeout=5),  # opened once for every question
                 self.desktop.pick_mic,
             )
+            self.ctx = ctx
             first_run, self.first_run = self.first_run, False
             app, self.app = self.app, None
             results = run_sequence(
@@ -563,10 +580,17 @@ class ChecklistWindow:
         self.busy = False
         self.worker_alive = False
         self._render_all()
-        try:
-            self.root.attributes("-topmost", False)
-        except self.tk.TclError:
-            pass
+        if state == "ok":  # else it has something to ask: Ultron's window would hide it
+            try:
+                self.root.attributes("-topmost", False)
+            except self.tk.TclError:
+                pass
+        if being_prepared(self.results.get("whatsapp")):
+            threading.Thread(
+                target=follow_install,
+                args=(lambda: self.sc.check_whatsapp(self.ctx), self.update_row),
+                daemon=True,
+            ).start()
         action = finish_action(state, self.hidden)
         if action == "show":
             self.hidden = False

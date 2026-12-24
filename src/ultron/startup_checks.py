@@ -600,8 +600,9 @@ def check_whatsapp(
         if state == "installing":  # npm is downloading: nothing to press yet
             return _wa_row(
                 "warn",
-                "Preparo WhatsApp: la prima volta servono alcuni minuti",
-                "Premi Riprova tra qualche minuto",
+                "Preparo WhatsApp: la prima volta serve un minuto o due",
+                "Il pulsante per collegarlo compare qui da solo",
+                detail="installing",
             )
         if state == "off":
             return _wa_row(

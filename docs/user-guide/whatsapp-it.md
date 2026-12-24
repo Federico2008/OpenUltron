@@ -39,15 +39,13 @@ ULTRON_WHATSAPP=on
 ULTRON_WHATSAPP_TARGET=self
 ```
 
-Poi avvia Ultron. La prima volta scarica i pacchetti del collegamento e servono
-alcuni minuti. Intanto Ultron funziona già, ma sulla riga WhatsApp della finestra
-di avvio leggi "Preparo WhatsApp: la prima volta servono alcuni minuti". Lascia
-aperta la finestra e premi **Riprova** tra qualche minuto.
+Poi avvia Ultron. La prima volta scarica i pacchetti del collegamento: serve un minuto o
+due e intanto Ultron funziona già. La finestra di avvio resta in primo piano e il pulsante
+per collegare il telefono compare lì da solo.
 
 ## 3. Collega il telefono
 
-1. Quando la preparazione è finita, sulla riga **WhatsApp** della finestra di avvio
-   compare il pulsante **Ricollega (QR)**: premilo.
+1. Sulla riga **WhatsApp** della finestra di avvio premi **Ricollega (QR)**.
 2. Sul telefono apri **WhatsApp > Dispositivi collegati > Collega un dispositivo**.
 3. Inquadra il codice. La finestra si chiude da sola quando è collegato.
 

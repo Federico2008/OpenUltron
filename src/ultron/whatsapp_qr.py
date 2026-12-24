@@ -29,7 +29,7 @@ NO_IMAGE = (
     "Non riesco a mostrare il codice QR: forse manca un componente di Ultron. "
     f"Chiudi Ultron e nella sua cartella esegui:\n{SYNC_COMMAND}\nPoi riavvialo."
 )
-INSTALLING = "Preparo WhatsApp: la prima volta servono alcuni minuti."
+INSTALLING = "Preparo WhatsApp: la prima volta serve un minuto o due."
 
 
 @dataclass(frozen=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -947,6 +948,18 @@ def test_voice_note_folder_is_removed(link_env, tmp_path, jid):
     assert not folder.exists() and tmp_path.exists()
 
 
+def test_the_whole_qr_fits_on_a_laptop(monkeypatch, link_env):
+    """A real code has 239 characters. On a 1080 px screen at 125% a window of 730 px
+    ended under the taskbar, with a piece of the code."""
+    from ultron import whatsapp_qr as q
+
+    link = SimpleNamespace(status=lambda: {"state": "qr", "qr": "2@" + "Ab3/+=,x" * 30})
+    monkeypatch.setattr(whatsapp_link, "link", lambda: link)
+    png = _client().get("/v1/whatsapp/qr", headers={"host": "localhost"}).content
+    width = q.png_width(png)
+    assert 250 <= width * q.zoom_for(width) <= 420
+
+
 def test_qr_route_without_qrcode_names_the_command(monkeypatch, link_env):
     import sys
 
@@ -964,7 +977,7 @@ def test_decide_installing_waits_without_the_60s_error():
     from ultron import whatsapp_qr as q
 
     v = q.decide({"state": "installing", "has_qr": False}, 100, False)
-    assert v.kind == "wait" and "alcuni minuti" in v.text
+    assert v.kind == "wait" and "un minuto o due" in v.text
     assert q.decide({"state": "installing"}, 301, False).kind == "wait"
 
 

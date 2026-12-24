@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -602,3 +603,55 @@ def test_run_sequence_survives_a_failing_summary(monkeypatch):
     monkeypatch.setattr(startup_check, "post_summary", boom)
     _, results, _ = _seq(first=[CheckResult("mic", "Microfono", "warn")])
     assert results[-1].key == "whatsapp"
+
+
+# -- what needs the user stays in sight ----------------------------------------------
+
+
+def _window(monkeypatch):
+    """A checklist window without Tk: what it asks of the real one is written down."""
+    asked = []
+    w = startup_check.ChecklistWindow.__new__(startup_check.ChecklistWindow)
+    w.root = SimpleNamespace(
+        attributes=lambda *a: asked.append(a),
+        after=lambda *a: asked.append("close"),
+        destroy=None,
+    )
+    w.tk = SimpleNamespace(TclError=RuntimeError)
+    w.results, w.hidden = {}, False
+    monkeypatch.setattr(w, "_render_all", lambda: None, raising=False)
+    monkeypatch.setattr(
+        startup_check, "follow_install", lambda *a: asked.append("wait")
+    )
+    return w, asked
+
+
+def test_a_window_that_asks_something_stays_on_top(monkeypatch):
+    """The button for WhatsApp's QR was there, behind Ultron's big window."""
+    w, asked = _window(monkeypatch)
+    w._finished("warn")
+    assert asked == []
+    w._finished("ok")
+    assert asked == [("-topmost", False), "close"]
+
+
+def test_whatsapp_being_prepared_is_looked_at_until_the_button_can_come(monkeypatch):
+    from ultron import startup_checks
+
+    monkeypatch.setattr(startup_checks, "_ultron_port", lambda *a: 8000)
+    states = iter(["installing", "installing", "qr"])
+    http = SimpleNamespace(
+        get=lambda url, timeout: SimpleNamespace(
+            status_code=200, json=lambda: {"state": next(states)}
+        )
+    )
+    ctx = SimpleNamespace(env={"ULTRON_WHATSAPP": "on"}, http=http)
+    shown, waits = [], []
+
+    def check():
+        return startup_checks.check_whatsapp(ctx)
+
+    first = check()
+    assert startup_check.being_prepared(first) and "da solo" in first.todo
+    startup_check.follow_install(check, shown.append, sleep=waits.append)
+    assert [r.fix_label for r in shown] == ["Ricollega (QR)"] and len(waits) == 2

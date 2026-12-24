@@ -899,8 +899,8 @@ def test_whatsapp_qr_after_connecting_stops_polling_early():
 def test_whatsapp_installing_says_wait_without_a_button():
     r, clock = run_wa(ON, WaHttp([{"state": "connecting"}, {"state": "installing"}]))
     assert (r.status, r.fix) == ("warn", None) and clock.t < 5
-    assert r.why == "Preparo WhatsApp: la prima volta servono alcuni minuti"
-    assert r.todo == "Premi Riprova tra qualche minuto"
+    assert r.why == "Preparo WhatsApp: la prima volta serve un minuto o due"
+    assert r.todo == "Il pulsante per collegarlo compare qui da solo"
 
 
 def test_whatsapp_server_says_off_while_env_says_on():
