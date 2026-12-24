@@ -42,6 +42,23 @@ Tempi misurati su Linux, senza contare internet e i modelli.
   online. Se lo usi, ripeti i due comandi `npm.cmd` della
   [guida](docs/user-guide/whatsapp-it.md).
 
+### Provato su Windows vero
+
+Difetti trovati provando ogni funzione su un PC con Windows 11, e corretti:
+
+- **La voce neurale non partiva mai** con i pacchetti di `uv.lock`: si sentiva solo quella
+  senza internet. Ora serve `edge-tts` 7.4.2.
+- **WhatsApp non mostrava il QR** (errore 405): il ponte si presentava con una versione
+  vecchia di WhatsApp Web. Ora chiede quella attuale a ogni avvio.
+- **Le app del Microsoft Store** (WhatsApp, Foto, Xbox, Minecraft) non venivano trovate.
+- **La ricerca sul web** faceva troppe richieste ai motori, che poi la bloccavano, e non
+  chiedeva risultati italiani. Le **notizie** ora arrivano da Google News.
+- **Una domanda scritta** simile all'ultima risposta veniva scambiata per l'eco della voce
+  e restava senza risposta.
+- **Limite giornaliero**: Ultron dice a che ora ripartono le richieste gratuite.
+- **Calendario non collegato**: lo dice e basta, senza cercare altre strade sul PC.
+- **Browser di Ultron**: non aspetta più 30 secondi un campo o un pulsante nascosto.
+
 ### Nuovo
 
 - **Che cosa occupa la RAM**: a voce, nella finestra o con
