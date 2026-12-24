@@ -58,6 +58,21 @@ Difetti trovati provando ogni funzione su un PC con Windows 11, e corretti:
 - **Limite giornaliero**: Ultron dice a che ora ripartono le richieste gratuite.
 - **Calendario non collegato**: lo dice e basta, senza cercare altre strade sul PC.
 - **Browser di Ultron**: non aspetta più 30 secondi un campo o un pulsante nascosto.
+- **App, siti e file aperti** restavano spesso dietro le altre finestre. Ora vengono
+  davanti, e "apri la calcolatrice" non ne apre una seconda.
+- **Scrivere nel Blocco note**: accenti e lettere doppie arrivavano sbagliati.
+- **Dopo un clic riuscito** Ultron poteva dire che non era cambiato niente.
+- **"Muto"** riaccendeva l'audio se era già spento.
+- **"Chiudi" un'app e "volume a metà / al massimo / a zero"** non usano più una richiesta
+  al modello. Chiudere chiede sempre conferma.
+- **Siti con un nome simile** (`wikipedia.evil.com` per Wikipedia) chiedono conferma.
+- **Se il server si ferma**, l'app lo riavvia da sola in pochi secondi.
+- **"Chiudi Ultron"** poteva lasciare acceso il server o bloccarsi. Ora chiude tutto,
+  finestre comprese.
+- **Collegare WhatsApp**: il codice QR era più grande dello schermo e il pulsante per
+  aprirlo finiva dietro la finestra di Ultron. Ora il pulsante compare da solo.
+- **Gmail non collegata o password rifiutata**: Ultron lo dice subito e spiega che cosa
+  serve, prima di preparare la lettera.
 
 ### Nuovo
 

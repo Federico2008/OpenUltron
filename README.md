@@ -114,7 +114,7 @@ Tutte in `cloud-keys.env`. Solo le prime tre servono davvero.
 | `ULTRON_HOME_CITY=` | La città per il meteo |
 | `ULTRON_BRIEF_TIME=08:00` | L'ora del riassunto del mattino, `off` per non averlo |
 | `ULTRON_DISABLE_DESKTOP_CONTROL=1` | Vieta a Ultron di usare mouse e tastiera |
-| `GMAIL_ADDRESS=`, `GMAIL_APP_PASSWORD=` | La posta. Serve una "password per le app" di Google, non la tua password |
+| `GMAIL_ADDRESS=`, `GMAIL_APP_PASSWORD=` | La posta. Serve una "password per le app", non la tua password: si crea su [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords) dopo aver attivato la verifica in due passaggi |
 
 Guide: [WhatsApp](docs/user-guide/whatsapp-it.md) ·
 [Google Calendar](docs/user-guide/google-calendar-it.md)
