@@ -219,6 +219,43 @@ def _start_hud(port: int, out) -> None:  # noqa: ANN001
     _start_dev_hud(port, out)
 
 
+def _start_server(port: int) -> subprocess.Popen:
+    """Start the Ultron server, hidden."""
+    log.info("Starting Ultron server")
+    with open(HOME_DIR / "desktop-services.log", "ab") as out:
+        server = subprocess.Popen(
+            [str(ROOT / ".venv" / "Scripts" / "python.exe"), "-m", "ultron.cli"]
+            + ["serve", "--port", str(port)],
+            cwd=ROOT,
+            stdout=out,
+            stderr=out,
+            creationflags=NOWIN,
+        )
+    _CHILDREN.append(server)
+    return server
+
+
+class Lost:
+    """The server doesn't answer. If it is gone (it crashed) start it again: after 3 s,
+    then after 30 s more, 60 s more and so on, in case it falls every time."""
+
+    def __init__(self) -> None:
+        self.found()
+
+    def found(self) -> None:
+        self.since, self.patience = 0.0, 3.0
+
+    def look(self, now: float) -> None:
+        self.since = self.since or now
+        if now - self.since < self.patience:
+            return
+        port = int(API.rsplit(":", 1)[1])
+        if not _port_open(port):
+            log.warning("The server is gone")
+            _start_server(port)
+        self.since, self.patience = now, max(30.0, self.patience * 2)
+
+
 def ensure_services() -> None:
     """Start the Ultron server and the HUD (hidden) unless already running."""
     global API, HUD, HUD_PORT
@@ -235,17 +272,7 @@ def ensure_services() -> None:
         )
     server = None
     if not _port_open(port):
-        log.info("Starting Ultron server")
-        _CHILDREN.append(
-            server := subprocess.Popen(
-                [str(ROOT / ".venv" / "Scripts" / "python.exe"), "-m", "ultron.cli"]
-                + ["serve", "--port", str(port)],
-                cwd=ROOT,
-                stdout=out,
-                stderr=out,
-                creationflags=NOWIN,
-            )
-        )
+        server = _start_server(port)
     if os.environ.get("ULTRON_HUD_DEV") == "1":  # live reload while editing the HUD
         _start_dev_hud(port, out)
     else:
@@ -1037,15 +1064,27 @@ def _hud_window() -> int:
 
     def check(hwnd, _):
         title, cls = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(64)
-        user32.GetWindowTextW(hwnd, title, 64)
         user32.GetClassNameW(hwnd, cls, 64)
-        if title.value == "Ultron" and cls.value == "Chrome_WidgetWin_1":
-            found.append(hwnd)
+        if cls.value == "Chrome_WidgetWin_1":
+            # Only now: asked of a window of this app, its title waits for the main
+            # thread, which has ended when Ultron is closing.
+            user32.GetWindowTextW(hwnd, title, 64)
+            if title.value == "Ultron":
+                found.append(hwnd)
         return True
 
     proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)(check)
     user32.EnumWindows(proc, 0)
     return found[0] if found else 0
+
+
+def close_windows() -> None:
+    """Close the HUD and the start window, as their X does: without the server they can
+    do nothing."""
+    user32 = ctypes.windll.user32
+    for hwnd in (_hud_window(), user32.FindWindowW("TkTopLevel", "Avvio di Ultron")):
+        if hwnd:
+            user32.PostMessageW(hwnd, 0x10, 0, 0)  # WM_CLOSE
 
 
 def show_ram() -> None:
@@ -1488,8 +1527,8 @@ class UltronApp:
 
     def _events(self) -> None:
         """Speak reminders / morning brief and pause while the HUD listens."""
-        seen = ""
-        while True:
+        seen, lost = "", Lost()
+        while not self.done:
             try:
                 # Answered as soon as something changes, or after 20 s.
                 d = _http.get(
@@ -1498,6 +1537,7 @@ class UltronApp:
                     timeout=30,
                 ).json()
                 seen = d.get("tag", "")
+                lost.found()
                 self.hud_listening = bool(d.get("hud_listening"))
                 float_hud(bool(d.get("vision_on") and d.get("vision_mini")))
                 self.pilot = (
@@ -1517,6 +1557,7 @@ class UltronApp:
                             self.icon.notify(lang.fill_name(ev["text"])[:250], "Ultron")
             except Exception:
                 seen = ""
+                lost.look(time.monotonic())
             if not seen:  # no server, or one from before the update: don't hurry it
                 time.sleep(1)
 
@@ -1609,8 +1650,10 @@ class UltronApp:
 
     def quit(self, icon, _item) -> None:
         self.mouth.stop()
-        stop_services()
         self.done = True
+        stop_services()
+        stop_server()  # one that an earlier copy of this app started, too
+        close_windows()
         icon.stop()
 
     def _boot(self) -> None:
