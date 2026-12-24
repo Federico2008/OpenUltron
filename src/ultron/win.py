@@ -153,6 +153,11 @@ def _volume():  # noqa: ANN202
     )
 
 
+def set_mute(on: bool) -> None:
+    """The sound off or on again, whatever it was: the key only switches it."""
+    _volume().SetMute(int(on), None)
+
+
 def set_volume(level: int) -> None:
     """The master volume, 0-100, in one step (and the sound back on)."""
     volume = _volume()

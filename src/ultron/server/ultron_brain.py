@@ -212,13 +212,25 @@ TOOLS = [
 # -- Gmail ---------------------------------------------------------------------
 
 
+class MailNotReady(RuntimeError):
+    """The user has something to do before Gmail works. The text is for them."""
+
+
+NO_GMAIL = (
+    "Gmail is not linked. Add GMAIL_ADDRESS and GMAIL_APP_PASSWORD to cloud-keys.env, "
+    "then restart me."
+)
+BAD_GMAIL = (
+    "Gmail refused the password. It wants an app password, made in your Google "
+    "account, not your usual one."
+)
+
+
 def _creds() -> tuple[str, str]:
     addr = os.environ.get("GMAIL_ADDRESS", "").strip()
     pw = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
     if not addr or not pw:
-        raise RuntimeError(
-            "Gmail is not set up: add GMAIL_ADDRESS and GMAIL_APP_PASSWORD to cloud-keys.env"
-        )
+        raise MailNotReady(NO_GMAIL)
     return addr, pw
 
 
@@ -240,7 +252,10 @@ def check_email(limit: int = 5) -> dict[str, Any]:
     addr, pw = _creds()
     limit = max(1, min(int(limit or 5), 10))
     with imaplib.IMAP4_SSL("imap.gmail.com", timeout=20) as imap:
-        imap.login(addr, pw)
+        try:
+            imap.login(addr, pw)
+        except imaplib.IMAP4.error:
+            raise MailNotReady(BAD_GMAIL) from None
         imap.select("INBOX", readonly=True)
         _, data = imap.search(None, "UNSEEN")
         ids = data[0].split()
@@ -275,7 +290,10 @@ def send_email(to: str, subject: str, body: str) -> None:
     msg["From"], msg["To"], msg["Subject"] = addr, to, subject
     msg.set_content(body)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
-        smtp.login(addr, pw)
+        try:
+            smtp.login(addr, pw)
+        except smtplib.SMTPAuthenticationError:
+            raise MailNotReady(BAD_GMAIL) from None
         smtp.send_message(msg)
 
 
@@ -738,6 +756,7 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
                 "the user's inbox", _dumps(check_email(args.get("limit", 5)))
             )
         if name == "draft_email":
+            mine = _creds()[0]  # not linked: say so now, not after the user's yes
             raw_to = str(args.get("to", "")).strip()
             # "me"/"myself" -> the user's own Gmail. The address itself is never
             # given to the cloud model; it is resolved here, locally.
@@ -765,7 +784,7 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
                     re.I,
                 ):
                     return "The user did not say who it is for. Ask for the recipient's email address."
-                raw_to = _creds()[0]
+                raw_to = mine
             to = parseaddr(raw_to)[1]
             if not _EMAIL_RE.match(to) or _PLACEHOLDER.search(to):
                 return (
@@ -783,6 +802,9 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
                 "then ask them to say 'send' to send it or 'cancel' to discard it."
             )
         return f"Unknown tool {name}"
+    except MailNotReady as exc:
+        _FINAL[conv] = lang.localize(str(exc))
+        return "Answered the user directly."
     except Exception as exc:
         logger.warning("Ultron tool %s failed: %s", name, _loggable(conv, exc))
         return f"Tool failed: {exc}"
@@ -919,7 +941,7 @@ def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
         except Exception as exc:
             logger.warning("Sending email failed: %s", _loggable(conv, exc))
             if lang.current() == "it":
-                return f"Non sono riuscito a inviare l'email: {exc}"
+                return f"Non sono riuscito a inviare l'email: {lang.localize(str(exc))}"
             return f"I couldn't send that email: {exc}"
     if _NO.match(last):
         return lang.t("draft_discarded")
@@ -945,7 +967,7 @@ _RESTART = {"at": 0.0}  # the desktop app restarts (and reloads code) when this 
 
 def _restart() -> str:
     _RESTART["at"] = time.time()
-    return "Restarting now. I'll be back in about thirty seconds."
+    return "Restarting now. I'll be back in a few seconds."
 
 
 # Steps that change what's on screen; reads (desktop_elements, browser_read) carry page text.
@@ -1198,7 +1220,7 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
     ),
     (
         re.compile(r"(un)?mute( the)?( sound| audio| volume)?", re.I),
-        lambda m: ("media_control", {"action": "mute"}),
+        lambda m: ("media_control", {"action": "unmute" if m[1] else "mute"}),
     ),
     (
         # The media key also pauses a web video with sound (YouTube, a Facebook reel).
@@ -1355,9 +1377,16 @@ def _instant_raw(conv: str, said: str) -> str | None:
                     {"url_or_search": site},
                     f"{said} ({site})",
                 )
+        if name == "close_app":
+            from ultron.server import pc_control
+
+            if not pc_control._match_processes(args["name"]):
+                return None  # "chiudi la finestra": for the model
         result = _run_tool(conv, name, args, said)
         if remote_guard.is_held(result):  # WhatsApp: say the plan in Italian
             return _plan(said)
+        if conv in _DRAFTS:
+            return _announce(_DRAFTS[conv])  # it needs a yes
         if name == "desktop_keys" and result.startswith("Pressed"):
             return "Done."  # not the whole window title, out loud
         if name == "open_website" and "already open" in result:
@@ -2132,10 +2161,16 @@ def ultron_speak(req: _SpeakRequest, request: Request) -> Response:
     )
 
 
+def _shown_actions(limit: int) -> list[dict[str, Any]]:
+    """The last actions, already redacted when logged, in the user's language."""
+    done = recent_actions(limit)
+    return [{**a, "result": lang.localize(a["result"])} for a in done]
+
+
 @ultron_router.get("/v1/ultron/actions")
 def ultron_actions(request: Request, limit: int = 100) -> dict[str, Any]:
     _check(request)
-    return {"actions": recent_actions(limit)}
+    return {"actions": _shown_actions(limit)}
 
 
 @ultron_router.post("/v1/ultron/vision")
@@ -2243,7 +2278,7 @@ def ultron_stats(request: Request) -> dict[str, Any]:
     return {
         **machine_stats(),
         "health": health.LAST or None,
-        "actions": recent_actions(5),  # already redacted when logged
+        "actions": _shown_actions(5),
     }
 
 
@@ -2435,7 +2470,9 @@ def whatsapp_qr(request: Request) -> Response:
     if not data:
         raise HTTPException(status_code=404, detail="No QR")
     buf = io.BytesIO()
-    qrcode.make(data).save(buf, format="PNG")
+    # WhatsApp's code is long: with squares of 10 pixels, as usual, the window was taller
+    # than a laptop's screen and the code was cut.
+    qrcode.make(data, box_size=5).save(buf, format="PNG")
     return Response(buf.getvalue(), media_type="image/png")
 
 

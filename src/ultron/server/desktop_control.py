@@ -350,6 +350,42 @@ class _Input(ctypes.Structure):  # INPUT
     _fields_ = [("type", w.DWORD), ("u", _KeyOrMouse)]
 
 
+class _Focus(ctypes.Structure):  # GUITHREADINFO
+    _fields_ = [
+        ("size", w.DWORD),
+        ("flags", w.DWORD),
+        ("active", w.HWND),
+        ("focus", w.HWND),
+        ("rest", w.HWND * 4),
+        ("caret", w.RECT),
+    ]
+
+
+def _plain_box() -> int:
+    """The classic Windows text box holding the keyboard (Notepad, WordPad), or 0. Only
+    one with several lines that can be written in."""
+    info = _Focus(size=ctypes.sizeof(_Focus))
+    thread = _user32.GetWindowThreadProcessId(_user32.GetForegroundWindow(), None)
+    if not _user32.GetGUIThreadInfo(thread, ctypes.byref(info)) or not info.focus:
+        return 0
+    kind = ctypes.create_unicode_buffer(64)
+    _user32.GetClassNameW(info.focus, kind, 64)
+    style = _user32.GetWindowLongW(info.focus, -16)
+    several_lines, read_only = style & 0x4, style & 0x800
+    if re.search(r"(^|\.)(rich)?edit", kind.value, re.I):
+        return info.focus if several_lines and not read_only else 0
+    return 0
+
+
+def _insert(box: int, piece: str) -> None:
+    """Put the text where the caret is, as a paste would (EM_REPLACESEL, can be undone).
+    Windows 11's Notepad reads its keys late: sent quickly, "così" became "ooooo"."""
+    done = ctypes.c_size_t()
+    _user32.SendMessageTimeoutW(
+        box, 0xC2, 1, ctypes.c_wchar_p(piece), 2, 2000, ctypes.byref(done)
+    )
+
+
 def _send_text(piece: str) -> None:
     """All its key presses in one call: nothing can get in between, and no waiting."""
     raw = piece.encode("utf-16-le")  # an emoji is two units, each a key of its own
@@ -366,15 +402,23 @@ def type_text(text: str, newline: str = "enter") -> None:
     """Type any Unicode text with real key events (no clipboard involved).
     *newline* is the key a line break becomes: shift+enter where Enter would send."""
     size = 4 if GLIDE else 40  # Pilot's chip shows the text as it goes in
+    box = _plain_box()
+    if box:
+        time.sleep(0.05)  # a key pressed just before (Ctrl+End) comes first
     for n, line in enumerate(text.replace("\r\n", "\n").split("\n")):
-        if n:
+        if n and box:
+            _insert(box, "\r\n")
+        elif n:
             press(newline)
             time.sleep(0.02)
         for i in range(0, len(line), size):
             piece = line[i : i + size]
             if GLIDE:
                 CURSOR.update(state="typing", typed=CURSOR["typed"] + piece)
-            _send_text(piece)
+            if box:
+                _insert(box, piece)
+            else:
+                _send_text(piece)
             time.sleep(0.01)  # an app reads its keys in turn: don't drown a slow one
 
 
@@ -389,6 +433,20 @@ def _edge_or_stand_in() -> str:
     return "brave" if "brave" in exe.lower() else "edge"
 
 
+def _called(app: str) -> set[str]:
+    """An app's names in English and in Italian: the model says "Settings" where the
+    window says "Impostazioni"."""
+    from ultron.server.pc_control import ITALIAN
+
+    english = ITALIAN.get(app, app)
+    return {app, english, *(it for it, en in ITALIAN.items() if en == english)}
+
+
+def _program(app: str) -> str:
+    """The process behind an app's name."""
+    return next((_APPS[n] for n in _called(app) if n in _APPS), app)
+
+
 def _window(app: str) -> Any:
     """Top-level window for *app* (process or title match), or the active one."""
     import uiautomation as auto
@@ -398,7 +456,7 @@ def _window(app: str) -> Any:
         return auto.ControlFromHandle(_front())
     if want in {"edge", "microsoft edge"}:
         want = _edge_or_stand_in()
-    hwnd = _find_hwnd(want, _APPS.get(want, want))
+    hwnd = _find_hwnd(want, _program(want))
     return auto.ControlFromHandle(hwnd) if hwnd else None
 
 
@@ -409,7 +467,17 @@ def _ours(hwnd: int) -> bool:
     _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     buf = ctypes.create_unicode_buffer(64)
     _user32.GetWindowTextW(hwnd, buf, 64)
-    return buf.value == "Ultron" or pid.value == _kernel32.GetCurrentProcessId()
+    # "tk": the orb, when the desktop app runs apart from the server.
+    ours = buf.value in ("Ultron", "tk")
+    return ours or pid.value == _kernel32.GetCurrentProcessId()
+
+
+def _cloaked(hwnd: int) -> bool:
+    """Does Windows keep this "visible" window off the screen? (its input panel, a
+    suspended app, another desktop)"""
+    hidden = ctypes.c_int(0)
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(hidden), 4)
+    return bool(hidden.value)
 
 
 def _front() -> int:
@@ -428,6 +496,7 @@ def _front() -> int:
             and _user32.GetWindowTextLengthW(hwnd)
             and not _user32.GetWindowLongW(hwnd, -20) & 0x80  # WS_EX_TOOLWINDOW
             and not _ours(hwnd)
+            and not _cloaked(hwnd)
         ):
             found.append(hwnd)
             return False
@@ -437,11 +506,72 @@ def _front() -> int:
     return found[0] if found else fg
 
 
+def _program_of(hwnd: int) -> str:
+    """The process a window belongs to, e.g. "chrome"."""
+    pid = w.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    try:
+        return psutil.Process(pid.value).name().lower().removesuffix(".exe")
+    except psutil.Error:
+        return ""
+
+
+def shown() -> dict[int, str]:
+    """The windows on the screen or in the taskbar, not Ultron's: handle -> title."""
+    out: dict[int, str] = {}
+
+    @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    def each(hwnd: int, _lp: int) -> bool:
+        size = _user32.GetWindowTextLengthW(hwnd)
+        if (
+            size
+            and _user32.IsWindowVisible(hwnd)
+            and not _user32.GetWindowLongW(hwnd, -20) & 0x80  # WS_EX_TOOLWINDOW
+            and not _ours(hwnd)
+            and not _cloaked(hwnd)
+        ):
+            title = ctypes.create_unicode_buffer(size + 1)
+            _user32.GetWindowTextW(hwnd, title, size + 1)
+            out[hwnd] = title.value
+        return True
+
+    _user32.EnumWindows(each, 0)
+    return out
+
+
+def bring_new(
+    before: dict[int, str], tab: bool = False, name: str = "", seconds: float = 8
+) -> None:
+    """Wait for a window that wasn't there *before*, or for one that was and now shows
+    something else: a browser with *tab*, any program with *name* in its title. Bring
+    it in front. It stops if the window in front changes: the new one came by itself,
+    or the user went elsewhere."""
+    start, begin = _user32.GetForegroundWindow(), time.monotonic()
+    while (waited := time.monotonic() - begin) < seconds:
+        now = shown()
+        if _user32.GetForegroundWindow() != start:
+            return
+        found = [h for h in now if h not in before] or [
+            h
+            for h, title in now.items()
+            if (tab and title != before[h] and _program_of(h) in _BROWSERS)
+            or (
+                name
+                and name.lower() in title.lower()
+                and (title != before[h] or waited > 0.7)  # it was showing it already
+            )
+        ]
+        if found:
+            focus(found[0])
+            return
+        time.sleep(0.1)
+
+
 def app_window(app: str) -> int | None:
     """The app's own window if it is already open (never a browser tab that only
     mentions it), so "open Calculator" can reuse it instead of starting another."""
     want = app.lower().strip().removesuffix(".exe")
-    return _find_hwnd(want, _APPS.get(want, want), min_rank=2) if want else None
+    return _find_hwnd(want, _program(want), min_rank=2) if want else None
 
 
 _BROWSERS = {"msedge", "chrome", "firefox", "brave", "opera", "vivaldi"}
@@ -504,14 +634,11 @@ def _windows(exes: set[str]) -> list[int]:
             _user32.IsWindowVisible(hwnd)
             and not _user32.IsIconic(hwnd)
             and _user32.GetWindowTextLengthW(hwnd)
+            and not _cloaked(hwnd)
         ):
             pid = w.DWORD()
             _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            try:
-                exe = psutil.Process(pid.value).name().lower().removesuffix(".exe")
-            except psutil.Error:
-                return True
-            if exe in exes and not _automated(pid.value):
+            if _program_of(hwnd) in exes and not _automated(pid.value):
                 out.append(hwnd)
         return True
 
@@ -523,14 +650,14 @@ def _find_hwnd(want: str, alias: str, min_rank: int = 1) -> int | None:
     cached = _HWNDS.get(want) if min_rank == 1 else None
     if cached and _user32.IsWindow(cached) and _user32.IsWindowVisible(cached):
         return cached
-    fg = _user32.GetForegroundWindow()
+    fg, names = _user32.GetForegroundWindow(), _called(want)
     exes: dict[int, str] = {}
     best: list[tuple[int, int]] = []  # (rank, hwnd)
 
     @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
     def each(hwnd: int, _lp: int) -> bool:
         n = _user32.GetWindowTextLengthW(hwnd)
-        if not n or not _user32.IsWindowVisible(hwnd):
+        if not n or not _user32.IsWindowVisible(hwnd) or _cloaked(hwnd):
             return True
         buf = ctypes.create_unicode_buffer(n + 1)
         _user32.GetWindowTextW(hwnd, buf, n + 1)
@@ -555,15 +682,16 @@ def _find_hwnd(want: str, alias: str, min_rank: int = 1) -> int | None:
         # 2: the process only, 1: only the title mentions it.
         title = buf.value.lower()
         exe_hit = exe == alias or bool(alias and alias in exe)
+        mentioned = any(name in title for name in names)
         rank = (
             4
-            if exe_hit and want in title
+            if exe_hit and mentioned
             else 3
-            if title == want
+            if title in names
             else 2
             if exe_hit
             else 1
-            if want in title
+            if mentioned
             else 0
         )
         if rank >= min_rank and (
@@ -756,6 +884,15 @@ def _texts(win: Any, limit: int = 15) -> list[str]:
     if win.ClassName == "Chrome_WidgetWin_1":
         return []
     return _SAID.get(win.NativeWindowHandle, [])[:limit]
+
+
+def _look(win: Any, fresh: bool = False) -> tuple[list[str], list[str]]:
+    """What the window shows now, to tell whether a click did something: its controls,
+    and its texts (in Calculator only the display changes).
+    ponytail: a clock ticking in the window counts as a change."""
+    browser = win.ClassName == "Chrome_WidgetWin_1"  # its texts aren't kept, see _texts
+    names = [e.name for e in _snapshot(win, fresh=fresh or not browser)]
+    return names, list(_texts(win, limit=40))
 
 
 def _elements(win: Any, limit: int = 120) -> list[_El]:
@@ -1090,7 +1227,7 @@ def execute(action: str, args: dict[str, Any]) -> str:
                 return f"“{args['name']}” is no longer there."
             # Pilot mode (GLIDE) reads the screen again itself: no checking here,
             # which took ~0.8 s a click.
-            before = [] if GLIDE else [e.name for e in _snapshot(win)]
+            before = ([], []) if GLIDE else _look(win)
             dialogs = _dialogs(win)
             focus(win.NativeWindowHandle)
             click_at(
@@ -1106,7 +1243,7 @@ def execute(action: str, args: dict[str, Any]) -> str:
             changed, new = False, set()
             for pause in () if GLIDE else (0.1, 0.15, 0.25, 0.4, 0.6, 1.0):
                 time.sleep(pause)
-                changed = [e.name for e in _snapshot(win, fresh=True)] != before
+                changed = _look(win, fresh=True) != before
                 new = _dialogs(win) - dialogs
                 if changed or new:
                     break

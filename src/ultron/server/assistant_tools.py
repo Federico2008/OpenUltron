@@ -37,6 +37,7 @@ import psutil
 
 from ultron import lang, net
 from ultron.core.utils import open_path
+from ultron.server.pc_control import in_front
 from ultron.server.ultron_safety import _lock, db, looks_secret
 
 logger = logging.getLogger(__name__)
@@ -142,7 +143,7 @@ TOOLS = [
     ),
     _fn(
         "media_control",
-        "Control music/video and volume: play_pause, next, previous, stop, mute, volume_up, "
+        "Control music/video and volume: play_pause, next, previous, stop, mute, unmute, volume_up, "
         "volume_down, or set_volume with level 0-100. play_pause also pauses or resumes a "
         "video with sound in the user's browser (YouTube, a Facebook reel); a muted one "
         "needs its Unmute clicked first.",
@@ -729,6 +730,16 @@ def _set_volume(level: int) -> None:
         _tap(_VK["volume_up"], round(level / 2))
 
 
+def _set_mute(on: bool) -> None:
+    from ultron import win
+
+    try:
+        win.set_mute(on)
+    except Exception as exc:  # no Core Audio here: the key switches it
+        logger.info("Mute by key: %s", type(exc).__name__)
+        _tap(_VK["mute"])
+
+
 def _brief(city: str) -> dict[str, Any]:
     """Weather, mail, calendar and news, all asked at the same time."""
     from concurrent.futures import ThreadPoolExecutor
@@ -864,8 +875,11 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         if action in ("volume_up", "volume_down"):
             _tap(_VK[action], 5)
             return f"Volume {'up' if action.endswith('up') else 'down'} 10%."
-        if action in _VK:
+        if action in ("mute", "unmute"):
+            _set_mute(action == "mute")
+        elif action in _VK:
             _tap(_VK[action])
+        if action in ("unmute", *_VK):
             return f"Done: {action.replace('_', ' ')}."
         return f"Unknown media action {action}."
 
@@ -942,7 +956,9 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 "action": "open_file",
                 "args": {"path": str(p)},
             }
-        open_path(str(p))  # a non-executable file the user searched for
+        in_front(
+            open_path, str(p), name=p.stem
+        )  # a non-executable file the user searched for
         return f"Opened {p.name}."
 
     if name == "read_clipboard":
@@ -1037,7 +1053,9 @@ def execute(action: str, args: dict[str, Any]) -> str:
             return str(e)
         return "Deleted the calendar event."
     if action == "open_file":
-        open_path(args["path"])  # approved by the user
+        in_front(
+            open_path, args["path"], name=Path(args["path"]).stem
+        )  # approved by the user
         return f"Opened {Path(args['path']).name}."
     if action == "move_file":
         src = Path(args["path"])

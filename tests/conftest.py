@@ -48,3 +48,22 @@ def _no_known_apps(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pc_control, "_APPS", {"at": -1e9, "found": {}})
     # As if just looked at and empty: this PC's own apps must not decide a test.
     monkeypatch.setattr(pc_control, "_STORE", {"at": float("inf"), "found": {}})
+
+
+@pytest.fixture(autouse=True)
+def _in_front(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN202
+    """Opening something looks for its window for seconds: never at the real ones."""
+    from ultron.server import pc_control
+
+    real = pc_control.in_front
+    monkeypatch.setattr(
+        pc_control, "in_front", lambda opener, target, **_: opener(target)
+    )
+    return real
+
+
+@pytest.fixture
+def real_in_front(_in_front, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    from ultron.server import pc_control
+
+    monkeypatch.setattr(pc_control, "in_front", _in_front)

@@ -77,6 +77,21 @@ def _open_app(m: re.Match[str]) -> tuple[str, dict[str, Any]]:
     return ("open_app", {"name": ITALIAN.get(key, key)})
 
 
+def _mute(m: re.Match[str]) -> tuple[str, dict[str, Any]]:
+    """ "Metti il muto", "togli l'audio": off. "Togli il muto", "attiva l'audio": on."""
+    takes_away = re.match(r"togli|disattiva|spegni", m[0], re.I)
+    names_mute = re.search(r"muto|silenzioso", m[0], re.I)
+    names_sound = re.search(r"(?:ri)?attiva\s+|ripristina", m[0], re.I)
+    on = takes_away if names_mute else names_sound and not takes_away
+    return ("media_control", {"action": "unmute" if on else "mute"})
+
+
+def _level(m: re.Match[str]) -> tuple[str, dict[str, Any]]:
+    words = {"zero": 0, "massimo": 100}  # and "a metà"
+    level = int(m["n"]) if m["n"] else words.get(m[0].lower().split()[-1], 50)
+    return ("media_control", {"action": "set_volume", "level": level})
+
+
 @functools.lru_cache(maxsize=4)
 def patterns(b: ModuleType) -> list[Rule]:
     """The Italian rules, in priority order; actions look helpers up on ``b`` at call time.
@@ -163,8 +178,9 @@ def patterns(b: ModuleType) -> list[Rule]:
             lambda m: lang.date_text(datetime.now()),
         ),
         rule(
-            rf"(?:(?:imposta|metti|porta|regola)\s+)?(?:il\s+)?volume\s+(?:(?:a|al|su|allo)\s*)?{_N}",
-            lambda m: ("media_control", {"action": "set_volume", "level": int(m["n"])}),
+            r"(?:(?:imposta|metti|porta|regola|alza|abbassa)\s+)?(?:il\s+)?volume\s+"
+            rf"(?:(?:(?:a|al|su|allo|fino\s+al?)\s*)?{_N}|a\s+zero|a\s+met[aà]|al\s+massimo)",
+            _level,
         ),
         rule(
             rf"(?:alza|aumenta|incrementa|innalza){_POCO}\s+(?:il\s+)?volume{_POCO}"
@@ -182,7 +198,7 @@ def patterns(b: ModuleType) -> list[Rule]:
             r"muto|muta|silenzia(?:\s+(?:il\s+)?(?:pc|computer|audio|suono))?"
             rf"|(?:attiva|disattiva|metti|togli|togliere|riattiva)\s+(?:il\s+)?(?:muto|silenzioso)"
             rf"|(?:togli|spegni|disattiva|attiva|riattiva|ripristina)\s+{mute_obj}",
-            lambda m: ("media_control", {"action": "mute"}),
+            _mute,
         ),
         rule(  # The media key also pauses a web video with sound.
             r"(?:(?:pausa|metti\s+(?:in\s+)?pausa|riprendi|riproduci|play|pause)"
@@ -289,5 +305,9 @@ def patterns(b: ModuleType) -> list[Rule]:
             + _ART
             + r"(?P<n>[a-z0-9][a-z0-9 àèéìòù]{1,30})",
             _open_app,
+        ),
+        rule(  # asks for a yes first, like the model does
+            r"(?:chiudi|termina)\s+" + _ART + r"(?P<n>[a-z0-9][a-z0-9 àèéìòù]{1,30})",
+            lambda m: ("close_app", _open_app(m)[1]),
         ),
     ]

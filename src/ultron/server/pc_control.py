@@ -16,10 +16,11 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 from urllib.parse import quote_plus, urlparse
 
 import psutil
@@ -33,6 +34,38 @@ _MAC = sys.platform == "darwin"
 # site -> when open_website last opened it. ponytail: time only; a tab closed
 # within 3 minutes is "still open" until then.
 _OPENED: dict[str, float] = {}
+
+
+def in_front(
+    opener: Callable[[str], Any], target: str, tab: bool = False, name: str = ""
+) -> None:
+    """Open something and, without waiting, bring its window in front: Windows leaves
+    what a program in the background opens behind the window in use. It may open in a
+    window that is there already: a browser's (*tab*), or one with *name* in the title."""
+    try:
+        from ultron.server.desktop_control import bring_new, shown
+    except Exception:  # not on Windows
+        opener(target)
+        return
+    before = shown()
+    opener(target)
+    threading.Thread(
+        target=bring_new, args=(before,), kwargs={"tab": tab, "name": name}, daemon=True
+    ).start()
+
+
+def named_by_user(host: str, said: str) -> bool:
+    """Did the user name this site? Only then it opens without a yes. What counts is
+    the name its owner registered: "wikipedia" for it.wikipedia.org, but "evil" for
+    wikipedia.evil.com."""
+    base, said = host.lower().removeprefix("www."), said.lower()
+    parts = base.split(".")
+    shared = {"co", "com", "org", "net", "gov", "gob", "ac", "edu"}  # as in .co.uk
+    at = -3 if len(parts) > 2 and parts[-2] in shared else -2
+    name = parts[at] if len(parts) > 1 else base
+    if len(name) < 4:
+        return bool(re.search(rf"\b{re.escape(name)}\b", said)) if name else False
+    return base in said or name in said.replace(" ", "")
 
 
 def _running(app: str) -> int | None:
@@ -355,6 +388,18 @@ def _find_shortcuts() -> dict[str, Path]:
     return found
 
 
+def _program_of_window(app: str) -> str:
+    """The program behind the open window called *app*, or ""."""
+    hwnd = _running(app)
+    if not hwnd:
+        return ""
+    from ultron.server.desktop_control import _program_of
+
+    program = _program_of(hwnd)
+    # Older Store apps share one program that draws their windows: it isn't theirs.
+    return "" if program == "applicationframehost" else program
+
+
 def _match_processes(name: str) -> list[psutil.Process]:
     """Running user apps whose exe or friendly name matches *name*."""
     from ultron.server.app_tracker import _NAMES
@@ -363,6 +408,9 @@ def _match_processes(name: str) -> list[psutil.Process]:
     want = ITALIAN.get(want, want)
     exe_targets = {k for k, v in _NAMES.items() if want in v.lower() or want == k}
     exe_targets.add(_ALIASES.get(want, want))
+    # An app whose program has another name: "Foto" is Photos.exe. Its window tells.
+    if program := _program_of_window(want):
+        exe_targets.add(program)
     procs = []
     for p in psutil.process_iter(["name", "username"]):
         exe = (p.info["name"] or "").lower().removesuffix(".exe")
@@ -454,10 +502,10 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             focus(hwnd)
             return f"{target} was already open; I brought it to the front."
         if key in _ALIASES and not _MAC:  # the list holds Windows targets
-            open_path(_ALIASES[key])  # a fixed allow-list target
+            in_front(open_path, _ALIASES[key])  # a fixed allow-list target
             return f"Opened {target}."
         if hit := _shortcut(key) or _store_app(key):
-            open_path(str(hit))  # noqa: S606 -- a Start Menu shortcut / installed app
+            in_front(open_path, str(hit))  # noqa: S606 -- a Start Menu shortcut / installed app
             return f"Opened {hit.stem}."
         return f"I couldn't find an app called {target} on this PC."
 
@@ -467,7 +515,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             return "Nothing to open."
         looks_url = "." in raw.split()[0] and " " not in raw
         if not looks_url:
-            webbrowser.open(f"https://www.google.com/search?q={quote_plus(raw)}")
+            url = f"https://www.google.com/search?q={quote_plus(raw)}"
+            in_front(webbrowser.open, url, tab=True)
             return f"Searching Google for {raw}."
         url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
         host = (urlparse(url).hostname or "").lower()
@@ -485,8 +534,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 f"{host} is already open in the user's browser. Use desktop_elements and "
                 "desktop_click with app 'Edge' to read or click on it."
             )
-        if base.split(".")[0] in said.lower() or base in said.lower():
-            webbrowser.open(url)
+        if named_by_user(host, said):
+            in_front(webbrowser.open, url, tab=True)
             _OPENED[base] = time.monotonic()
             return f"Opened {host}."
         # Not named by the user: could be injected (data exfiltration via URL).
@@ -573,7 +622,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 def execute(action: str, args: dict[str, Any]) -> str:
     """Run a user-approved action prepared by run()."""
     if action == "open_url":
-        webbrowser.open(args["url"])
+        in_front(webbrowser.open, args["url"], tab=True)
         return f"Opened {urlparse(args['url']).hostname}."
 
     if action == "close_app":

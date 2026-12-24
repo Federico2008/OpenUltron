@@ -23,6 +23,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from ultron.core.paths import get_config_dir
+from ultron.server.pc_control import named_by_user
 from ultron.server.ultron_safety import RISKY_IT, SECRET_FIELD
 
 PROFILE_DIR = get_config_dir() / "ultron-edge-profile"
@@ -340,11 +341,6 @@ def _either(els: dict[str, Any], *names: str) -> Any:
     )
 
 
-def _named_by_user(host: str, said: str) -> bool:
-    base = host.lower().removeprefix("www.")
-    return bool(base) and (base in said.lower() or base.split(".")[0] in said.lower())
-
-
 # Where text can go: a search box's frame often has the same label as the box.
 _WRITABLE = (
     "textarea, select, [contenteditable], input:not([type=hidden], [type=submit], "
@@ -383,7 +379,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         host = urlparse(url).hostname or ""
         if urlparse(url).scheme not in ("http", "https") or not host:
             return "That isn't a web address I can open."
-        if not _named_by_user(host, said):
+        if not named_by_user(host, said):
             return {
                 "confirm": f"I'd like to open {host} in the Ultron browser. Say yes to open it, or cancel.",
                 "action": "browser_goto",

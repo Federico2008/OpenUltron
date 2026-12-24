@@ -117,7 +117,8 @@ def test_click_reports_whether_the_page_changed(monkeypatch):
             [d._El("Mute", "Button", 5, 5, False)],
         ]
     )
-    monkeypatch.setattr(d, "_window", lambda app: NS(NativeWindowHandle=1, Name="Edge"))
+    edge = NS(NativeWindowHandle=1, Name="Edge", ClassName="Chrome_WidgetWin_1")
+    monkeypatch.setattr(d, "_window", lambda app: edge)
     monkeypatch.setattr(d, "_snapshot", lambda w, fresh=False: next(pages))
     monkeypatch.setattr(d, "focus", lambda h: True)
     monkeypatch.setattr(d, "click_at", lambda *a, **k: None)
@@ -320,7 +321,8 @@ def test_a_round_where_one_click_worked_is_not_doubted(monkeypatch):
 
 def test_a_click_that_opens_a_dialog_says_so(monkeypatch):
     opened = iter([set(), {"Open"}])
-    monkeypatch.setattr(d, "_window", lambda app: NS(NativeWindowHandle=1, Name="Edge"))
+    edge = NS(NativeWindowHandle=1, Name="Edge", ClassName="Chrome_WidgetWin_1")
+    monkeypatch.setattr(d, "_window", lambda app: edge)
     monkeypatch.setattr(
         d, "_snapshot", lambda w, fresh=False: [d._El("Reel", "Button", 5, 5, False)]
     )
@@ -431,7 +433,8 @@ def test_a_text_box_named_post_is_typed_into_but_a_post_button_waits_for_yes(
         d._El("Post body text field", "Edit", 5, 5, False),
         d._El("Post", "Button", 9, 9, False),
     ]
-    monkeypatch.setattr(d, "_window", lambda app: NS(NativeWindowHandle=1, Name="Edge"))
+    edge = NS(NativeWindowHandle=1, Name="Edge", ClassName="Chrome_WidgetWin_1")
+    monkeypatch.setattr(d, "_window", lambda app: edge)
     monkeypatch.setattr(d, "_snapshot", lambda w, fresh=False: els)
     monkeypatch.setattr(d, "aim", lambda el: None)
     monkeypatch.setattr(d, "execute", lambda action, payload: f"did {payload['name']}")

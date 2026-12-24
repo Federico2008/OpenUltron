@@ -13,7 +13,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 from ultron import lang  # noqa: E402
-from ultron.server import instant_it, quick_it, ultron_brain  # noqa: E402
+from ultron.server import instant_it, pc_control, quick_it, ultron_brain  # noqa: E402
 
 SERVER = pathlib.Path(ultron_brain.__file__).parent
 
@@ -34,6 +34,7 @@ def stubs(monkeypatch):
         return f"tool:{name}"
 
     monkeypatch.setattr(ultron_brain, "_run_tool", run_tool)
+    monkeypatch.setattr(pc_control, "_match_processes", lambda name: ["one"])
     for name in ("_pilot", "_vision"):
         monkeypatch.setattr(ultron_brain, name, lambda on, n=name: f"helper:{n}({on})")
     for name in ("_forget_voice", "_voice_setup", "_restart"):
@@ -89,7 +90,23 @@ TABLE = [
     ("muto", ("media_control", {"action": "mute"})),
     ("togli l'audio", ("media_control", {"action": "mute"})),
     ("togli l’audio", ("media_control", {"action": "mute"})),
-    ("riattiva l'audio", ("media_control", {"action": "mute"})),
+    ("riattiva l'audio", ("media_control", {"action": "unmute"})),
+    ("togli il muto", ("media_control", {"action": "unmute"})),
+    ("attiva l'audio", ("media_control", {"action": "unmute"})),
+    ("metti il muto", ("media_control", {"action": "mute"})),
+    ("volume a zero", ("media_control", {"action": "set_volume", "level": 0})),
+    (
+        "metti il volume a metà",
+        ("media_control", {"action": "set_volume", "level": 50}),
+    ),
+    (
+        "alza il volume al massimo",
+        ("media_control", {"action": "set_volume", "level": 100}),
+    ),
+    (
+        "abbassa il volume al 20",
+        ("media_control", {"action": "set_volume", "level": 20}),
+    ),
     # media
     ("pausa", ("media_control", {"action": "play_pause"})),
     ("metti in pausa", ("media_control", {"action": "play_pause"})),
@@ -123,6 +140,7 @@ TABLE = [
     ("apri Chrome", ("open_app", {"name": "chrome"})),
     ("apri la calcolatrice", ("open_app", {"name": "calculator"})),
     ("apri il blocco note", ("open_app", {"name": "notepad"})),
+    ("chiudi la calcolatrice", ("close_app", {"name": "calculator"})),
     (
         "cosa c'è sullo schermo",
         ("read_screen", {"question": "Che cosa c'è su questo schermo?"}),
@@ -390,10 +408,13 @@ TOOL_RESULT_SAMPLES = {
     "It's 12:05 AM.": "È mezzanotte e 5.",
     "Today is Monday, 21 December 2026.": "Oggi è lunedì 21 dicembre 2026.",
     "Today is Sunday, 05 July 2026.": "Oggi è domenica 5 luglio 2026.",
-    "Volume set to about 40%.": "Volume impostato a circa il 40%.",
+    "Volume set to about 40%.": "Volume impostato al 40%.",
+    "Volume set to about 0%.": "Volume impostato allo 0%.",
+    "Volume set to about 80%.": "Volume impostato all'80%.",
     "Volume up 10%.": "Volume alzato del 10%.",
     "Volume down 10%.": "Volume abbassato del 10%.",
-    "Done: mute.": "Fatto: muto.",
+    "Done: mute.": "Fatto: audio disattivato.",
+    "Done: unmute.": "Fatto: audio riattivato.",
     "Done: play pause.": "Fatto: riproduzione o pausa.",
     "Done: next.": "Fatto: brano successivo.",
     "Done: previous.": "Fatto: brano precedente.",
@@ -405,7 +426,7 @@ TOOL_RESULT_SAMPLES = {
     "I can't see a window for Edge. Is it open?": "Non vedo nessuna finestra per Edge. È aperta?",
     "Opened calc.": "Ho aperto la calcolatrice.",
     "Opened Spotify.": "Ho aperto Spotify.",
-    "chrome was already open; I brought it to the front.": "chrome era già aperto: l'ho portato in primo piano.",
+    "chrome was already open; I brought it to the front.": "Avevi già aperto chrome: ora in primo piano.",
     "I couldn't find an app called foo on this PC.": "Non trovo nessuna app chiamata foo su questo PC.",
     "I couldn't make out the screen.": "Non sono riuscito a leggere lo schermo.",
     "Switching to my humanoid form.": "Passo alla mia forma umanoide.",
@@ -418,7 +439,7 @@ TOOL_RESULT_SAMPLES = {
     "Done. I'll answer any voice again.": "Fatto. Risponderò di nuovo a qualsiasi voce.",
     "I haven't learned your voice yet, so there's nothing to forget.": "Non ho ancora imparato la tua voce, quindi non c'è nulla da dimenticare.",
     "Opening the voice setup. Read each sentence on screen when you're ready.": "Apro la configurazione della voce. Leggi ogni frase sullo schermo quando sei pronto.",
-    "Restarting now. I'll be back in about thirty seconds.": "Mi riavvio ora. Torno tra circa trenta secondi.",
+    "Restarting now. I'll be back in a few seconds.": "Mi riavvio ora. Torno tra pochi secondi.",
 }  # fmt: skip
 
 

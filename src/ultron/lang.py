@@ -234,7 +234,7 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     ),
     (
         re.compile(r"Volume set to about (?P<n>\d+)%\."),
-        lambda m: f"Volume impostato a circa il {m['n']}%.",
+        lambda m: f"Volume impostato {_to(m['n'])}%.",
     ),
     (
         re.compile(r"Volume (?P<d>up|down) 10%\."),
@@ -250,7 +250,7 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     ),
     (
         re.compile(r"Brightness set to (?P<n>\d+)%\."),
-        lambda m: f"Luminosità impostata al {m['n']}%.",
+        lambda m: f"Luminosità impostata {_to(m['n'])}%.",
     ),
     (
         re.compile(r"I can't see a window for (?P<a>.+)\. Is it open\?"),
@@ -258,7 +258,7 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     ),
     (
         re.compile(r"(?P<a>.+) was already open; I brought it to the front\."),
-        lambda m: f"{_app_it(m['a'])} era già aperto: l'ho portato in primo piano.",
+        lambda m: f"Avevi già aperto {_app_it(m['a'])}: ora in primo piano.",
     ),
     (
         re.compile(r"(?P<h>\S+) was already open; I switched to its tab\."),
@@ -274,7 +274,7 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         lambda m: f"Ho aperto {_app_it(m['a'])}.",
     ),
     # -- results of actions the user approved (pc, desktop, browser, files) --
-    (re.compile(r"Closed (?P<a>.+)\."), lambda m: f"Ho chiuso {m['a']}."),
+    (re.compile(r"Closed (?P<a>.+)\."), lambda m: f"Ho chiuso {_app_it(m['a'])}."),
     (
         re.compile(
             r"Asked (?P<a>.+) to close; (?P<n>\d+) process\(es\) are still running\."
@@ -399,7 +399,8 @@ _EN_MONTHS = dict(
     )
 )
 _MEDIA_IT = {
-    "mute": "muto",
+    "mute": "audio disattivato",
+    "unmute": "audio riattivato",
     "play pause": "riproduzione o pausa",
     "next": "brano successivo",
     "previous": "brano precedente",
@@ -418,6 +419,13 @@ _APP_IT = {
     "control panel": "il pannello di controllo",
     "paint": "Paint",
 }
+
+
+def _to(n: str) -> str:
+    """ "al 40", "all'80", "allo 0": how a percentage is read aloud."""
+    if n.startswith("8") or n == "11":
+        return f"all'{n}"
+    return f"{'allo' if n == '0' else 'al'} {n}"
 
 
 def _app_it(name: str) -> str:
@@ -451,7 +459,13 @@ _FIXED_IT = {
     "Done. I'll answer any voice again.": "Fatto. Risponderò di nuovo a qualsiasi voce.",
     "I haven't learned your voice yet, so there's nothing to forget.": "Non ho ancora imparato la tua voce, quindi non c'è nulla da dimenticare.",
     "Opening the voice setup. Read each sentence on screen when you're ready.": "Apro la configurazione della voce. Leggi ogni frase sullo schermo quando sei pronto.",
-    "Restarting now. I'll be back in about thirty seconds.": "Mi riavvio ora. Torno tra circa trenta secondi.",
+    "Gmail is not linked. Add GMAIL_ADDRESS and GMAIL_APP_PASSWORD to cloud-keys.env, "
+    "then restart me.": "Gmail non è collegato. Aggiungi GMAIL_ADDRESS e "
+    "GMAIL_APP_PASSWORD al file cloud-keys.env, poi riavviami.",
+    "Gmail refused the password. It wants an app password, made in your Google "
+    "account, not your usual one.": "Gmail ha rifiutato la password. Ne serve una "
+    '"password per le app", creata nel tuo account Google, non quella solita.',
+    "Restarting now. I'll be back in a few seconds.": "Mi riavvio ora. Torno tra pochi secondi.",
 }
 
 
