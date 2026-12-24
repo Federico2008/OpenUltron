@@ -26,9 +26,11 @@ def log_file(tmp_path, monkeypatch):
 
 
 def test_import_error_shows_fatal_window(monkeypatch, log_file):
-    shown = []
+    shown, launched = [], []
     monkeypatch.setattr(startup_check, "_fatal_window", shown.append)
     monkeypatch.setitem(sys.modules, "ultron.startup_checks", None)
+    # On Windows with Ultron closed, main() would start the real app.
+    monkeypatch.setattr(startup_check, "launch_ultron", launched.append)
     assert startup_check.main([]) == 1
     assert shown and "ImportError" in shown[0]
     for h in logging.getLogger().handlers:

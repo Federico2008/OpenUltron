@@ -136,7 +136,7 @@ def test_brain_down_italian_is_filled_locally(monkeypatch):
     def boom(*a, **k):
         raise httpx.ConnectError("down")
 
-    monkeypatch.setattr(httpx, "stream", boom)
+    monkeypatch.setattr(ultron_desktop._http, "stream", boom)  # an open Ultron answers
     b = ultron_desktop.Brain(Mouth())
     b.ask("ciao")
     assert said == ["Scusa Federico, non riesco a raggiungere il mio cervello."]
