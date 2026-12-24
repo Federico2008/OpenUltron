@@ -345,6 +345,20 @@ def _named_by_user(host: str, said: str) -> bool:
     return bool(base) and (base in said.lower() or base.split(".")[0] in said.lower())
 
 
+# Where text can go: a search box's frame often has the same label as the box.
+_WRITABLE = (
+    "textarea, select, [contenteditable], input:not([type=hidden], [type=submit], "
+    "[type=button], [type=reset], [type=image], [type=checkbox], [type=radio])"
+)
+
+
+def _on_screen(found: Any) -> Any:
+    """The first of these that can be seen, or None: pages keep hidden copies too, and
+    Playwright would wait 30 s for one of them to appear."""
+    shown = found.filter(visible=True)
+    return shown.first if shown.count() else None
+
+
 def _locate(page: Any, text: str) -> Any:
     pat = re.compile(re.escape(text), re.I)
     for loc in (
@@ -354,8 +368,8 @@ def _locate(page: Any, text: str) -> Any:
         page.get_by_role("tab", name=pat),
         page.get_by_text(pat),
     ):
-        if loc.count():
-            return loc.first
+        if shown := _on_screen(loc):
+            return shown
     return None
 
 
@@ -433,14 +447,13 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 page.get_by_role("searchbox", name=pat),
                 page.get_by_role("combobox", name=pat),
             ):
-                if cand.count():
-                    loc = cand.first
+                if loc := _on_screen(cand.and_(page.locator(_WRITABLE))):
                     break
             if loc is None:
                 return f"I couldn't find a field called {field} on this page."
             if (loc.get_attribute("type") or "").lower() == "password":
                 return "I don't type passwords, PINs or codes. Please type that one yourself in the Ultron browser."
-            loc.fill(text)
+            loc.fill(text, timeout=8000)
             if args.get("press_enter"):
                 loc.press("Enter")
             return f"Typed into {field}."
