@@ -46,3 +46,5 @@ def _no_known_apps(monkeypatch: pytest.MonkeyPatch) -> None:
     from ultron.server import pc_control
 
     monkeypatch.setattr(pc_control, "_APPS", {"at": -1e9, "found": {}})
+    # As if just looked at and empty: this PC's own apps must not decide a test.
+    monkeypatch.setattr(pc_control, "_STORE", {"at": float("inf"), "found": {}})

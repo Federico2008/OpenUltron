@@ -11,6 +11,7 @@ browser to leak data to an attacker's URL.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -18,12 +19,14 @@ import sys
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import quote_plus, urlparse
 
 import psutil
 
 from ultron.core.utils import open_path
+
+logger = logging.getLogger(__name__)
 
 _MAC = sys.platform == "darwin"
 
@@ -249,6 +252,7 @@ SITES = {  # name -> address
     "whatsapp web": "web.whatsapp.com",
 }
 _APPS: dict[str, Any] = {"at": -1e9, "found": {}}  # the last look at the Start Menu
+_STORE: dict[str, Any] = {"at": -1e9, "found": {}}  # and at the Store's apps
 
 
 def _start_menu_shortcuts(newer_than: float = 300) -> dict[str, Path]:
@@ -256,6 +260,43 @@ def _start_menu_shortcuts(newer_than: float = 300) -> dict[str, Path]:
     if time.monotonic() - _APPS["at"] > newer_than:
         _APPS.update(at=time.monotonic(), found=_find_shortcuts())
     return _APPS["found"]
+
+
+class _StoreApp(NamedTuple):
+    """An app from the Microsoft Store: it has a name and an address, not a file."""
+
+    stem: str
+    target: str
+
+    def __str__(self) -> str:
+        return self.target
+
+
+def _store_apps(newer_than: float = 1e8) -> dict[str, _StoreApp]:
+    """The Store's apps by name. The look is slow, so it is kept until a name is
+    missing."""
+    if _MAC:
+        return {}
+    if time.monotonic() - _STORE["at"] > newer_than:
+        from ultron import win
+
+        try:
+            found = {n.lower(): _StoreApp(n, t) for n, t in win.store_apps().items()}
+        except Exception as exc:  # Windows won't tell: the Start Menu is enough
+            logger.info("Store apps not readable: %s", type(exc).__name__)
+            found = {}
+        _STORE.update(at=time.monotonic(), found=found)
+    return _STORE["found"]
+
+
+def _store_app(key: str) -> _StoreApp | None:
+    """The Store app of that name, or whose name contains it (the shortest)."""
+    for age in (1e8, 30):
+        apps = _store_apps(age)
+        named = [n for n in apps if re.search(rf"\b{re.escape(key)}\b", n)]
+        if named:
+            return apps.get(key) or apps[min(named, key=len)]
+    return None
 
 
 def _shortcut(key: str) -> Path | None:
@@ -285,7 +326,7 @@ def _shortcut(key: str) -> Path | None:
 def known_app(key: str) -> bool:
     """Is it surely an app of this PC? "open photoshop" names Adobe Photoshop 2026; a
     word that several apps share, or a site, is no sure answer."""
-    apps = _start_menu_shortcuts()
+    apps = {**_store_apps(), **_start_menu_shortcuts()}
     if key in _ALIASES or key in apps:
         return True
     named = [n for n in apps if re.search(rf"\b{re.escape(key)}\b", n)]
@@ -415,7 +456,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         if key in _ALIASES and not _MAC:  # the list holds Windows targets
             open_path(_ALIASES[key])  # a fixed allow-list target
             return f"Opened {target}."
-        if hit := _shortcut(key):
+        if hit := _shortcut(key) or _store_app(key):
             open_path(str(hit))  # noqa: S606 -- a Start Menu shortcut / installed app
             return f"Opened {hit.stem}."
         return f"I couldn't find an app called {target} on this PC."

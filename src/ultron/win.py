@@ -115,14 +115,33 @@ def _audio() -> tuple[type, type]:
     return Devices, Volume
 
 
-def _volume():  # noqa: ANN202
-    """The master volume of what plays now. Raises when Windows has none."""
+def _com() -> None:
+    """Let this thread use Windows' COM objects."""
     import comtypes
 
     try:
         comtypes.CoInitialize()
     except OSError:
         pass  # this thread already uses COM in another way: that is fine
+
+
+def store_apps() -> dict[str, str]:
+    """Apps from the Microsoft Store: name -> what opens it. They have no shortcut in
+    the Start Menu's folders. Windows takes ~0.7 s to tell."""
+    from comtypes.client import CreateObject
+
+    _com()
+    shell = CreateObject("Shell.Application", dynamic=True)
+    found = [(a.Name, a.Path) for a in shell.NameSpace("shell:AppsFolder").Items()]
+    # A "!" is in the names of packaged apps only; the others have their shortcut.
+    return {name: f"shell:AppsFolder\\{path}" for name, path in found if "!" in path}
+
+
+def _volume():  # noqa: ANN202
+    """The master volume of what plays now. Raises when Windows has none."""
+    import comtypes
+
+    _com()
     devices, volume = _audio()
     speaker = comtypes.CoCreateInstance(
         comtypes.GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"),
