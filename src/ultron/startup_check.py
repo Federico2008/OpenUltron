@@ -12,12 +12,12 @@ import hashlib
 import importlib
 import logging
 import os
-import socket
 import subprocess
 import sys
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,7 +26,7 @@ LOG = Path.home() / ".openjarvis" / "startup.log"
 SERVER_PORTS = range(8000, 8010)
 HUD_PORTS = range(5173, 5183)
 SERVER_TIMEOUT = 90  # seconds
-HUD_TIMEOUT = 60  # seconds: Vite is normally up in a few seconds
+HUD_TIMEOUT = 180  # seconds: normally a few, but after an update it is built first
 CLOSE_AFTER_MS = 2000
 
 
@@ -107,14 +107,26 @@ def find_pythonw(executable: str) -> str:
     return str(candidate) if candidate.exists() else executable
 
 
-def launch_ultron(args: list[str], popen=subprocess.Popen) -> None:
+def launch_ultron(args: list[str], popen=subprocess.Popen):  # noqa: ANN201
     cmd = [find_pythonw(sys.executable), "-m", "ultron.ultron_desktop", *args]
     logging.info("Lancio: %s", cmd)
-    popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def stop_launched(app) -> None:  # noqa: ANN001
+    """Close what launch_ultron started (a copy that was already open is not in it)."""
+    import psutil
+
+    try:
+        top = psutil.Process(app.pid)
+        for proc in [top, *top.children(recursive=True)]:
+            proc.kill()
+    except psutil.Error:  # already gone
+        pass
 
 
 def pick_service_log(home: Path) -> Path:
-    """Server and Vite output (desktop-services.log), else server.log."""
+    """What the server and the HUD's build wrote, else server.log."""
     primary = home / "desktop-services.log"
     return primary if primary.exists() else home / "server.log"
 
@@ -138,24 +150,15 @@ def read_keys_plain(path: Path) -> dict[str, str]:
     return out
 
 
-def _tcp_open(host: str, port: int, timeout: float = 0.25) -> bool:
-    """Fast prefilter so closed ports cost ms, not a 2 s HTTP timeout."""
-    try:
-        socket.create_connection((host, port), timeout).close()
-        return True
-    except OSError:
-        return False
+def server_probe(desktop, is_open=None):
+    """Closed ports are skipped: Windows takes a while to say no on each."""
+    is_open = is_open or desktop._port_open
+    return lambda: any(is_open(p) and desktop._is_ultron(p) for p in SERVER_PORTS)
 
 
-def server_probe(desktop, tcp=_tcp_open):
-    return lambda: any(
-        tcp("127.0.0.1", p) and desktop._is_ultron(p) for p in SERVER_PORTS
-    )
-
-
-def hud_probe(desktop, tcp=_tcp_open):
-    # Vite binds IPv6 localhost only: use "localhost" like ultron_desktop._port_open.
-    return lambda: any(tcp("localhost", p) and desktop._is_hud(p) for p in HUD_PORTS)
+def hud_probe(desktop, is_open=None):
+    is_open = is_open or desktop._port_open
+    return lambda: any(is_open(p) and desktop._is_hud(p) for p in HUD_PORTS)
 
 
 def finish_action(state: str, hidden: bool) -> str:
@@ -176,6 +179,22 @@ def post_repair_row(original, res):
         status = original.status if original.status != "ok" else "warn"
         return replace(res, status=status)
     return res
+
+
+def being_prepared(row) -> bool:  # noqa: ANN001
+    """Is this the row of a WhatsApp that npm is still installing?"""
+    return row is not None and row.key == "whatsapp" and row.detail == "installing"
+
+
+def follow_install(check, update, sleep=time.sleep) -> None:  # noqa: ANN001
+    """Look again every 3 s, for 10 minutes at most, until there is something to press
+    or to say."""
+    for _ in range(200):
+        sleep(3)
+        row = check()
+        if not being_prepared(row):
+            update(row)
+            return
 
 
 SUMMARY_MAX = 1000  # the server refuses longer messages
@@ -238,29 +257,39 @@ def run_sequence(
     server_timeout: float = SERVER_TIMEOUT,
     hud_timeout: float = HUD_TIMEOUT,
     first_run: bool = True,
+    app=None,
+    stop=stop_launched,
 ):
-    """Checks, launch Ultron, wait for it.
+    """Launch Ultron, then check the rest while it starts.
 
-    Always launch on a first run: ultron_desktop's mutex and --open branch show the
+    app: what main() started already, when no copy was open; stop: closes it. Without
+    it, always launch on a first run: ultron_desktop's mutex and --open branch show the
     HUD of an already running copy. On "Riprova" (retry) skip it if a server answers.
     """
-    results = sc.run_checks(ctx, on_update)
-    if any(r.key == "python" and r.status == "fail" for r in results):
-        return results
-    if first_run or not server_up():
-        launch()
-    server = sc.wait_service(
-        "server", "Server di Ultron", server_up, server_timeout, on_update, log_tail
-    )
-    results.append(server)
-    if server.status == "ok":
-        hud = sc.wait_service(
-            "hud", "Interfaccia (HUD)", hud_up, hud_timeout, on_update, lambda: ""
+    results = []
+    if app is None:  # a blocked copy would keep the new one from starting
+        results = sc.run_checks(ctx, on_update, pre=sc.BEFORE_LAUNCH)
+        if first_run or not server_up():
+            app = launch()
+    checks = sc.WHILE_STARTING if results else sc.PRE_CHECKS
+    with ThreadPoolExecutor(len(checks)) as pool:  # the provider's answer can be slow
+        rows = [pool.submit(sc.run_checks, ctx, on_update, pre=[c]) for c in checks]
+        if any(r.key == "python" and r.status == "fail" for r in rows[0].result()):
+            if app is not None:
+                stop(app)  # half of it is missing: it would only sit there
+            return results + [r for row in rows for r in row.result()]
+        server = sc.wait_service(
+            "server", "Server di Ultron", server_up, server_timeout, on_update, log_tail
         )
-    else:
-        hud = type(server)("hud", "Interfaccia (HUD)", "pending")
-        on_update(hud)
-    results.append(hud)
+        if server.status == "ok":
+            hud = sc.wait_service(
+                "hud", "Interfaccia (HUD)", hud_up, hud_timeout, on_update, lambda: ""
+            )
+        else:
+            hud = type(server)("hud", "Interfaccia (HUD)", "pending")
+            on_update(hud)
+        results += [r for row in rows for r in row.result()]
+    results += [server, hud]
     if server.status == "ok":
         # The bridge lives in the server, so WhatsApp is checked once it is up.
         results += sc.run_checks(ctx, on_update, extra=[sc.check_whatsapp], pre=())
@@ -340,7 +369,7 @@ _INITIAL_TITLES = {
     "python": "Python e dipendenze",
     "keys": "File delle chiavi",
     "provider": "Chiave del provider valida",
-    "ollama": "Ollama e modello locale",
+    "ollama": "Modello locale",
     "stale": "Copia di Ultron in esecuzione",
     "server": "Server di Ultron",
     "hud": "Interfaccia (HUD)",
@@ -352,7 +381,9 @@ _INITIAL_TITLES = {
 class ChecklistWindow:
     """Thin tkinter shell. All logic lives in the pure helpers above."""
 
-    def __init__(self, sc, desktop, forwarded_args: list[str], keys_path: Path):
+    def __init__(  # noqa: ANN204
+        self, sc, desktop, forwarded_args: list[str], keys_path: Path, app=None
+    ):
         import tkinter as tk
         from tkinter import font as tkfont
 
@@ -368,6 +399,7 @@ class ChecklistWindow:
         self.rows: dict[str, dict] = {}
         self.busy = False
         self.worker_alive = False
+        self.app = app  # the process main() started
         self.launched = False
         self.hidden = False
         self.first_run = True
@@ -492,7 +524,7 @@ class ChecklistWindow:
             return
         self.busy = True
         self.worker_alive = True
-        self.launched = False
+        self.launched = self.app is not None
         self.results.clear()
         self.started.clear()
         for key in ROW_ORDER:
@@ -504,8 +536,15 @@ class ChecklistWindow:
             settings = self.desktop.load_settings()
             env = build_env(os.environ, self.sc.read_keys(self.keys_path), settings)
             self.env = env
-            ctx = self.sc.Context(self.keys_path, env, pick=self.desktop.pick_mic)
+            ctx = self.sc.Context(
+                self.keys_path,
+                env,
+                self.sc.httpx.Client(timeout=5),  # opened once for every question
+                self.desktop.pick_mic,
+            )
+            self.ctx = ctx
             first_run, self.first_run = self.first_run, False
+            app, self.app = self.app, None
             results = run_sequence(
                 self.sc,
                 ctx,
@@ -515,6 +554,7 @@ class ChecklistWindow:
                 hud_up=hud_probe(self.desktop),
                 log_tail=lambda: self.sc.tail(pick_service_log(self.desktop.HOME_DIR)),
                 first_run=first_run,
+                app=app,
             )
             state = self.sc.overall(results)
             logging.info("Esito checklist: %s", state)
@@ -524,9 +564,10 @@ class ChecklistWindow:
             report = traceback.format_exc()
             self._post(self._crashed, report)
 
-    def _launch(self) -> None:
-        launch_ultron(self.args)
+    def _launch(self):  # noqa: ANN202
+        app = launch_ultron(self.args)
         self.launched = True
+        return app
 
     def _crashed(self, report: str) -> None:
         self.busy = False
@@ -539,10 +580,17 @@ class ChecklistWindow:
         self.busy = False
         self.worker_alive = False
         self._render_all()
-        try:
-            self.root.attributes("-topmost", False)
-        except self.tk.TclError:
-            pass
+        if state == "ok":  # else it has something to ask: Ultron's window would hide it
+            try:
+                self.root.attributes("-topmost", False)
+            except self.tk.TclError:
+                pass
+        if being_prepared(self.results.get("whatsapp")):
+            threading.Thread(
+                target=follow_install,
+                args=(lambda: self.sc.check_whatsapp(self.ctx), self.update_row),
+                daemon=True,
+            ).start()
         action = finish_action(state, self.hidden)
         if action == "show":
             self.hidden = False
@@ -590,7 +638,7 @@ class ChecklistWindow:
         self._render_all()
 
     def run(self) -> None:
-        self.root.after(100, self.start)
+        self.root.after(10, self.start)
         self.root.mainloop()
 
 
@@ -600,10 +648,14 @@ class ChecklistWindow:
 def main(argv: list[str]) -> int:
     _setup_logging(LOG)  # before any heavy import, so import failures get logged
     try:
+        # With no copy open there is nothing to look at first: Ultron starts now, and
+        # the checks run beside it.
+        win = importlib.import_module("ultron.win")
+        app = None if win.ultron_running() else launch_ultron(list(argv))
         sc = importlib.import_module("ultron.startup_checks")
         desktop = importlib.import_module("ultron.ultron_desktop")
         logging.info("Avvio checklist, argomenti: %s", argv)
-        ChecklistWindow(sc, desktop, list(argv), desktop.KEYS).run()
+        ChecklistWindow(sc, desktop, list(argv), desktop.KEYS, app).run()
         return 0
     except Exception as e:
         logging.exception("Avvio fallito")

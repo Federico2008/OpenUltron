@@ -11,10 +11,10 @@ WhatsApp. Non legge le altre chat e non scrive mai ad altre persone.
 ## 1. Prepara il collegamento (una volta sola)
 
 **Chiudi Ultron.** Poi apri PowerShell nella cartella di Ultron e aggiorna i
-componenti (ce n'è uno nuovo che disegna il codice QR):
+componenti:
 
 ```
-uv sync --extra desktop --extra voice --extra ultron-desktop --extra browser
+uv sync
 ```
 
 Ora prepara il collegamento. Serve Node.js 22 o più recente:
@@ -39,15 +39,13 @@ ULTRON_WHATSAPP=on
 ULTRON_WHATSAPP_TARGET=self
 ```
 
-Poi avvia Ultron. La prima volta scarica i pacchetti del collegamento e servono
-alcuni minuti. Intanto Ultron funziona già, ma sulla riga WhatsApp della finestra
-di avvio leggi "Preparo WhatsApp: la prima volta servono alcuni minuti". Lascia
-aperta la finestra e premi **Riprova** tra qualche minuto.
+Poi avvia Ultron. La prima volta scarica i pacchetti del collegamento: serve un minuto o
+due e intanto Ultron funziona già. La finestra di avvio resta in primo piano e il pulsante
+per collegare il telefono compare lì da solo.
 
 ## 3. Collega il telefono
 
-1. Quando la preparazione è finita, sulla riga **WhatsApp** della finestra di avvio
-   compare il pulsante **Ricollega (QR)**: premilo.
+1. Sulla riga **WhatsApp** della finestra di avvio premi **Ricollega (QR)**.
 2. Sul telefono apri **WhatsApp > Dispositivi collegati > Collega un dispositivo**.
 3. Inquadra il codice. La finestra si chiude da sola quando è collegato.
 
@@ -82,12 +80,12 @@ Le azioni delicate chiedono conferma:
 **Chiedono il SÌ**, in breve:
 
 - aprire app, siti e file, spostare file, chiudere app;
-- mouse, tastiera, scorrimento delle pagine e Pilot;
+- mouse, tastiera, scorrimento delle pagine e modalità pilota;
 - creare, cambiare o cancellare eventi, preparare email;
 - bloccare, sospendere, riavviare o spegnere il PC, pulire i file temporanei,
   cambiare i programmi all'avvio;
-- riavviare Ultron, cambiare il suo codice o il suo aspetto, accendere la modalità
-  visione o pilota, registrare o dimenticare la tua voce.
+- riavviare Ultron, cambiare il suo aspetto, accendere la modalità visione o pilota,
+  registrare o dimenticare la tua voce.
 
 **Non lo chiedono**: volume, luminosità, musica, promemoria, cose da ricordare,
 spegnere la modalità visione o pilota e tutto ciò che si limita a leggere, come

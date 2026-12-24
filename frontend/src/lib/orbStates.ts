@@ -86,7 +86,7 @@ export type OrbEvent =
   | { type: 'tool'; name: string; phase: 'start' | 'end' }
   | { type: 'error' };
 
-export const FRAME_MARK = '\x1e';
+const FRAME_MARK = '\x1e';
 
 /**
  * Split a chunk of the reply stream into answer text and status frames.
@@ -113,36 +113,4 @@ export function splitStatusFrames(chunk: string): { text: string; events: OrbEve
     }
     i = end + 1;
   }
-}
-
-// ---------------------------------------------------------------- preview tour
-// Open the HUD as /ultron?orbdemo to watch every state in turn (the reference
-// loop's order and timing), with a made-up voice for listening and speaking.
-
-export const DEMO_TOUR: ReadonlyArray<readonly [OrbState, number]> = [
-  ['idle', 2.6], ['wake', 1.6], ['listen', 2.6], ['easy', 2.4], ['normal', 2.4],
-  ['hard', 3.2], ['tool', 2.6], ['speak', 3.0], ['success', 1.8], ['error', 2.0],
-];
-const TOUR_S = DEMO_TOUR.reduce((a, [, d]) => a + d, 0);
-
-function fakeVoice(local: number, dur: number, rate: number): number {
-  const env = Math.max(0, Math.min(1, local / 0.25, (dur - local) / 0.35));
-  const syl = Math.abs(Math.sin(2 * Math.PI * rate * local)) * (0.6 + 0.4 * Math.sin(2 * Math.PI * 1.3 * local + 1));
-  return env * (0.35 + 0.65 * syl);
-}
-
-/** Where the tour is at `t` seconds: the state, how long it has run, and voice levels. */
-export function demoFrame(t: number) {
-  let local = ((t % TOUR_S) + TOUR_S) % TOUR_S;
-  let i = 0;
-  while (local >= DEMO_TOUR[i][1]) local -= DEMO_TOUR[i++][1];
-  const [state, dur] = DEMO_TOUR[i];
-  return {
-    state,
-    local,
-    amp: state === 'speak' ? fakeVoice(local, dur, 3.3) : 0,
-    listen: state === 'listen' ? fakeVoice(local, dur, 2.6) : 0,
-    sinceWake: state === 'wake' ? local : Infinity,
-    sinceDone: state === 'success' ? local : Infinity,
-  };
 }

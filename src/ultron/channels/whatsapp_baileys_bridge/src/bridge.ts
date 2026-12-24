@@ -17,17 +17,19 @@
 import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   normalizeMessageContent,
   useMultiFileAuthState,
   WASocket,
 } from "@whiskeysockets/baileys";
 import * as readline from "readline";
-import * as qrcodeTerminal from "qrcode-terminal";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { isForwarded, isSelfChat, normalizeJid, recipientAllowed } from "./filter";
 import { Reconnector } from "./reconnect";
+import { newestVersion, REFUSED, Version } from "./version";
 
 // Self-chat mode (opt-in): only the user's own chat is read, and Ultron only
 // ever writes to the user's own ids (or ULTRON_TARGET_JID).
@@ -56,6 +58,17 @@ function emit(event: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(event) + "\n");
 }
 
+// Baileys writes a log line on stdout for all it does: there only our events go.
+const quiet = {
+  level: "silent",
+  child: () => quiet,
+  trace() {},
+  debug() {},
+  info() {},
+  warn() {},
+  error() {},
+};
+
 function currentSelfIds(sock: WASocket | null): string[] {
   const u: any = sock?.user;
   return [u?.id, u?.lid].filter((x): x is string => !!x);
@@ -83,12 +96,26 @@ async function main(): Promise<void> {
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
   let sock: WASocket | null = null;
-  const reconnector = new Reconnector(startSocket);
+  let version: Version | undefined;
+  const reconnector = new Reconnector(connect);
+
+  async function connect(): Promise<void> {
+    const soon = () => ({ signal: AbortSignal.timeout(5000) });
+    version ??= await newestVersion([
+      () => fetchLatestWaWebVersion(soon()),
+      () => fetchLatestBaileysVersion(soon()),
+    ]);
+    startSocket();
+  }
 
   function startSocket(): void {
     sock = makeWASocket({
       auth: state,
+      ...(version ? { version } : {}),
       printQRInTerminal: false,
+      logger: quiet,
+      syncFullHistory: false, // years of chats that nobody here reads
+      markOnlineOnConnect: false, // "online" here would silence the phone
     });
 
     sock.ev.on("creds.update", saveCreds);
@@ -97,11 +124,15 @@ async function main(): Promise<void> {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        // Show QR in stderr for local debugging and emit structured event.
-        qrcodeTerminal.generate(qr, { small: true }, (code: string) => {
-          process.stderr.write(code + "\n");
-        });
         emit({ type: "qr", data: qr });
+        if (process.stderr.isTTY) {
+          // Started by hand in a terminal: show it there too.
+          import("qrcode-terminal").then((terminal) =>
+            terminal.generate(qr, { small: true }, (code: string) => {
+              process.stderr.write(code + "\n");
+            }),
+          );
+        }
         reconnector.reset(); // WhatsApp answered: an unused QR is no network fault
       }
 
@@ -117,6 +148,7 @@ async function main(): Promise<void> {
           emit({ type: "error", message: "Logged out from WhatsApp" });
         } else {
           // Attempt reconnect for transient failures.
+          if (statusCode === REFUSED) version = undefined; // too old: ask again
           emit({ type: "status", status: "disconnected" });
           reconnector.schedule();
         }
@@ -204,7 +236,7 @@ async function main(): Promise<void> {
     });
   }
 
-  startSocket();
+  void connect(); // the commands below are read meanwhile
 
   // -----------------------------------------------------------------------
   // Stdin command processing

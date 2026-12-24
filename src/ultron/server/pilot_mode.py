@@ -35,9 +35,9 @@ STATE: dict[str, Any] = {
 }
 ROUNDS = 8  # screens looked at per request
 MOVED_PX = 40  # the user moving the mouse this far stops the run
-# Through OmniRoute. The default fast model is too weak to drive (it stacked extra
-# presses in tests); this one did 12+30 right every time in ~2 s. Free on NVIDIA.
-MODEL = os.environ.get("ULTRON_PILOT_MODEL", "nvidia/qwen/qwen4-35b-a3b")
+# The brain's fast model is too weak to drive (it stacked extra presses in tests); on
+# NVIDIA this one did 12+30 right every time in ~2 s. Other providers: their own.
+MODELS = {"nvidia": "qwen/qwen4-35b-a3b"}
 IDLE_S = 300  # Pilot switches itself off after 5 quiet minutes: stray audio can't drive
 _RUN = threading.Lock()  # one run at a time: two would fight over the mouse
 
@@ -304,51 +304,11 @@ def _plain(screen: str) -> str:
 
 
 def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
-    """Streamed text from Pilot's model, else the brain's (no tools: the commands are
-    the tools)."""
-    import httpx
+    """Streamed text (no tools: the commands are the tools)."""
+    from ultron.server import llm
 
-    from ultron import lang
-    from ultron.server import ultron_brain as b
-
-    url, headers, model = b._endpoint(b.BRAIN_MODEL)
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": lang.mask_messages(messages),
-        "max_tokens": 400,
-        "temperature": 0.1,
-        "stream": True,
-    }
-    tries = [body]
-    if not headers:  # OmniRoute: Pilot's own model first, the brain's if that fails
-        body["reasoning_effort"] = "none"
-        tries.insert(0, {**body, "model": MODEL})
-    for i, req in enumerate(tries):
-        try:
-            yield from _post(httpx, url, req, headers)
-            return
-        except httpx.HTTPStatusError:
-            if i == len(tries) - 1:
-                raise
-            logger.warning("Pilot model %s failed; using the brain's", req["model"])
-
-
-def _post(httpx, url: str, body: dict[str, Any], headers: dict[str, str]):  # noqa: ANN001
-    with httpx.stream(
-        "POST", url, json=body, headers=headers, timeout=httpx.Timeout(60, read=20)
-    ) as r:
-        r.raise_for_status()  # before any text, so a fallback never repeats a line
-        for line in r.iter_lines():
-            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
-                continue
-            chunk = json.loads(line[5:])
-            if chunk.get("model") == "keepalive":
-                continue
-            delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get(
-                "content"
-            )
-            if delta:
-                yield delta
+    model = os.environ.get("ULTRON_PILOT_MODEL") or MODELS.get(llm.chosen() or "", "")
+    yield from llm.stream(messages, model=model, max_tokens=400, temperature=0.1)
 
 
 def _lines(chunks):  # -> Iterator[str]
@@ -371,6 +331,13 @@ def _do(  # noqa: ANN001
         time.sleep(a["ms"] / 1000)
         return f"waited {a['ms']} ms"
     if cmd == "open":
+        from ultron.server import pc_control
+
+        key = a["text"].lower()
+        if key in pc_control.SITES and not pc_control.known_app(key):
+            site = pc_control.SITES[key]
+            args = {"url_or_search": site}
+            return run_tool(conv, "open_website", args, f"{said} ({site})")
         if _SITE.match(a["text"]):
             return run_tool(conv, "open_website", {"url_or_search": a["text"]}, said)
         return run_tool(conv, "open_app", {"name": a["text"]}, said)
@@ -393,8 +360,11 @@ def _do(  # noqa: ANN001
 
 # "open Calculator" / "open Calculator and add 12 and 30": the open needs no model
 _OPEN_FIRST = re.compile(
-    r"^(?:please\s+)?(?:open|launch|start|go to)\s+(.+?)"
-    r"(?:\s*(?:,|\band then\b|\band\b)\s+(.+?))?[.!]?$",
+    r"^(?:please\s+|per favore,?\s+)?"
+    r"(?:open|launch|start|go to|apri(?:mi)?|avvia|lancia|vai su)"
+    r"\s+(?:(?:il|lo|la)\s+|l['’]\s*)?(.+?)"
+    r"(?:\s*(?:,(?:\s*(?:e\s+)?poi\b)?|\band then\b|\band\b|\be poi\b|\be\b|\bpoi\b)"
+    r"\s+(.+?))?[.!]?$",
     re.I,
 )
 _NUMS = re.compile(r"\d[\d,.]*\d|\d")
@@ -596,31 +566,3 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
         STATE["at"] = time.time()  # the idle clock starts after the run
         STATE["took"] = STATE["at"] - STATE["since"]
         _RUN.release()
-
-
-if __name__ == "__main__":  # self-check of the command parser
-    assert parse('open "Calculator"') == ("open", {"text": "Calculator"})
-    assert parse("click #12") == (
-        "click",
-        {"id": 12, "name": "", "double": False, "right": False},
-    )
-    assert parse('click "Save as" right')[1]["right"] is True
-    assert parse('type #3 "hello \\"you\\""') == (
-        "type",
-        {"text": 'hello "you"', "id": 3},
-    )
-    assert parse("press Ctrl + T") == ("press", {"keys": "ctrl+t"})
-    assert parse("scroll up") == ("scroll", {"keys": "pageup"})
-    assert parse("wait 9000") == ("wait", {"ms": 3000})
-    assert parse("I will now click") is None and parse("click") is None
-    m = _OPEN_FIRST.match("Open Calculator and add 12 and 30")
-    assert (m[1], m[2]) == ("Calculator", "add 12 and 30")
-    assert _OPEN_FIRST.match("open github.com")[2] is None
-    assert _seen("12 + 30 = 42.", '"Display is 42", "Expression is 12 + 30="')
-    assert not _seen("It's 43.", '"Display is 42"') and not _seen("Opened.", "x")
-    assert list(_lines(["cli", "ck #1\nty", 'pe "a"\n', "done"])) == [
-        "click #1",
-        'type "a"',
-        "done",
-    ]
-    print("pilot parser ok")

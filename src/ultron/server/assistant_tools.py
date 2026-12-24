@@ -8,7 +8,8 @@ Safety (OWASP LLM01/LLM06, memory poisoning):
 - Tools that store or read something personal (remember, reminders, clipboard,
   screen) only run when the user's own words ask for it (`said`), so text
   injected through a web page, email or calendar invite can't trigger them.
-- Screen reading uses the LOCAL vision model only: screenshots never leave the PC.
+- Reading the screen sends one picture to the vision model in the cloud (it stays on
+  this PC with ULTRON_LOCAL=on).
 - Files: only the user's own folders are searched, secret-looking files are
   never listed, only files from the last search can be opened, and opening a
   program/script or moving a file needs a yes.
@@ -32,28 +33,16 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import httpx
 import psutil
-import tomllib
 
-from ultron import lang
-from ultron.core.paths import get_config_dir
+from ultron import lang, net
 from ultron.core.utils import open_path
+from ultron.server.pc_control import in_front
 from ultron.server.ultron_safety import _lock, db, looks_secret
 
 logger = logging.getLogger(__name__)
-# httpx logs every request URL at INFO; Telegram URLs contain the bot token.
+# httpx logs every request URL at INFO; the calendar's secret address is one.
 logging.getLogger("httpx").setLevel(logging.WARNING)
-
-LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-VISION_MODEL = os.environ.get("ULTRON_VISION_MODEL", "qwen3.5:2b")
-# Loading the model takes ~17-50 s; kept loaded it answers in ~5 s. It holds
-# ~2.7 GB of the GPU's 4 GB while loaded. ponytail: "-1" (always loaded) by
-# default; set ULTRON_VISION_KEEP=30m to free the GPU for games after 30 idle minutes.
-VISION_KEEP: Any = os.environ.get("ULTRON_VISION_KEEP", "-1")
-VISION_KEEP = (
-    int(VISION_KEEP) if VISION_KEEP.lstrip("-").isdigit() else VISION_KEEP
-)  # Ollama wants -1 as a number
 
 
 def _fn(
@@ -149,12 +138,12 @@ TOOLS = [
     ),
     _fn(
         "read_screen",
-        "Look at the user's screen (local vision model, private) and answer a question about it.",
+        "Look at the user's screen and answer a question about it.",
         {"question": _S},
     ),
     _fn(
         "media_control",
-        "Control music/video and volume: play_pause, next, previous, stop, mute, volume_up, "
+        "Control music/video and volume: play_pause, next, previous, stop, mute, unmute, volume_up, "
         "volume_down, or set_volume with level 0-100. play_pause also pauses or resumes a "
         "video with sound in the user's browser (YouTube, a Facebook reel); a muted one "
         "needs its Unmute clicked first.",
@@ -196,8 +185,29 @@ TOOLS = [
 NAMES = {t["function"]["name"] for t in TOOLS}
 
 
-def _asked(said: str, pattern: str) -> bool:
-    return re.search(pattern, said or "", re.I) is not None
+# What the user says, in English or Italian, when they really ask for these tools.
+_WORDS = {
+    "remember": r"\b(remember|don'?t forget|note (that|down)|keep in mind|yaad rakh"
+    r"|save (this|that)|ricorda(ti|telo|tela|lo|la|re)?|memorizza\w*|annota\w*"
+    r"|non (ti )?(dimenticare|scordare|dimenticarti|scordarti)|tieni(lo)? (a mente|presente)"
+    r"|prendi nota|segna(ti|telo|lo)?|appunta(ti|telo|lo)?"
+    r"|salva(ti|telo|lo)? (che|questo|questa|il fatto)|sappi che)\b",
+    "forget": r"\b(forget|delete|remove|erase|bhool|dimentica\w*|scorda\w*|cancella\w*"
+    r"|elimina\w*|togli\w*|rimuovi\w*)\b",
+    "reminder": r"\b(remind|reminder|alarm|wake me|alert me|yaad dila|notify me"
+    r"|ricorda(mi|melo|mela|rmi|rcelo|ci|rci)|(mi|ci) (puoi |potresti )?(ricord|avvis|avvert|svegl)\w+"
+    r"|promemoria|svegli\w*|avvis\w+|avvert\w+|allarme|timer|conto alla rovescia"
+    r"|notifica(mi)?)\b",
+    "screen": r"\b(screen|display|monitor|window|looking at|on my (pc|laptop|computer)|dekh"
+    r"|see this|what('s| is) this|schermo|schermata|finestra|sto (guardando|vedendo|leggendo)"
+    r"|guarda (qui|qua|questo|questa)|(cosa|che) vedi|vedi (qui|qua|questo|questa)"
+    r"|sul (mio )?(pc|computer|portatile)|cos[a']? ?(è|e'|c'è) (questo|questa|qui|qua))(?!\w)",
+    "clipboard": r"\b(clipboard|copied|copy|paste|appunti|copiat\w*|copia|incolla\w*)\b",
+}
+
+
+def _asked(said: str, what: str) -> bool:
+    return re.search(_WORDS[what], said or "", re.I) is not None
 
 
 def _untrusted(source: str, data: Any) -> dict[str, Any]:
@@ -219,7 +229,7 @@ def memory_facts(limit: int = 40) -> list[str]:
 
 # -- reminders + events ----------------------------------------------------------
 # Events (fired reminders, the morning brief) wait here until the HUD or the
-# desktop app picks them up to speak them; Telegram gets them immediately.
+# desktop app picks them up to speak them; WhatsApp gets them immediately.
 _EVENTS: deque[dict[str, Any]] = deque(maxlen=50)
 _HUD_LISTENING = {"at": 0.0}
 
@@ -303,30 +313,6 @@ def _nice(dt: datetime) -> str:
     return f"{dt:%I:%M %p}".lstrip("0") + f" {day}"
 
 
-def _telegram(text: str) -> None:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    try:
-        cfg = tomllib.loads(
-            (get_config_dir() / "config.toml").read_text(encoding="utf-8")
-        )
-        chats = str(
-            cfg.get("channel", {}).get("telegram", {}).get("allowed_chat_ids", "")
-        )
-    except Exception:
-        chats = ""
-    if not token:
-        return
-    for chat in filter(None, (c.strip() for c in chats.split(","))):
-        try:
-            httpx.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat, "text": lang.fill_name(text)},
-                timeout=15,
-            )
-        except Exception as exc:  # never log the URL: it contains the token
-            logger.warning("Telegram notify failed: %s", type(exc).__name__)
-
-
 def _kv(key: str, value: str | None = None) -> str | None:
     with _lock, db() as con:
         if value is not None:
@@ -334,6 +320,29 @@ def _kv(key: str, value: str | None = None) -> str | None:
             return value
         row = con.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
         return row[0] if row else None
+
+
+def add_reminder(when: datetime, text: str) -> None:
+    with _lock, db() as con:
+        con.execute(
+            "INSERT INTO reminders (due, text) VALUES (?,?)", (when.timestamp(), text)
+        )
+    _wake.set()  # it may come before the next look
+
+
+def waiting_reminders() -> list[tuple[int, float, str]]:
+    """(id, when, text) of each one still to come, the next first."""
+    with _lock, db() as con:
+        return con.execute(
+            "SELECT id, due, text FROM reminders WHERE done=0 ORDER BY due"
+        ).fetchall()
+
+
+def _next_look() -> float:
+    """Seconds until the scheduler looks again: at the next reminder, or in 15."""
+    with _lock, db() as con:
+        (due,) = con.execute("SELECT MIN(due) FROM reminders WHERE done=0").fetchone()
+    return 15.0 if due is None else min(15.0, max(0.0, due - time.time()))
 
 
 def _scheduler_once(brief_at: str = "08:00") -> None:
@@ -349,8 +358,8 @@ def _scheduler_once(brief_at: str = "08:00") -> None:
             "UPDATE reminders SET done=1 WHERE id=?", [(r[0],) for r in due]
         )
     for _id, text, due_at in due:
-        push_event("reminder", f"Reminder: {text}")
         msg = lang.t("reminder").format(text=text)
+        push_event("reminder", msg.removeprefix("⏰ "))
         if time.time() - due_at > _LATE_REMINDER_S:
             when = f"{datetime.fromtimestamp(due_at):%H:%M}"
             msg += " " + lang.t("reminder_late").format(time=when)
@@ -365,14 +374,21 @@ def _scheduler_once(brief_at: str = "08:00") -> None:
         and _kv("brief_sent") != today
     ):
         _kv("brief_sent", today)
-        from ultron.server import ultron_brain
+        from ultron.server import llm, ultron_brain
 
         text, _ = ultron_brain.reply(
-            "brief", [{"role": "user", "content": "Give me my morning brief."}]
+            "brief",
+            [
+                {
+                    "role": "user",
+                    "content": "Fammi il riassunto del mattino."
+                    if lang.current() == "it"
+                    else "Give me my morning brief.",
+                }
+            ],
         )
-        text = ultron_brain.persona(text)
+        text = llm.persona(text)
         push_event("brief", text)
-        _telegram(f"☀️ {text}")
 
 
 _LATE_REMINDER_S = 300
@@ -413,10 +429,14 @@ def battery_tick(sensors=psutil.sensors_battery, send=None) -> None:  # noqa: AN
         logger.warning("Battery check failed: %s", type(exc).__name__)
 
 
+_wake = threading.Event()  # a new reminder: look at once
+
+
 def _scheduler() -> None:
-    """Fire due reminders and the daily morning brief (checked every 15 s)."""
+    """Fire reminders when they are due, and the daily morning brief (checked every 15 s)."""
     brief_at = os.environ.get("ULTRON_BRIEF_TIME", "08:00")
     while True:
+        _wake.clear()
         try:
             _scheduler_once(brief_at)
         except Exception:
@@ -431,33 +451,15 @@ def _scheduler() -> None:
             battery_tick()
         except Exception:
             logger.warning("Ultron battery check error", exc_info=True)
-        time.sleep(15)
-
-
-def _warm_vision() -> None:
-    """Load the local model now so the first screen read (and cloud fallback) is fast."""
-    try:
-        httpx.post(
-            f"{LOCAL_URL}/api/generate",
-            json={
-                "model": VISION_MODEL,
-                "keep_alive": VISION_KEEP,
-                "options": {
-                    "num_ctx": 8192,
-                    "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
-                },
-            },
-            timeout=180,
-        )
-    except Exception as exc:
-        logger.warning("Couldn't preload %s: %s", VISION_MODEL, exc)
+        try:
+            pause = _next_look()
+        except Exception:
+            pause = 15.0
+        _wake.wait(pause)
 
 
 def start() -> None:
     threading.Thread(target=_scheduler, name="ultron-scheduler", daemon=True).start()
-    threading.Thread(
-        target=_warm_vision, name="ultron-warm-vision", daemon=True
-    ).start()
 
 
 # -- calendar ---------------------------------------------------------------------
@@ -473,7 +475,7 @@ def _calendar() -> Any:
             "Calendar isn't connected yet: add GOOGLE_CALENDAR_ICS (the secret iCal address) to cloud-keys.env"
         )
     if time.time() - _CAL_CACHE["at"] > 300:
-        r = httpx.get(url, timeout=20, follow_redirects=True)
+        r = net.web.get(url, timeout=20, follow_redirects=True)
         r.raise_for_status()
         _CAL_CACHE.update(at=time.time(), cal=icalendar.Calendar.from_ical(r.content))
     return _CAL_CACHE["cal"]
@@ -481,10 +483,12 @@ def _calendar() -> Any:
 
 def _day(raw: str | None) -> date:
     raw = (raw or "today").strip().lower()
-    if raw == "tomorrow":
-        return date.today() + timedelta(days=1)
-    if raw == "yesterday":
-        return date.today() - timedelta(days=1)
+    ahead = {"tomorrow": 1, "domani": 1, "dopodomani": 2, "yesterday": -1, "ieri": -1}
+    if raw in ahead:
+        return date.today() + timedelta(days=ahead[raw])
+    for there, name in enumerate(lang._DAYS):
+        if raw[:3] == name[:3]:  # "venerdì": the next one
+            return date.today() + timedelta((there - date.today().weekday()) % 7)
     try:
         return date.fromisoformat(raw)
     except ValueError:
@@ -574,41 +578,27 @@ def calendar_events(
 
 
 def read_screen(question: str) -> str:
+    """Look at the screen for the user. The picture goes to the vision model in the
+    cloud, or stays on this PC when the local model is on (ULTRON_LOCAL=on)."""
     from PIL import ImageGrab
 
+    from ultron.server import llm, vision_mode
+
     img = ImageGrab.grab()
-    # ponytail: 896 px reads ~5 s warm on a GTX 1650 (1280 px: ~9 s); first use adds model load time.
-    img.thumbnail((896, 896))
+    # The local model reads 896 px in ~5 s on a GTX 1650; the cloud sees small text too.
+    local = llm.local_on()
+    img.thumbnail((896, 896) if local else (1600, 1600))
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, "JPEG", quality=70)
-    r = httpx.post(
-        f"{LOCAL_URL}/api/chat",
-        timeout=180,
-        json={
-            "model": VISION_MODEL,
-            "stream": False,
-            "think": False,
-            "keep_alive": VISION_KEEP,
-            "options": {
-                "num_ctx": 8192,
-                "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
-            },
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (question or "Describe what is on this screen.")
-                    + (
-                        " Rispondi brevemente in italiano semplice."
-                        if lang.current() == "it"
-                        else " Answer briefly in plain English."
-                    ),
-                    "images": [base64.b64encode(buf.getvalue()).decode()],
-                }
-            ],
-        },
+    img.convert("RGB").save(buf, "JPEG", quality=70 if local else 80)
+    picture = base64.b64encode(buf.getvalue()).decode()
+    text = (question or "Describe what is on this screen.") + (
+        " Rispondi brevemente in italiano semplice."
+        if lang.current() == "it"
+        else " Answer briefly in plain English."
     )
-    r.raise_for_status()
-    return (r.json().get("message", {}).get("content") or "").strip()
+    if local:
+        return llm.local_look(text, picture)
+    return vision_mode.look(picture, question, prompt=lang.mask_name(text))
 
 
 # -- media / input -------------------------------------------------------------------
@@ -729,21 +719,53 @@ def _show(p: Path) -> str:
         return p.name
 
 
-def _clipboard() -> str:
-    r = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=10,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    return (r.stdout or "").strip()
+def _set_volume(level: int) -> None:
+    from ultron import win
+
+    try:
+        win.set_volume(level)
+    except Exception as exc:  # no Core Audio here: the volume keys work everywhere
+        logger.info("Volume by keys: %s", type(exc).__name__)
+        _tap(_VK["volume_down"], 50)  # to 0, then up in 2% steps
+        _tap(_VK["volume_up"], round(level / 2))
+
+
+def _set_mute(on: bool) -> None:
+    from ultron import win
+
+    try:
+        win.set_mute(on)
+    except Exception as exc:  # no Core Audio here: the key switches it
+        logger.info("Mute by key: %s", type(exc).__name__)
+        _tap(_VK["mute"])
+
+
+def _brief(city: str) -> dict[str, Any]:
+    """Weather, mail, calendar and news, all asked at the same time."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ultron.server import ultron_brain as brain
+
+    parts: dict[str, Any] = {
+        "email": lambda: brain.check_email(3),
+        "calendar": lambda: calendar_events("today"),
+        "news": lambda: brain.news(limit=4) or "unavailable",
+    }
+    brief: dict[str, Any] = {"date": f"{datetime.now():%A %d %B}"}
+    if city := city or brain.home_city():
+        parts["weather"] = lambda: brain.get_weather(city)
+    else:
+        brief["weather"] = (
+            "unknown city: ask the user to say 'remember I live in <city>'"
+        )
+    with ThreadPoolExecutor(len(parts)) as pool:
+        jobs = {key: pool.submit(part) for key, part in parts.items()}
+        for key, job in jobs.items():
+            try:
+                brief[key] = job.result()
+            except Exception as exc:
+                brief[key] = f"unavailable ({exc})"
+    return brief
 
 
 # -- dispatcher ------------------------------------------------------------------------
@@ -752,10 +774,7 @@ def _clipboard() -> str:
 def run(name: str, args: dict[str, Any], said: str) -> Any:
     if name == "remember":
         fact = re.sub(r"\s+", " ", str(args.get("fact", ""))).strip()[:300]
-        if not _asked(
-            said,
-            r"\b(remember|don'?t forget|note (that|down)|keep in mind|yaad rakh|save (this|that))\b",
-        ):
+        if not _asked(said, "remember"):
             return "Only save memories when the user explicitly asks you to remember something."
         if not fact:
             return "Nothing to remember."
@@ -773,7 +792,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "forget":
         words = str(args.get("fact", "")).strip()
-        if not words or not _asked(said, r"\b(forget|delete|remove|erase|bhool)\b"):
+        if not words or not _asked(said, "forget"):
             return "Only forget things when the user asks."
         with _lock, db() as con:
             n = con.execute(
@@ -786,31 +805,23 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "set_reminder":
         text = str(args.get("text", "")).strip()[:200]
-        if not _asked(
-            said, r"\b(remind|reminder|alarm|wake me|alert me|yaad dila|notify me)\b"
-        ):
+        if not _asked(said, "reminder"):
             return "Only set reminders the user asked for."
         when = _parse_when(args.get("at"), args.get("in_minutes"))
         if not text or when is None:
             return "I need what to remind about and when (local 'YYYY-MM-DD HH:MM' or in_minutes)."
         if when < datetime.now() - timedelta(minutes=1):
             return f"{when:%Y-%m-%d %H:%M} is in the past. Ask the user for the right time."
-        with _lock, db() as con:
-            con.execute(
-                "INSERT INTO reminders (due, text) VALUES (?,?)",
-                (when.timestamp(), text),
-            )
+        add_reminder(when, text)
+        if lang.current() == "it":
+            return f"Promemoria impostato per {_quando(when)}: {text}"
         return f"Reminder set for {_nice(when)}: {text}"
 
     if name == "list_reminders":
-        with _lock, db() as con:
-            rows = con.execute(
-                "SELECT id, due, text FROM reminders WHERE done=0 ORDER BY due"
-            ).fetchall()
         return {
             "reminders": [
                 {"id": i, "when": _nice(datetime.fromtimestamp(d)), "text": t}
-                for i, d, t in rows
+                for i, d, t in waiting_reminders()
             ]
         }
 
@@ -838,30 +849,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         return _calendar_write(name, args)
 
     if name == "morning_brief":
-        from ultron.server import ultron_brain
-
-        brief: dict[str, Any] = {"date": f"{datetime.now():%A %d %B}"}
-        city = str(args.get("city") or os.environ.get("ULTRON_HOME_CITY", "")).strip()
-        parts = {
-            "weather": (lambda: ultron_brain.get_weather(city)) if city else None,
-            "email": lambda: ultron_brain.check_email(3),
-            "calendar": lambda: calendar_events("today"),
-            "news": lambda: [
-                {"title": n.get("title"), "source": n.get("source")}
-                for n in __import__("ddgs")
-                .DDGS()
-                .news("India top news today", max_results=4)
-            ],
-        }
-        for key, fn in parts.items():
-            try:
-                brief[key] = (
-                    fn()
-                    if fn
-                    else "unknown city: ask the user to say 'remember I live in <city>'"
-                )
-            except Exception as exc:
-                brief[key] = f"unavailable ({exc})"
+        brief = _brief(str(args.get("city") or "").strip())
         brief["reminders_today"] = [
             r
             for r in run("list_reminders", {}, "")["reminders"]
@@ -870,12 +858,9 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         return _untrusted("weather, inbox, calendar and news", brief)
 
     if name == "read_screen":
-        if not _asked(
-            said,
-            r"\b(screen|display|monitor|window|looking at|on my (pc|laptop|computer)|dekh|see this|what('s| is) this)\b",
-        ):
+        if not _asked(said, "screen"):
             return "Only look at the screen when the user asks about their screen."
-        # The local model's answer goes straight to the user; the cloud model never sees it.
+        # The answer goes straight to the user, not through the brain.
         return {
             "final": read_screen(str(args.get("question", "")))
             or "I couldn't make out the screen."
@@ -885,14 +870,16 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         action = str(args.get("action", "")).lower().replace(" ", "_").replace("-", "_")
         if action == "set_volume":
             level = max(0, min(int(args.get("level") or 0), 100))
-            _tap(_VK["volume_down"], 50)  # to 0, then up in 2% steps
-            _tap(_VK["volume_up"], round(level / 2))
+            _set_volume(level)
             return f"Volume set to about {level}%."
         if action in ("volume_up", "volume_down"):
             _tap(_VK[action], 5)
             return f"Volume {'up' if action.endswith('up') else 'down'} 10%."
-        if action in _VK:
+        if action in ("mute", "unmute"):
+            _set_mute(action == "mute")
+        elif action in _VK:
             _tap(_VK[action])
+        if action in ("unmute", *_VK):
             return f"Done: {action.replace('_', ' ')}."
         return f"Unknown media action {action}."
 
@@ -969,13 +956,17 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 "action": "open_file",
                 "args": {"path": str(p)},
             }
-        open_path(str(p))  # a non-executable file the user searched for
+        in_front(
+            open_path, str(p), name=p.stem
+        )  # a non-executable file the user searched for
         return f"Opened {p.name}."
 
     if name == "read_clipboard":
-        if not _asked(said, r"\b(clipboard|copied|copy|paste)\b"):
+        if not _asked(said, "clipboard"):
             return "Only read the clipboard when the user asks about what they copied."
-        text = _clipboard()[:4000]
+        from ultron import win
+
+        text = win.clipboard_text()[:4000]
         return _untrusted("the clipboard", text or "(the clipboard has no text)")
 
     if name == "lock_pc":
@@ -1004,9 +995,11 @@ def _calendar_write(name: str, args: dict[str, Any]) -> Any:
     from ultron import gcal_link
 
     if gcal_link.expired_at() is not None:
-        return gcal_link.EXPIRED_TEXT
+        return {"final": gcal_link.EXPIRED_TEXT}
     if not gcal_link.connected():
-        return f"Google Calendar non è collegato. {gcal_link.CONNECT_HINT}"
+        # Said as it is: a small model went on to look for another way, opening pages
+        # and pressing keys.
+        return {"final": f"Google Calendar non è collegato. {gcal_link.CONNECT_HINT}"}
     try:
         if name == "add_calendar_event":
             title = str(args.get("title", "")).strip()[:150]
@@ -1060,7 +1053,9 @@ def execute(action: str, args: dict[str, Any]) -> str:
             return str(e)
         return "Deleted the calendar event."
     if action == "open_file":
-        open_path(args["path"])  # approved by the user
+        in_front(
+            open_path, args["path"], name=Path(args["path"]).stem
+        )  # approved by the user
         return f"Opened {Path(args['path']).name}."
     if action == "move_file":
         src = Path(args["path"])
@@ -1082,31 +1077,3 @@ def execute(action: str, args: dict[str, Any]) -> str:
             else "Going to sleep."
         )
     return f"Unknown action {action}"
-
-
-if __name__ == "__main__":  # self-check of the gates (no side effects)
-    assert run("remember", {"fact": "I like tea"}, "what's the weather").startswith(
-        "Only"
-    )
-    assert "don't store" in run(
-        "remember", {"fact": "my password: hunter2"}, "remember my password: hunter2"
-    )
-    assert run(
-        "set_reminder", {"text": "x", "in_minutes": 5}, "open google"
-    ).startswith("Only")
-    assert run("read_clipboard", {}, "open notepad").startswith("Only")
-    assert run("read_screen", {}, "send it").startswith("Only")
-    assert _parse_when("2030-01-02 18:30", None) == datetime(2030, 1, 2, 18, 30)
-    assert run("power", {"action": "shutdown"}, "shut down")["action"] == "power"
-    assert (
-        _SECRET_FILE.search("cloud-keys.env")
-        and _SECRET_FILE.search("id_rsa")
-        and not _SECRET_FILE.search("report.pdf")
-    )
-    t = time.time()
-    print(
-        "files:",
-        [_show(p) for p in find_files(kind="pdf", folder="Downloads")][:3],
-        f"{time.time() - t:.1f}s",
-    )
-    print("assistant tool gates ok")

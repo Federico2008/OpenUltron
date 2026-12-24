@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -22,33 +21,22 @@ from typing import Any, Literal
 import httpx
 import psutil
 
+from ultron import ports, win
+from ultron.keys import read as read_keys
+
 Status = Literal["pending", "running", "ok", "warn", "fail"]
 
 BLOCKING = {"python", "server"}
 
 PROVIDER_TIMEOUT = 5
 OLLAMA = "http://127.0.0.1:11434"
-DEFAULT_LOCAL_MODEL = "qwen3.5:2b"  # same default as ultron_brain.LOCAL_MODEL
+DEFAULT_LOCAL_MODEL = "qwen3.5:2b"  # same default as llm.LOCAL_MODEL
 STALE_AFTER = 120  # seconds: younger copies may still be starting up
 TAIL_BYTES = 64 * 1024
 HEALTH_WINDOW = 10  # seconds a copy gets to answer before it counts as dead
 KEYS_HEADER = "# Ultron - file delle chiavi"
 
-_DISPLAY = {
-    "openai": "OpenAI",
-    "gemini": "Gemini",
-    "claude": "Claude",
-    "glm": "GLM",
-    "deepseek": "DeepSeek",
-    "openrouter": "OpenRouter",
-    "nvidia": "NVIDIA",
-    "custom": "personalizzata",
-}
-
-_INSTALL_CMD = (
-    "Esegui nella cartella del progetto: "
-    "uv sync --extra desktop --extra voice --extra ultron-desktop --extra browser"
-)
+_INSTALL_CMD = "Esegui nella cartella del progetto: uv sync"
 
 
 @dataclass
@@ -63,26 +51,8 @@ class CheckResult:
     detail: str = ""  # testo tecnico per "Copia errore" (senza segreti)
 
 
-def read_keys(path: Path) -> dict[str, str]:
-    """Like ultron_desktop.load_env: utf-8-sig, skip comments/empty, last wins."""
-    out: dict[str, str] = {}
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except OSError:
-        return out
-    for line in text.splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            if v.strip():
-                out[k.strip()] = v.strip()
-    return out
-
-
-def _providers() -> dict[str, tuple[str, str, str]]:
-    from ultron.server.ultron_brain import PROVIDERS
-
-    return PROVIDERS
+def _get(env: dict[str, str]) -> Callable[[str], str]:
+    return lambda name: env.get(name, "").strip()
 
 
 def check_python() -> CheckResult:
@@ -112,11 +82,11 @@ def check_keys(path: Path) -> CheckResult:
     env = read_keys(path)
     name = env.get("ULTRON_PROVIDER", "").strip().lower()
     try:
-        providers = _providers()
+        from ultron.server.llm import PROVIDERS as providers
     except Exception:
         providers = {}
-    if name in providers:
-        key_name = providers[name][1]
+    if name in providers and name != "custom":  # one's own server may need no key
+        key_name = providers[name].key
         if not env.get(key_name):
             r.status = "fail"
             r.why = f"Il provider {name} è scelto ma manca la chiave"
@@ -130,107 +100,76 @@ def check_keys(path: Path) -> CheckResult:
 
 def _provider_title(env: dict[str, str]) -> str:
     """Row title check_provider will use for this env (same label logic)."""
-    name = env.get("ULTRON_PROVIDER", "").strip().lower()
     try:
-        known = name in _providers()
+        from ultron.server import llm
+
+        name = llm.chosen(_get(env))
     except Exception:
-        return "Chiave del provider valida"
-    if known:
-        return f"Chiave {_DISPLAY.get(name, name.capitalize())} valida"
-    if env.get("OMNIROUTE_URL", "").strip() or env.get("OMNIROUTE_API_KEY", "").strip():
-        return "Chiave OmniRoute valida"
-    return "Chiave del provider valida"
+        name = None
+    return f"Chiave {llm.PROVIDERS[name].label} valida" if name else NO_PROVIDER
 
 
-def _omniroute_launcher(env: dict[str, str]) -> Path | None:
-    """Where ultron_desktop looks for the local OmniRoute launcher (npm global)."""
-    appdata = env.get("APPDATA", "").strip() or os.environ.get("APPDATA", "").strip()
-    return Path(appdata) / "npm" / "omniroute.cmd" if appdata else None
+NO_PROVIDER = "Chiave del provider valida"
 
 
-def check_provider(
-    env: dict[str, str],
-    http: Any = httpx,
-    exists: Callable[[Path], bool] = lambda p: p.exists(),
-) -> CheckResult:
-    name = env.get("ULTRON_PROVIDER", "").strip().lower()
+def check_provider(env: dict[str, str], http: Any = httpx) -> CheckResult:
+    """Ask the provider that answers first whether its key works."""
+    r = CheckResult("provider", _provider_title(env))
     try:
-        providers = _providers()
+        from ultron.server import llm
     except Exception as e:
-        return CheckResult(
-            "provider",
-            "Chiave del provider valida",
-            "warn",
-            why="Non riesco a leggere l'elenco dei provider",
-            todo="Controlla l'installazione di Python e dipendenze",
-            detail=f"Import ultron.server.ultron_brain fallito: {type(e).__name__}",
-        )
-    # ULTRON_PROVIDER absent or unknown: ultron_brain talks to OmniRoute instead.
-    omniroute = bool(
-        env.get("OMNIROUTE_URL", "").strip() or env.get("OMNIROUTE_API_KEY", "").strip()
-    )
-    if name not in providers:
-        if omniroute:
-            return CheckResult(
-                "provider",
-                "Chiave OmniRoute valida",
-                "ok",
-                why="Uso OmniRoute",
-                detail="OmniRoute configurato, nessuna verifica di rete",
-            )
-        launcher = None if name else _omniroute_launcher(env)
-        if launcher is not None and exists(launcher):
-            # ultron_brain defaults to a local OmniRoute (127.0.0.1:20128), which
-            # ultron_desktop starts from this launcher. Offline: no HTTP here.
-            return CheckResult(
-                "provider",
-                "Chiave del provider valida",
-                "ok",
-                why="Userò OmniRoute locale",
-                detail=f"OmniRoute locale trovato: {launcher.name}",
-            )
-        return CheckResult(
-            "provider",
-            "Chiave del provider valida",
-            "warn",
-            why="Nessun cervello cloud configurato: userò solo il modello locale",
-            todo="Per il cloud imposta ULTRON_PROVIDER e la chiave in cloud-keys.env",
-            fix="open_keys",
-            fix_label="Apri file",
-        )
-
-    base, key_name, _model = providers[name]
-    label = _DISPLAY.get(name, name.capitalize())
-    r = CheckResult("provider", f"Chiave {label} valida")
-    key = env.get(key_name, "").strip()
-    if not key:
         r.status = "warn"
-        r.why = "Manca la chiave: userò il modello locale"
-        r.todo = f"Aggiungi {key_name}=... in cloud-keys.env"
-        r.fix, r.fix_label = "open_keys", "Apri file"
-        r.detail = f"Chiave mancante: {key_name}"
+        r.why = "Non riesco a leggere l'elenco dei provider"
+        r.todo = "Controlla l'installazione di Python e dipendenze"
+        r.detail = f"Import ultron.server.llm fallito: {type(e).__name__}"
         return r
-    base = env.get("ULTRON_API_BASE", base).rstrip("/")
-    if name == "openrouter":
-        url = "https://openrouter.ai/api/v1/key"
-    elif base:
-        url = f"{base}/models"
+    get = _get(env)
+    name, line = llm.chosen(get), llm.targets(get=get)
+    others = [llm.PROVIDERS[t.provider].label for t in line if t.provider != name]
+    if others:
+        instead = f"risponderà {others[0]}"
+    elif llm.local_on(get):
+        instead = "userò il modello locale"
     else:
+        instead = "Ultron non potrà rispondere"
+    if name is None:
+        r.status = "warn"
+        r.why = f"Nessun cervello cloud configurato: {instead}"
+        r.todo = "Aggiungi NVIDIA_API_KEY=... in cloud-keys.env"
+        r.fix, r.fix_label = "open_keys", "Apri file"
+        return r
+    key_name, base = llm.PROVIDERS[name].key, get("ULTRON_API_BASE")
+    key = get(key_name)
+    if name == "custom" and not base:
         r.status = "warn"
         r.why = "Manca l'indirizzo del provider (ULTRON_API_BASE)"
         r.todo = "Aggiungi ULTRON_API_BASE=... in cloud-keys.env"
         r.fix, r.fix_label = "open_keys", "Apri file"
         return r
+    if not key and name != "custom":
+        r.status = "warn"
+        r.why = f"Manca la chiave: {instead}"
+        r.todo = f"Aggiungi {key_name}=... in cloud-keys.env"
+        r.fix, r.fix_label = "open_keys", "Apri file"
+        r.detail = f"Chiave mancante: {key_name}"
+        return r
+    base = (base or llm.PROVIDERS[name].base).rstrip("/")
+    # OpenRouter and NVIDIA list their models to anyone. OpenRouter has /key; NVIDIA
+    # looks at the key before noticing that this question has no words (400 or 422).
+    page = {"openrouter": "key", "nvidia": "chat/completions"}.get(name, "models")
+    url = f"{base}/{page}"
     host = url.split("/")[2]
+    how = {"headers": {"Authorization": f"Bearer {key}"}, "timeout": PROVIDER_TIMEOUT}
     try:
-        resp = http.get(
-            url, headers={"Authorization": f"Bearer {key}"}, timeout=PROVIDER_TIMEOUT
-        )
+        if name == "nvidia":
+            resp = http.post(url, json={"model": line[0].model}, **how)
+        else:
+            resp = http.get(url, **how)
     except Exception as e:
         r.status = "warn"
         r.why = (
             "Non riesco a verificare la chiave (niente internet): "
-            "userò il modello locale se serve"
+            "senza internet Ultron non può rispondere"
         )
         r.todo = "Controlla la connessione a internet"
         r.detail = f"{type(e).__name__} verso {host}"
@@ -244,14 +183,14 @@ def check_provider(
         r.fix, r.fix_label = "open_keys", "Apri file"
     elif code in (402, 429):
         r.status = "warn"
-        r.why = "Il provider dice: credito o limite esaurito: userò il modello locale"
+        r.why = f"Il provider dice: credito o limite esaurito: {instead}"
         r.todo = "Ricarica il credito o attendi il rinnovo del limite"
-    elif 200 <= code < 300:
+    elif 200 <= code < 300 or (name == "nvidia" and code in (400, 422)):
         r.status = "ok"
     else:
         r.status = "warn"
         r.why = (
-            f"Il provider ha risposto con un errore ({code}): userò il locale se serve"
+            f"Il provider ha risposto con un errore ({code}): se continua, {instead}"
         )
         r.todo = "Riprova tra poco"
     return r
@@ -262,7 +201,16 @@ def _no_window() -> int:
 
 
 def _local_model(env: dict[str, str]) -> str:
-    return env.get("OMNIROUTE_LOCAL_FALLBACK", "").strip() or DEFAULT_LOCAL_MODEL
+    return env.get("ULTRON_LOCAL_MODEL", "").strip() or DEFAULT_LOCAL_MODEL
+
+
+LOCAL_OFF = "Modello locale (spento: basta il cloud)"
+
+
+def _wants_local(env: dict[str, str]) -> bool:
+    from ultron.server import llm
+
+    return llm.local_on(_get(env))
 
 
 def check_ollama(
@@ -272,6 +220,9 @@ def check_ollama(
     popen=subprocess.Popen,
     sleep=time.sleep,
 ) -> CheckResult:
+    """Only when the local model may run: Ollama is never started otherwise."""
+    if not _wants_local(env):
+        return CheckResult("ollama", LOCAL_OFF, "ok")
     r = CheckResult("ollama", "Ollama e modello locale")
     model = _local_model(env)
     tags_url = f"{OLLAMA}/api/tags"
@@ -286,10 +237,8 @@ def check_ollama(
     if resp is None:
         if not which("ollama"):
             r.status = "warn"
-            r.why = (
-                "Ollama non è installato: senza internet Ultron non potrà rispondere"
-            )
-            r.todo = "Installa Ollama da ollama.com se vuoi usare Ultron offline"
+            r.why = "Ollama non è installato: il modello locale non può rispondere"
+            r.todo = "Aggiungi una chiave cloud, oppure installa Ollama da ollama.com"
             return r
         try:
             popen(["ollama", "serve"], creationflags=_no_window())
@@ -306,7 +255,7 @@ def check_ollama(
                 break
     if resp is None:
         r.status = "warn"
-        r.why = "Ollama non risponde: senza internet Ultron non potrà rispondere"
+        r.why = "Ollama non risponde: il modello locale non può rispondere"
         r.todo = "Apri Ollama dal menu Start e premi Riprova"
         return r
     try:
@@ -318,7 +267,7 @@ def check_ollama(
         return r
     r.status = "warn"
     r.why = f"Manca il modello locale {model}"
-    r.todo = "Scaricalo una volta sola (serve internet), poi Ultron funziona offline"
+    r.todo = "Scaricalo una volta sola, oppure aggiungi una chiave cloud"
     r.fix = "pull_model"
     r.fix_label = (
         "Scarica (2,7 GB)" if model == DEFAULT_LOCAL_MODEL else f"Scarica {model}"
@@ -327,13 +276,9 @@ def check_ollama(
     return r
 
 
-def _tcp_open(host: str, port: int, timeout: float = 0.25) -> bool:
+def _tcp_open(_host: str, port: int) -> bool:
     """Fast prefilter: is anything listening? (skips slow HTTP on dead ports)"""
-    try:
-        socket.create_connection((host, port), timeout).close()
-        return True
-    except OSError:
-        return False
+    return ports.is_open(port)
 
 
 def _ultron_port(http: Any, tcp: Callable[[str, int], bool] = _tcp_open) -> int | None:
@@ -365,16 +310,20 @@ def check_stale(
     now=time.time,
     sleep=time.sleep,
     tcp: Callable[[str, int], bool] = _tcp_open,
+    running: Callable[[], bool] | None = None,
 ) -> CheckResult:
     r = CheckResult("stale", "Copia di Ultron in esecuzione")
     try:
-        candidates = list(procs())
+        # Reading how each program was started is slow: only when a copy is there.
+        candidates = list(procs()) if (running or win.ultron_running)() else []
     except Exception:
         candidates = []
     mine: list[Any] = []
     ages: list[float] = []
     for p in candidates:
         try:
+            if not p.name().lower().startswith("python"):
+                continue
             if "ultron.ultron_desktop" not in " ".join(p.cmdline()):
                 continue
             ages.append(now() - p.create_time())
@@ -548,7 +497,7 @@ def _check_provider(ctx: Context) -> CheckResult:
     return check_provider(ctx.env, ctx.http)
 
 
-@check("ollama", "Ollama e modello locale")
+@check("ollama", "Modello locale")
 def _check_ollama(ctx: Context) -> CheckResult:
     return check_ollama(ctx.env)
 
@@ -585,6 +534,9 @@ PRE_CHECKS: list[Callable[[Context], CheckResult]] = [
     _check_stale,
     _check_mic,
 ]
+# A blocked copy must be gone before Ultron starts. The rest is looked at meanwhile.
+BEFORE_LAUNCH = [_check_stale]
+WHILE_STARTING = [c for c in PRE_CHECKS if c is not _check_stale]
 
 
 WA_POLL_S = 20  # how long a "connecting" bridge gets before the row warns
@@ -648,8 +600,9 @@ def check_whatsapp(
         if state == "installing":  # npm is downloading: nothing to press yet
             return _wa_row(
                 "warn",
-                "Preparo WhatsApp: la prima volta servono alcuni minuti",
-                "Premi Riprova tra qualche minuto",
+                "Preparo WhatsApp: la prima volta serve un minuto o due",
+                "Il pulsante per collegarlo compare qui da solo",
+                detail="installing",
             )
         if state == "off":
             return _wa_row(
@@ -670,7 +623,7 @@ def check_whatsapp(
                 "WhatsApp non si è ancora collegato",
                 "Attendi un momento e premi Riprova",
             )
-        sleep(min(1, max(0, deadline - now())))
+        sleep(min(0.3, max(0, deadline - now())))
 
 
 def _relink_whatsapp(
@@ -803,7 +756,7 @@ def wait_service(
                 detail=_safe_tail(log_tail),
             )
             break
-        sleep(min(1, max(0, deadline - now())))
+        sleep(min(0.15, max(0, deadline - now())))
     on_update(result)
     return result
 

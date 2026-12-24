@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from ultron import notify, whatsapp_link
+from ultron import notify, stt_fast, whatsapp_link
 
 SELF = "39111@s.whatsapp.net"
 
@@ -262,16 +263,6 @@ def test_routes_status_and_qr(tmp_path, monkeypatch, link_env):
     assert c.get("/v1/whatsapp/qr", headers={"host": "evil.example"}).status_code == 403
 
 
-def test_channel_event_hook_consumes_messages():
-    from ultron.channels.whatsapp_baileys import WhatsAppBaileysChannel
-
-    seen, handled = [], []
-    ch = WhatsAppBaileysChannel(event_hook=seen.append)
-    ch.on_message(handled.append)
-    ch._handle_bridge_event({"type": "message", "jid": "a", "kind": "text"})
-    assert len(seen) == 1 and handled == []
-
-
 def _wait(cond, timeout=3.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -339,11 +330,9 @@ def test_factory_raises_state_error(tmp_path):
 
 
 def test_connect_sets_error_status(tmp_path):
-    from ultron.channels._stubs import ChannelStatus
-
     class Bad(FakeChannel):
         def status(self):
-            return ChannelStatus.ERROR
+            return "error"
 
     lk = whatsapp_link.Link(
         Bad, lambda *a: "", lambda p: "", home=tmp_path, threaded=False
@@ -458,10 +447,14 @@ def test_transcribe_with_fake_model(tmp_path, monkeypatch):
 
     class M:
         def transcribe(self, path, **kw):
-            return [_Seg(" ciao "), _Seg("mondo")], None
+            asked.update(kw, path=path)
+            return [_Seg(" ciao "), _Seg(""), _Seg("mondo")], None
 
-    monkeypatch.setattr(whatsapp_link, "_get_model", lambda: M())
+    asked: dict = {}
+    monkeypatch.setattr(stt_fast, "clip", lambda path: b"\0" * 32000)  # 2 seconds
+    monkeypatch.setattr(stt_fast, "shared_model", lambda: M())
     assert whatsapp_link._transcribe(str(f)) == "ciao mondo"
+    assert asked["temperature"] == 0.0 and asked["vad_filter"]  # as from the microphone
     assert not f.exists()
 
 
@@ -472,7 +465,7 @@ def test_transcribe_failure_returns_empty(tmp_path, monkeypatch):
     def boom():
         raise RuntimeError("no model")
 
-    monkeypatch.setattr(whatsapp_link, "_get_model", boom)
+    monkeypatch.setattr(stt_fast, "shared_model", boom)
     assert whatsapp_link._transcribe(str(f)) == "" and not f.exists()
 
 
@@ -876,12 +869,10 @@ def test_installing_state(link_env):
 
 
 def test_failed_install_ends_in_error(tmp_path):
-    from ultron.channels._stubs import ChannelStatus
-
     class Bad(FakeChannel):
         def connect(self):
             self.hook({"type": "status", "status": "installing"})
-            self.status_value = ChannelStatus.ERROR
+            self.status_value = "error"
 
     lk = whatsapp_link.Link(
         Bad, lambda *a: "", lambda p: "", home=tmp_path, threaded=False
@@ -957,6 +948,18 @@ def test_voice_note_folder_is_removed(link_env, tmp_path, jid):
     assert not folder.exists() and tmp_path.exists()
 
 
+def test_the_whole_qr_fits_on_a_laptop(monkeypatch, link_env):
+    """A real code has 239 characters. On a 1080 px screen at 125% a window of 730 px
+    ended under the taskbar, with a piece of the code."""
+    from ultron import whatsapp_qr as q
+
+    link = SimpleNamespace(status=lambda: {"state": "qr", "qr": "2@" + "Ab3/+=,x" * 30})
+    monkeypatch.setattr(whatsapp_link, "link", lambda: link)
+    png = _client().get("/v1/whatsapp/qr", headers={"host": "localhost"}).content
+    width = q.png_width(png)
+    assert 250 <= width * q.zoom_for(width) <= 420
+
+
 def test_qr_route_without_qrcode_names_the_command(monkeypatch, link_env):
     import sys
 
@@ -966,7 +969,7 @@ def test_qr_route_without_qrcode_names_the_command(monkeypatch, link_env):
     link_env.bridge_says({"type": "qr", "data": "QRDATA"})
     r = _client().get("/v1/whatsapp/qr", headers={"host": "localhost"})
     assert r.status_code == 503
-    assert "uv sync --extra desktop" in r.json()["detail"]
+    assert "uv sync" in r.json()["detail"]
     assert "Internal" not in r.json()["detail"]
 
 
@@ -974,7 +977,7 @@ def test_decide_installing_waits_without_the_60s_error():
     from ultron import whatsapp_qr as q
 
     v = q.decide({"state": "installing", "has_qr": False}, 100, False)
-    assert v.kind == "wait" and "alcuni minuti" in v.text
+    assert v.kind == "wait" and "un minuto o due" in v.text
     assert q.decide({"state": "installing"}, 301, False).kind == "wait"
 
 

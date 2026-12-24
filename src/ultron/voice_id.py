@@ -119,7 +119,11 @@ def ensure_model() -> bool:
 def _session():
     import onnxruntime as ort
 
-    return ort.InferenceSession(str(MODEL), providers=["CPUExecutionProvider"])
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2  # Whisper is working at the same time
+    # By default its threads keep a core each at 100% after every run, just in case.
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    return ort.InferenceSession(str(MODEL), options, providers=["CPUExecutionProvider"])
 
 
 def embed(audio: np.ndarray) -> np.ndarray:
@@ -133,20 +137,27 @@ def enroll(clips: list[np.ndarray]) -> None:
     mean = np.mean([embed(c) for c in clips], axis=0)
     DIR.mkdir(parents=True, exist_ok=True)
     np.save(PRINT, mean / np.linalg.norm(mean))
-    _owner.cache_clear()
 
 
 def forget() -> bool:
     """Delete the voiceprint (everyone is heard again). True if there was one."""
     had = PRINT.exists()
     PRINT.unlink(missing_ok=True)
-    _owner.cache_clear()
     return had
 
 
 @lru_cache(maxsize=1)
+def _load(file: str, changed: int) -> np.ndarray:
+    return np.load(file)
+
+
 def _owner() -> np.ndarray | None:
-    return np.load(PRINT) if PRINT.exists() else None
+    """The voiceprint as it is on disk now: the window teaches it to the server, and the
+    desktop app, another process, must notice."""
+    try:
+        return _load(str(PRINT), PRINT.stat().st_mtime_ns)
+    except OSError:
+        return None
 
 
 def active() -> bool:

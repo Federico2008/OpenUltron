@@ -58,7 +58,8 @@ def test_connected_uses_gcal(monkeypatch):
 def test_write_tools_not_connected(name, args, monkeypatch):
     monkeypatch.setattr(g, "connected", lambda: False)
     r = at.run(name, args, "")
-    assert "uv run python -m ultron.gcal_link connect" in r
+    # told as it is: the model must not look for another way to do it
+    assert "uv run python -m ultron.gcal_link connect" in r["final"]
 
 
 def test_add_creates(monkeypatch):
@@ -180,7 +181,7 @@ def test_expired_says_reconnect_not_ics(monkeypatch):
         ("update_calendar_event", {"event_id": "e1"}),
         ("delete_calendar_event", {"event_id": "e1"}),
     ):
-        assert at.run(name, args, "") == out
+        assert at.run(name, args, "") == {"final": out}
 
 
 def test_expired_with_ics_shows_events_and_says_google_expired(monkeypatch):

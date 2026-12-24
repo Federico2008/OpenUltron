@@ -112,3 +112,16 @@ def _split(body: str, mark: str) -> tuple[str, list[dict]]:
         frames.append(json.loads(line))
         text.append(tail)
     return "".join(text), frames
+
+
+def test_what_the_user_wrote_is_never_taken_for_an_echo(monkeypatch):
+    """The same question again looks like the answer just spoken: from the microphone
+    it is ignored, but written in the window it got no answer at all."""
+    from ultron.server import assistant_tools
+    from ultron.server import ultron_brain as brain
+
+    monkeypatch.setattr(assistant_tools, "is_own_echo", lambda text: True)
+    monkeypatch.setattr(brain, "_instant", lambda conv, said: "Eccomi.")
+    asked = [{"role": "user", "content": "chi ha vinto l'ultimo mondiale"}]
+    assert list(brain.reply_events("voice", asked)) == []
+    assert list(brain.reply_events("voice", asked, typed=True)) == ["Eccomi."]

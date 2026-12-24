@@ -2,8 +2,8 @@
 """Italian instant commands: the twin of ``ultron_brain._INSTANT``.
 
 ``patterns(b)`` takes the ultron_brain module so the actions reuse its helpers
-(``_pilot``, ``_vision``, ``_restart`` ...) without a circular import. Like the English
-list, every pattern is matched against the *whole* sentence (after the filler words are
+(``_pilot``, ``_vision``, ``_restart`` ...) without a circular import. The answers with
+data in them (weather, calendar, reminders) are in ``quick_it``. Like the English list, every pattern is matched against the *whole* sentence (after the filler words are
 stripped), so a compound request ("alza il volume e poi dimmi che tempo fa") never
 matches and goes to the cloud model. The English list stays active next to this one.
 
@@ -21,6 +21,8 @@ from types import ModuleType
 from typing import Any
 
 from ultron import lang
+from ultron.server import quick_it
+from ultron.server.pc_control import ITALIAN
 
 Rule = tuple[re.Pattern[str], Callable[[re.Match[str]], Any]]
 
@@ -34,24 +36,6 @@ _NEXT = r"(?:prossim[ao]|successiv[ao])"
 _PREV = r"(?:precedente|di\s+prima|scorsa)"
 _THIS = r"(?:questa|questo|la|il|quella|quel)"
 _PC = r"(?:pc|computer|portatile|laptop|schermo|sistema)"
-
-# Italian app names -> the alias pc_control knows (open_app).
-_APPS = {
-    "calcolatrice": "calc",
-    "blocco note": "notepad",
-    "blocconote": "notepad",
-    "esplora file": "explorer",
-    "esplora risorse": "explorer",
-    "gestione risorse": "explorer",
-    "impostazioni": "settings",
-    "gestione attività": "task manager",
-    "gestione attivita": "task manager",
-    "terminale": "terminal",
-    "prompt dei comandi": "cmd",
-    "pannello di controllo": "control panel",
-    "disegno": "paint",
-    "paint": "paint",
-}
 
 
 def _rx(pattern: str) -> re.Pattern[str]:
@@ -90,20 +74,22 @@ def _open_app(m: re.Match[str]) -> tuple[str, dict[str, Any]]:
         "",
         m["n"].lower().strip(),
     ).strip()
-    return ("open_app", {"name": _APPS.get(key, key)})
+    return ("open_app", {"name": ITALIAN.get(key, key)})
 
 
-def _status(m: re.Match[str]) -> tuple[str, dict[str, Any]] | None:
-    from ultron.server import self_dev
+def _mute(m: re.Match[str]) -> tuple[str, dict[str, Any]]:
+    """ "Metti il muto", "togli l'audio": off. "Togli il muto", "attiva l'audio": on."""
+    takes_away = re.match(r"togli|disattiva|spegni", m[0], re.I)
+    names_mute = re.search(r"muto|silenzioso", m[0], re.I)
+    names_sound = re.search(r"(?:ri)?attiva\s+|ripristina", m[0], re.I)
+    on = takes_away if names_mute else names_sound and not takes_away
+    return ("media_control", {"action": "unmute" if on else "mute"})
 
-    if not self_dev.activity():
-        return None  # nothing of Ultron's running: "stato" means something else
-    report = re.search(
-        r"\b(mostra\w*|apri|fammi\s+vedere|show|open)\b.*\b(rapporto|report)\b",
-        m[0],
-        re.I,
-    )
-    return ("self_dev", {"action": "report" if report else "status"})
+
+def _level(m: re.Match[str]) -> tuple[str, dict[str, Any]]:
+    words = {"zero": 0, "massimo": 100}  # and "a metà"
+    level = int(m["n"]) if m["n"] else words.get(m[0].lower().split()[-1], 50)
+    return ("media_control", {"action": "set_volume", "level": level})
 
 
 @functools.lru_cache(maxsize=4)
@@ -156,12 +142,6 @@ def patterns(b: ModuleType) -> list[Rule]:
             r"|ricarica\s+te\s+stess[oa]",
             lambda m: b._Local("restart", lambda: b._restart()),
         ),
-        rule(  # "quali test eseguiresti su te stesso?": describe them, don't start them
-            r"(?!.*\b(avanzamento|progress\w*|stato|risultat\w*|rapporto|report|percentuale)\b)"
-            r"(?=.*\b(quali|quale|cosa|elenca|elenco|spiega|descrivi)\b)"
-            r"(?=.*\b(test|regressione|controlli)\b).{5,300}",
-            lambda m: ("self_dev", {"action": "list"}),
-        ),
         rule(  # "controllo del sistema", "controlla il mio PC", "diagnostica il computer"
             r"(?:(?:fammi|fai|esegui|avvia|lancia)\s+(?:un|una|il|la|lo)?\s*)?"
             r"(?:(?:controllo|diagnostica|scansione|analisi|verifica|check)\s+(?:del\s+|dello\s+)?"
@@ -171,60 +151,17 @@ def patterns(b: ModuleType) -> list[Rule]:
             r"(?:sistema|pc|computer|portatile|laptop|hardware)(?:\s+(?:intero|completo))?"
             r"|(?:salute|stato)\s+del\s+(?:mio\s+)?(?:pc|computer|sistema))"
             r"(?:\s+(?:per\s+favore|ora|adesso|per\s+me))?",
-            lambda m: ("self_dev", {"action": "syscheck"}),
+            lambda m: ("system_check", {}),
         ),
-        rule(  # "a che punto siamo?", "il test è finito?", "mostrami il rapporto"
-            r"a\s+che\s+punto\s+(?:sei|siamo|[eè]\s+(?:il\s+lavoro|l"
-            + _A
-            + r"aggiornamento|il\s+test))"
-            r"|(?:qual\s+[eè]\s+)?lo\s+stato\s+(?:del\s+lavoro|dell"
-            + _A
-            + r"aggiornamento"
-            r"|di\s+self.?dev|del\s+test|dei\s+test)"
-            r"|come\s+va\s+(?:il\s+lavoro|l" + _A + r"aggiornamento)"
-            r"|(?:il\s+)?test\s+[eè]\s+(?:finito|terminato)"
-            r"|(?:qual\s+[eè]\s+)?l" + _A + r"avanzamento(?:\s+del\s+(?:lavoro|test))?"
-            r"|(?:mostra\w*|apri|fammi\s+vedere)\s+(?:il\s+)?(?:rapporto|report)"
-            r"(?:\s+del\s+(?:lavoro|test))?"
-            r"(?:\s+(?:per\s+favore|ora|adesso))?\??",
-            _status,
-        ),
-        rule(  # "esegui un test su te stesso"
-            r"(?=.*\b(test|regressione|collaudo|autotest)\b)"
-            r"(?=.*\b(te\s+stess[oa]|su\s+di\s+te|il\s+tuo\s+codice|tuo\s+codice)\b).{5,300}",
-            lambda m: ("self_dev", {"action": "test"}),
-        ),
-        rule(  # "Ultron, voglio questa funzione dentro di te: ..."
-            r"(?=.*\b(dentro\s+di\s+te|dentro\s+te|in\s+te\s+stess[oa]|(?:a|su|per)\s+te\s+stess[oa]"
-            r"|il\s+tuo\s+codice|migliorati|modificati|(?:la\s+)?(?:tua\s+)?(?:app\s+desktop"
-            r"|interfaccia|hud))\b)"
-            r"(?=.*\b(voglio|aggiungi|aggiungere|costruisci|crea|dammi|implementa"
-            r"|funzionalit[aà]|cambia|modifica)\b).{10,500}",
-            lambda m: ("self_dev", {"action": "start", "request": m.group(0)}),
-        ),
-        rule(
-            # not plain "vai"/"procedi": those answer other questions while a plan waits
-            r"(?:s[iì],?\s+)?(?:vai\s+con(?:\s+il)?\s+codice|vai\s+col\s+codice|costruiscilo"
-            r"|(?:inizia|comincia)\s+a\s+programmare)"
-            r"(?:\s+pure)?",
-            lambda m: b._self_dev_go(m),
-        ),
-        rule(
-            r"(?:s[iì],?\s+)?(?:applica|installa|integra|unisci)(?:lo|la)"
-            r"(?:\s+(?:ora|adesso))?"
-            r"|(?:s[iì],?\s+)?(?:applica|installa|integra|unisci)\s+(?:la\s+modifica|le\s+modifiche"
-            r"|quella\s+modifica|il\s+cambiamento)(?:\s+(?:ora|adesso))?",
-            lambda m: ("self_dev", {"action": "apply"}),
-        ),
-        rule(
-            r"(?:ferma|annulla|interrompi|stoppa)\s+(?:la\s+programmazione|il\s+codice"
-            r"|la\s+modifica(?:\s+(?:del|al)\s+codice)?|il\s+self.?dev|lo\s+sviluppo)",
-            lambda m: ("self_dev", {"action": "stop"}),
-        ),
-        rule(
-            r"come\s+(?:va|sta\s+andando|procede)\s+(?:la\s+programmazione|il\s+codice"
-            r"|la\s+modifica|il\s+self.?dev|lo\s+sviluppo)\??",
-            lambda m: ("self_dev", {"action": "status"}),
+        rule(  # "cosa occupa la RAM?", "quanta memoria stai usando?"
+            r"(?:(?:che\s+)?cosa|chi|quali\s+programmi|quale\s+programma)\s+(?:mi\s+)?"
+            r"(?:st(?:a|anno)\s+)?(?:occup\w+|usa\w*|consum\w+|mangi\w+)\s+"
+            r"(?:tutta\s+|tanta\s+)?(?:la\s+)?(?:mia\s+)?(?:ram|memoria)"
+            r"|quanta\s+(?:ram|memoria)\s+(?:(?:st(?:ai|o)\s+)?us\w+|occup\w+|[eè]\s+occupata"
+            r"|[eè]\s+in\s+uso)"
+            r"|(?:fammi\s+(?:il\s+)?|mostra\w*\s+(?:il\s+)?)?rapporto\s+(?:della\s+|sulla\s+)?"
+            r"(?:ram|memoria)",
+            lambda m: ("ram_report", {}),
         ),
         rule(
             r"(?:che|quale)\s+or[ae]\s+(?:sono|[eè])(?:\s+(?:adesso|ora))?"
@@ -241,8 +178,9 @@ def patterns(b: ModuleType) -> list[Rule]:
             lambda m: lang.date_text(datetime.now()),
         ),
         rule(
-            rf"(?:(?:imposta|metti|porta|regola)\s+)?(?:il\s+)?volume\s+(?:(?:a|al|su|allo)\s*)?{_N}",
-            lambda m: ("media_control", {"action": "set_volume", "level": int(m["n"])}),
+            r"(?:(?:imposta|metti|porta|regola|alza|abbassa)\s+)?(?:il\s+)?volume\s+"
+            rf"(?:(?:(?:a|al|su|allo|fino\s+al?)\s*)?{_N}|a\s+zero|a\s+met[aà]|al\s+massimo)",
+            _level,
         ),
         rule(
             rf"(?:alza|aumenta|incrementa|innalza){_POCO}\s+(?:il\s+)?volume{_POCO}"
@@ -260,7 +198,7 @@ def patterns(b: ModuleType) -> list[Rule]:
             r"muto|muta|silenzia(?:\s+(?:il\s+)?(?:pc|computer|audio|suono))?"
             rf"|(?:attiva|disattiva|metti|togli|togliere|riattiva)\s+(?:il\s+)?(?:muto|silenzioso)"
             rf"|(?:togli|spegni|disattiva|attiva|riattiva|ripristina)\s+{mute_obj}",
-            lambda m: ("media_control", {"action": "mute"}),
+            _mute,
         ),
         rule(  # The media key also pauses a web video with sound.
             r"(?:(?:pausa|metti\s+(?:in\s+)?pausa|riprendi|riproduci|play|pause)"
@@ -340,10 +278,36 @@ def patterns(b: ModuleType) -> list[Rule]:
             r"(?:umanoide|umana)",
             lambda m: ("sentinel_mode", {"on": True}),
         ),
+        rule(quick_it.WEATHER, lambda m: quick_it.weather(m)),
+        rule(quick_it.AGENDA, lambda m: quick_it.agenda(m["day"])),
+        rule(quick_it.REMINDERS, lambda m: quick_it.reminders()),
+        rule(
+            quick_it.TIMER,
+            lambda m: b._Local("set_reminder", lambda: quick_it.timer(m)),
+        ),
+        rule(
+            quick_it.REMIND_IN,
+            lambda m: b._Local("set_reminder", lambda: quick_it.remind_in(m)),
+        ),
+        rule(
+            quick_it.REMIND_AT,
+            lambda m: b._Local("set_reminder", lambda: quick_it.remind_at(m)),
+        ),
+        rule(
+            quick_it.REMIND_AT_2,
+            lambda m: b._Local("set_reminder", lambda: quick_it.remind_at(m)),
+        ),
+        rule(
+            quick_it.WAKE, lambda m: b._Local("set_reminder", lambda: quick_it.wake(m))
+        ),
         rule(
             r"(?:apri|avvia|lancia|esegui)\s+"
             + _ART
             + r"(?P<n>[a-z0-9][a-z0-9 àèéìòù]{1,30})",
             _open_app,
+        ),
+        rule(  # asks for a yes first, like the model does
+            r"(?:chiudi|termina)\s+" + _ART + r"(?P<n>[a-z0-9][a-z0-9 àèéìòù]{1,30})",
+            lambda m: ("close_app", _open_app(m)[1]),
         ),
     ]

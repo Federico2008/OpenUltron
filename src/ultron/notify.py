@@ -1,14 +1,12 @@
 """Send Ultron notifications to the user's own channels, with dedup and expiry.
 
-Every message starts with "🤖 ". Channels register a sender with ``register``;
-Telegram registers itself when ``TELEGRAM_BOT_TOKEN`` is set. Nothing here ever
-raises: a failing channel just means ``notify`` returns False.
+Every message starts with "🤖 ". Channels register a sender with ``register``. Nothing
+here ever raises: a failing channel just means ``notify`` returns False.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
 from collections.abc import Callable
@@ -26,18 +24,6 @@ _dedup_lock = threading.Lock()
 
 def register(name: str, sender: Sender) -> None:
     _senders[name] = sender
-
-
-def _telegram_sender(text: str) -> bool:
-    from ultron.server import assistant_tools
-
-    assistant_tools._telegram(text)
-    return True
-
-
-def _ensure_telegram() -> None:
-    if os.environ.get("TELEGRAM_BOT_TOKEN", "").strip():
-        _senders.setdefault("telegram", _telegram_sender)
 
 
 def notify(
@@ -60,7 +46,6 @@ def notify(
 
         if due is not None and now() > due:
             return False
-        _ensure_telegram()
         if not _senders:  # nobody to send it to: the key stays free for later
             return False
         if key is not None:
@@ -99,8 +84,8 @@ def background(
     *,
     due: float | None = None,
 ) -> None:
-    """``notify`` from a daemon thread: Telegram can block for 15 s, and the
-    caller (an answer, Pilot) must not wait. Never raises."""
+    """``notify`` from a daemon thread: sending can take seconds, and the caller (an
+    answer, Pilot) must not wait. Never raises."""
 
     kw: dict = {"key": key}
     if due is not None:

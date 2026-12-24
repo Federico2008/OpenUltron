@@ -117,7 +117,8 @@ def test_click_reports_whether_the_page_changed(monkeypatch):
             [d._El("Mute", "Button", 5, 5, False)],
         ]
     )
-    monkeypatch.setattr(d, "_window", lambda app: NS(NativeWindowHandle=1, Name="Edge"))
+    edge = NS(NativeWindowHandle=1, Name="Edge", ClassName="Chrome_WidgetWin_1")
+    monkeypatch.setattr(d, "_window", lambda app: edge)
     monkeypatch.setattr(d, "_snapshot", lambda w, fresh=False: next(pages))
     monkeypatch.setattr(d, "focus", lambda h: True)
     monkeypatch.setattr(d, "click_at", lambda *a, **k: None)
@@ -130,7 +131,7 @@ def test_click_reports_whether_the_page_changed(monkeypatch):
         + [[d._El("New issue", "Button", 5, 5, False)]]
     )
     assert "; the page changed" in d.execute("click", {"name": "Issues", "at": [5, 5]})
-    pages = iter([[d._El("Play", "Button", 5, 5, False)]] * 6)  # before + 5 looks
+    pages = iter([[d._El("Play", "Button", 5, 5, False)]] * 7)  # before + 6 looks
     assert "nothing on the page changed" in d.execute(
         "click", {"name": "Play", "at": [5, 5]}
     )
@@ -320,7 +321,8 @@ def test_a_round_where_one_click_worked_is_not_doubted(monkeypatch):
 
 def test_a_click_that_opens_a_dialog_says_so(monkeypatch):
     opened = iter([set(), {"Open"}])
-    monkeypatch.setattr(d, "_window", lambda app: NS(NativeWindowHandle=1, Name="Edge"))
+    edge = NS(NativeWindowHandle=1, Name="Edge", ClassName="Chrome_WidgetWin_1")
+    monkeypatch.setattr(d, "_window", lambda app: edge)
     monkeypatch.setattr(
         d, "_snapshot", lambda w, fresh=False: [d._El("Reel", "Button", 5, 5, False)]
     )
@@ -396,17 +398,15 @@ def test_look_tries_the_preferred_model_first(monkeypatch):
 
     tried = []
     monkeypatch.setattr(v, "jpeg_b64", lambda s: s)
-    monkeypatch.setattr(
-        "ultron.server.cloud_router._load_keys",
-        lambda: {"NVIDIA_API_KEY": "k", "OPENROUTER_API_KEY": "k"},
-    )
+    monkeypatch.setenv("NVIDIA_API_KEY", "k")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     monkeypatch.setattr(v, "_DOWN", {})
 
     def post(url, **kw):
         tried.append(kw["json"]["model"])
         raise RuntimeError("offline")
 
-    monkeypatch.setattr(v.httpx, "post", post)
+    monkeypatch.setattr(v.net, "client", lambda: NS(post=post))
     assert v.look("x", "q", prompt="p", local=False, prefer="nano-omni") == ""
     assert "nano-omni" in tried[0] and len(tried) == len(v.CLOUD)
 
@@ -433,7 +433,8 @@ def test_a_text_box_named_post_is_typed_into_but_a_post_button_waits_for_yes(
         d._El("Post body text field", "Edit", 5, 5, False),
         d._El("Post", "Button", 9, 9, False),
     ]
-    monkeypatch.setattr(d, "_window", lambda app: NS(NativeWindowHandle=1, Name="Edge"))
+    edge = NS(NativeWindowHandle=1, Name="Edge", ClassName="Chrome_WidgetWin_1")
+    monkeypatch.setattr(d, "_window", lambda app: edge)
     monkeypatch.setattr(d, "_snapshot", lambda w, fresh=False: els)
     monkeypatch.setattr(d, "aim", lambda el: None)
     monkeypatch.setattr(d, "execute", lambda action, payload: f"did {payload['name']}")

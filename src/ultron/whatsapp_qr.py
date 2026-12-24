@@ -24,14 +24,12 @@ QR_TRIES = 3  # codes in a row without an image: something is missing
 TARGET_PX = 320  # small codes are enlarged by an integer zoom up to about this
 
 HOW_TO = "Apri WhatsApp > Dispositivi collegati > Collega un dispositivo"
-SYNC_COMMAND = (
-    "uv sync --extra desktop --extra voice --extra ultron-desktop --extra browser"
-)
+SYNC_COMMAND = "uv sync"
 NO_IMAGE = (
     "Non riesco a mostrare il codice QR: forse manca un componente di Ultron. "
     f"Chiudi Ultron e nella sua cartella esegui:\n{SYNC_COMMAND}\nPoi riavvialo."
 )
-INSTALLING = "Preparo WhatsApp: la prima volta servono alcuni minuti."
+INSTALLING = "Preparo WhatsApp: la prima volta serve un minuto o due."
 
 
 @dataclass(frozen=True)

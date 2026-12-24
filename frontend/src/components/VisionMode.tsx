@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type MutableRefObject, type PointerEvent as RPointerEvent } from 'react';
-import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useRef, useState, type PointerEvent as RPointerEvent, type RefObject } from 'react';
+import { IN_APP, visionFrame } from '../lib/vision';
 
 // Vision mode: the webcam fills the HUD like a camera viewfinder. Asking a question
 // sends that moment's frame (never a video, never saved). While Ultron drives the PC
-// the camera floats in a small always-on-top window (Document Picture-in-Picture,
-// like Teams), or inside the HUD where that API is missing.
+// the desktop app shrinks the whole window to a small camera that stays on top; in a
+// normal browser tab the camera floats inside the page.
 //
 // On the video, only what helps: Lens-style brackets around the object you hold up,
 // your fingertips, and a hold-to-confirm ring for the two gestures. Hand tracking and
@@ -13,21 +13,14 @@ import { createPortal } from 'react-dom';
 type Pt = [number, number];
 type Hand = { pts: Pt[]; gesture: string; score: number };
 type Obj = { label: string; score: number; box: [number, number, number, number] };
-type Float = 'none' | 'pip' | 'page' | 'app';
-type DocPip = { requestWindow(o: { width: number; height: number }): Promise<Window> };
+export type Float = 'none' | 'page' | 'app';
 export type VisionGesture = 'stop' | 'ask';
-
-/** Opened by the desktop app (?app=1): it floats this whole window small and on top. */
-export const IN_APP = new URLSearchParams(location.search).has('app');
-
-/** The current camera frame as a JPEG data URL, or null when vision mode is off. */
-export const visionFrame: { grab: () => string | null } = { grab: () => null };
 
 // The two gestures. A gesture counts once it is seen in 4 of the last 6 frames with
 // score >= 0.6 from a hand close to the camera, then held for `hold` ms.
 const GESTURES: Record<string, { action: VisionGesture; label: string; done: string; hold: number; whenBusy: boolean }> = {
-  Open_Palm: { action: 'stop', label: '✋ Hold to stop', done: 'Stopped', hold: 600, whenBusy: true },
-  Pointing_Up: { action: 'ask', label: '☝ Hold to ask', done: 'Looking…', hold: 900, whenBusy: false },
+  Open_Palm: { action: 'stop', label: '✋ Tieni ferma: mi fermo', done: 'Fermo', hold: 600, whenBusy: true },
+  Pointing_Up: { action: 'ask', label: '☝ Tieni: guardo', done: 'Guardo…', hold: 900, whenBusy: false },
 };
 const TIPS = [4, 8, 12, 16, 20];
 
@@ -47,7 +40,7 @@ export function VisionMode({
   onExit: () => void;
   onGesture: (g: VisionGesture) => void;
   onFloat: (f: Float) => void;
-  miniRef: MutableRefObject<(() => void) | null>;
+  miniRef: RefObject<(() => void) | null>;
   /** Ultron is thinking or speaking: the open palm stops it. */
   busy: boolean;
 }) {
@@ -57,7 +50,6 @@ export function VisionMode({
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [error, setError] = useState('');
   const [float, setFloatState] = useState<Float>('none');
-  const [pip, setPip] = useState<Window | null>(null);
   const [track, setTrack] = useState(true);
   const [trackState, setTrackState] = useState<'loading' | 'on' | 'failed'>('loading');
   const [pos, setPos] = useState({ x: 0, y: 0 });
@@ -84,7 +76,7 @@ export function VisionMode({
         if (dead) s.getTracks().forEach((t) => t.stop());
         else setStream((mine = s));
       })
-      .catch((e: Error) => setError(`Camera unavailable: ${e.message}`));
+      .catch((e: Error) => setError(`Fotocamera non disponibile: ${e.message}`));
     return () => {
       dead = true;
       mine?.getTracks().forEach((t) => t.stop());
@@ -118,66 +110,19 @@ export function VisionMode({
   }, []);
 
   // ---------------------------------------------------------------- floating mini
-  const mini = useCallback(async () => {
-    if (IN_APP) {
-      setFloat('app'); // the desktop app shrinks this window to a draggable, always-on-top camera
-      return;
-    }
-    const dpip = (window as Window & { documentPictureInPicture?: DocPip }).documentPictureInPicture;
-    if (dpip) {
-      try {
-        const w = await dpip.requestWindow({ width: 360, height: 236 });
-        const st = w.document.createElement('style');
-        st.textContent = PIP_CSS;
-        w.document.head.append(st);
-        w.document.title = 'Ultron vision';
-        w.addEventListener('pagehide', () => {
-          setPip(null);
-          setFloat('none');
-        });
-        setPip(w);
-        setFloat('pip');
-        return;
-      } catch {
-        /* needs a click (not a voice command): float inside the window instead */
-      }
-    }
-    setPos({ x: window.innerWidth - 340, y: window.innerHeight - 250 });
-    setFloat('page');
+  const mini = useCallback(() => {
+    if (!IN_APP) setPos({ x: window.innerWidth - 340, y: window.innerHeight - 250 });
+    setFloat(IN_APP ? 'app' : 'page');
   }, [setFloat]);
 
-  const full = useCallback(() => {
-    pip?.close();
-    setPip(null);
-    setFloat('none');
-  }, [pip, setFloat]);
-
   useEffect(() => {
-    miniRef.current = () => void mini();
+    miniRef.current = mini;
     return () => {
       miniRef.current = null;
     };
   }, [mini, miniRef]);
 
-  useEffect(() => () => pip?.close(), [pip]);
   useEffect(() => () => onFloat('none'), [onFloat]);
-
-  // Chrome/Edge open the floating window by themselves when you switch away (best effort).
-  useEffect(() => {
-    const action = 'enterpictureinpicture' as MediaSessionAction;
-    try {
-      navigator.mediaSession.setActionHandler(action, () => void mini());
-    } catch {
-      /* not supported here: the Mini button still works */
-    }
-    return () => {
-      try {
-        navigator.mediaSession.setActionHandler(action, null);
-      } catch {
-        /* same */
-      }
-    };
-  }, [mini]);
 
   const drag = (e: RPointerEvent<HTMLDivElement>) => {
     if (float !== 'page' || (e.target as HTMLElement).closest('button')) return;
@@ -258,11 +203,20 @@ export function VisionMode({
     }, 66);
 
     let raf = 0;
+    let blank = true;
+    let acc = '';
     const draw = () => {
       raf = requestAnimationFrame(draw);
       const c = canvasRef.current;
       const v = videoRef.current;
       if (!c || !v?.videoWidth) return;
+      const now = performance.now();
+      const fresh = now - seenAt < 400;
+      // nothing to mark: leave the empty canvas alone
+      const empty = !(fresh && (obj || hands.length)) && !(flash && now < flash.until);
+      if (empty && blank) return;
+      if (blank) acc = getComputedStyle(c).getPropertyValue('--acc').trim() || '#ff2a2a';
+      blank = empty;
       const dpr = window.devicePixelRatio || 1;
       const cw = c.clientWidth;
       const ch = c.clientHeight;
@@ -278,11 +232,8 @@ export function VisionMode({
       const oy = (ch - v.videoHeight * k) / 2;
       const X = (x: number) => cw - (ox + x * v.videoWidth * k);
       const Y = (y: number) => oy + y * v.videoHeight * k;
-      const now = performance.now();
-      const fresh = now - seenAt < 400;
-      const acc = getComputedStyle(c).getPropertyValue('--acc').trim() || '#ff2a2a';
 
-      // Object: Lens-style corner brackets and a label.
+      // Object: Lens-style corner brackets.
       if (obj && fresh) {
         const [bx, by, bw, bh] = obj.box;
         const [x1, y1, x2, y2] = ease('obj', [X(bx + bw), Y(by), X(bx), Y(by + bh)], 0.3);
@@ -300,7 +251,6 @@ export function VisionMode({
           g.lineTo(cx + sx * L, cy);
         }
         g.stroke();
-        chip(g, obj.label.replace(/^./, (s) => s.toUpperCase()), x1, y1 - 12, 'left');
         g.restore();
       } else delete sm.obj;
 
@@ -344,7 +294,7 @@ export function VisionMode({
         g.arc(palm[0], palm[1], 42, -Math.PI / 2, -Math.PI / 2 + p * Math.PI * 2);
         g.stroke();
         g.restore();
-        chip(g, spec.label, palm[0], palm[1] - 60, 'center');
+        chip(g, spec.label, palm[0], palm[1] - 60);
         if (p >= 1) {
           gestureRef.current(spec.action);
           flash = { text: spec.done, until: now + 1200 };
@@ -353,7 +303,7 @@ export function VisionMode({
           hist.length = 0;
         }
       }
-      if (flash && now < flash.until && palm) chip(g, `✓ ${flash.text}`, palm[0], palm[1] - 60, 'center', acc);
+      if (flash && now < flash.until && palm) chip(g, `✓ ${flash.text}`, palm[0], palm[1] - 60, acc);
     };
     draw();
     return () => {
@@ -363,7 +313,7 @@ export function VisionMode({
     };
   }, [track, stream]);
 
-  const trackLabel = !track ? 'Gestures off' : trackState === 'on' ? 'Gestures on' : trackState === 'failed' ? 'Gestures failed' : 'Gestures loading…';
+  const trackLabel = !track ? 'Gesti spenti' : trackState === 'on' ? 'Gesti attivi' : trackState === 'failed' ? 'Gesti non disponibili' : 'Carico i gesti…';
 
   return (
     <>
@@ -373,7 +323,7 @@ export function VisionMode({
         style={float === 'page' ? { left: pos.x, top: pos.y } : undefined}
         onPointerDown={drag}
         role="region"
-        aria-label="Vision mode camera"
+        aria-label="Fotocamera della modalità visione"
       >
         <video
           ref={(v) => {
@@ -386,56 +336,42 @@ export function VisionMode({
         />
         <canvas ref={canvasRef} className="jv-vis-marks" aria-hidden />
         <div className="jv-vis-badge">
-          <span /> VISION · {stream ? 'camera on' : error ? 'no camera' : 'starting camera'}
+          <span /> VISIONE · {stream ? 'fotocamera accesa' : error ? 'nessuna fotocamera' : 'accendo la fotocamera'}
         </div>
         <div className="jv-vis-bar">
           {float === 'none' ? (
-            <button onClick={() => void mini()} title="Float the camera over other apps while Ultron works">
-              ⧉ Mini
+            <button onClick={mini} title="La fotocamera resta piccola sopra le altre finestre">
+              ⧉ Riduci
             </button>
           ) : (
-            <button onClick={full}>⤢ Full screen</button>
+            <button onClick={() => setFloat('none')}>⤢ Ingrandisci</button>
           )}
           {float === 'none' && (
-            <button onClick={() => setTrack((t) => !t)} aria-pressed={track} title="Hand gestures and object labels">
+            <button onClick={() => setTrack((t) => !t)} aria-pressed={track} title="Gesti della mano e riquadro sugli oggetti">
               {trackLabel}
             </button>
           )}
-          <button onClick={onExit}>✕ Exit vision</button>
+          <button onClick={onExit}>✕ Esci</button>
         </div>
         {float === 'none' && track && trackState === 'on' && (
           <div className="jv-vis-help" aria-hidden>
-            <span>✋ hold while I talk: stop</span>
-            <span>☝ hold: “what is this?”</span>
+            <span>✋ mentre parlo: mi fermo</span>
+            <span>☝ tieni il dito alzato: “che cos’è?”</span>
           </div>
         )}
         {error && <p className="jv-vis-err">{error}</p>}
       </div>
-      {track && <iframe ref={frameRef} src="/vision-tracker/index.html" sandbox="allow-scripts" title="Vision tracker" hidden />}
-      {pip &&
-        createPortal(
-          <div className="pip">
-            <video ref={attach} autoPlay muted playsInline />
-            <div className="pip-badge">
-              <span /> ULTRON · VISION
-            </div>
-            <div className="pip-bar">
-              <button onClick={full}>⤢ Back</button>
-              <button onClick={onExit}>✕</button>
-            </div>
-          </div>,
-          pip.document.body,
-        )}
+      {track && <iframe ref={frameRef} src="/vision-tracker/index.html" sandbox="allow-scripts" title="Riconoscimento dei gesti" hidden />}
     </>
   );
 }
 
 /** A small rounded label drawn on the canvas (never mirrored, so text reads right). */
-function chip(g: CanvasRenderingContext2D, text: string, x: number, y: number, align: 'left' | 'center', bg = 'rgba(8,8,12,.78)') {
+function chip(g: CanvasRenderingContext2D, text: string, x: number, y: number, bg = 'rgba(8,8,12,.78)') {
   g.save();
   g.font = '600 14px system-ui, sans-serif';
   const w = g.measureText(text).width + 22;
-  const left = align === 'center' ? x - w / 2 : x;
+  const left = x - w / 2;
   g.fillStyle = bg;
   g.beginPath();
   g.roundRect(left, y - 15, w, 28, 14);
@@ -469,7 +405,6 @@ const CSS = `
 .jv-vis-help span{padding:6px 12px;border-radius:999px;background:rgba(0,0,0,.5);color:#fff;font:500 12px system-ui;width:max-content}
 @keyframes jvVisFade{0%,80%{opacity:1}100%{opacity:0}}
 .jv-vis-err{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:3;color:#fff;background:rgba(0,0,0,.7);padding:14px 18px;border-radius:12px}
-.jv-vis-pip{visibility:hidden}
 .jv-vis-app::after{display:none}
 .jv-vis-app .jv-vis-badge{top:8px;font-size:9px}
 .jv-vis-app .jv-vis-bar{top:auto;bottom:8px}
@@ -480,15 +415,4 @@ const CSS = `
 .jv-vis-page .jv-vis-badge{top:8px;font-size:9px}
 .jv-vis-page .jv-vis-bar{top:auto;bottom:8px}
 .jv-vis-page .jv-vis-bar button{padding:5px 10px;font-size:11px}
-`;
-
-const PIP_CSS = `
-html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:system-ui,sans-serif}
-.pip,.pip video{position:absolute;inset:0;width:100%;height:100%}
-.pip video{object-fit:cover;transform:scaleX(-1)}
-.pip-badge{position:absolute;left:8px;top:8px;display:flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;
-  background:rgba(0,0,0,.55);color:#fff;font-size:10px;font-weight:700;letter-spacing:.12em}
-.pip-badge span{width:7px;height:7px;border-radius:50%;background:#ff2a2a;box-shadow:0 0 8px #ff2a2a}
-.pip-bar{position:absolute;right:8px;bottom:8px;display:flex;gap:6px}
-.pip-bar button{padding:5px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.3);background:rgba(10,10,14,.75);color:#fff;font-size:12px;cursor:pointer}
 `;

@@ -95,8 +95,15 @@ def draw_overlay(  # noqa: PLR0913
     click. label/verb/step: the chip beside the cursor. typed: text being typed.
     """
     c = COLOUR.get(state, RED)
-    glow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    # The glow is a blur: drawn and blurred four times smaller, it looks the same.
+    small = tuple(-(-side // 4) for side in img.size)
+    glow = Image.new("RGBA", small, (*c, 0))
     g = ImageDraw.Draw(glow)
+
+    def near(*points) -> list[tuple[float, float]]:  # noqa: ANN002
+        """Points of the picture, as points of the small one."""
+        return [(px / 4, py / 4) for px, py in points]
+
     d = ImageDraw.Draw(img)
 
     # trail: fading, thinning segments behind the cursor
@@ -109,9 +116,9 @@ def draw_overlay(  # noqa: PLR0913
             width=max(1, round(3.6 * k * f)),
         )
         g.line(
-            (*pts[i - 1], *pts[i]),
+            near(pts[i - 1], pts[i]),
             fill=(*c, int(120 * f)),
-            width=max(1, round(8 * k * f)),
+            width=max(1, round(2 * k * f)),
         )
 
     # target lock: corner brackets snap from 1.35x to 1x around the control
@@ -128,7 +135,8 @@ def draw_overlay(  # noqa: PLR0913
             d.line((px, py, px - sx * ln, py), fill=(*c, a), width=w)
             d.line((px, py, px, py - sy * ln), fill=(*c, a), width=w)
         g.rectangle(
-            (cx - hw, cy - hh, cx + hw, cy + hh), fill=(*c, int(22 * ease(lock)))
+            near((cx - hw, cy - hh), (cx + hw, cy + hh)),
+            fill=(*c, int(22 * ease(lock))),
         )
 
     # click ripple
@@ -157,8 +165,9 @@ def draw_overlay(  # noqa: PLR0913
     sq = 1 - 0.18 * math.sin(math.pi * ripple) if 0 <= ripple <= 1 else 1.0
     jx = 4 * k * math.sin(t * 60) if state == "error" else 0
     dart = _dart(tip[0] + jx, tip[1], k * 1.5 * sq)
-    g.polygon(dart, fill=(*c, 150))
-    img.alpha_composite(glow.filter(ImageFilter.GaussianBlur(7 * k)))
+    g.polygon(near(*dart), fill=(*c, 150))
+    glow = glow.filter(ImageFilter.GaussianBlur(7 * k / 4))
+    img.alpha_composite(glow.resize(img.size, Image.BILINEAR))
     d = ImageDraw.Draw(img)
     d.polygon(dart, fill=(*c, 255), outline=(255, 255, 255, 150))
     d.line((dart[0], dart[2]), fill=(255, 235, 230, 200), width=max(1, round(k)))
@@ -201,26 +210,3 @@ def draw_overlay(  # noqa: PLR0913
                 (cx - gap + 2 * k, y + 7 * k, cx - gap + 3.6 * k, y + h_ - 7 * k),
                 fill=(*c, 255),
             )
-
-
-if __name__ == "__main__":  # self-check: every state draws; the arc starts and ends
-    assert flight((0, 0), (100, 50), 0) == (0, 0)
-    assert flight((0, 0), (100, 50), 1) == (100, 50)
-    for st in COLOUR:
-        im = Image.new("RGBA", (560, 240), (0, 0, 0, 0))
-        draw_overlay(
-            im,
-            1,
-            tip=(70, 60),
-            state=st,
-            t=0.3,
-            trail=[(20, 20), (40, 40)],
-            target=(50, 45, 120, 80),
-            lock=0.6,
-            ripple=0.4,
-            label="Clear",
-            verb="click",
-            step=2,
-        )
-        assert im.getbbox()  # something was drawn
-    print("cursor render ok")

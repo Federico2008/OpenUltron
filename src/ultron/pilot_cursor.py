@@ -16,7 +16,6 @@ import logging
 import threading
 import time
 
-import numpy as np
 from PIL import Image
 
 from ultron import cursor_render as cr
@@ -25,8 +24,9 @@ logger = logging.getLogger(__name__)
 
 BOX = (560, 240)  # the window, at 100 % scale
 TIP = (70, 60)  # where the dart's tip sits inside it
-LINGER_S = 2.5  # the "done" chip stays this long after a run
+REST_S = 20  # unseen for this long, the overlay goes away; the next run starts it anew
 _thread: threading.Thread | None = None
+_lock = threading.Lock()
 
 
 class _BMI(ctypes.Structure):  # BITMAPINFOHEADER (no colour table for 32-bit)
@@ -57,9 +57,20 @@ class _Blend(ctypes.Structure):
 def start() -> None:
     """Start the overlay thread once; it shows itself only while Pilot works."""
     global _thread
-    if _thread is None or not _thread.is_alive():
-        _thread = threading.Thread(target=_run, daemon=True, name="pilot-cursor")
-        _thread.start()
+    with _lock:
+        if _thread is None or not _thread.is_alive():
+            _thread = threading.Thread(target=_run, daemon=True, name="pilot-cursor")
+            _thread.start()
+
+
+def _over() -> bool:
+    """Unseen for a while: from here on, start() starts a new thread."""
+    global _thread
+    with _lock:
+        if _visible():
+            return False
+        _thread = None
+        return True
 
 
 def _visible() -> bool:
@@ -79,6 +90,11 @@ def _run() -> None:
         _loop()
     except Exception:  # never take the server down for a drawing problem
         logger.warning("Pilot cursor stopped", exc_info=True)
+
+
+def _pixels(img: Image.Image) -> bytes:
+    """The picture as Windows wants it: blue first, colours multiplied by alpha."""
+    return img.convert("RGBa").tobytes("raw", "BGRa")
 
 
 def _loop() -> None:  # noqa: PLR0915
@@ -108,7 +124,7 @@ def _loop() -> None:  # noqa: PLR0915
     size, origin = w.SIZE(bw, bh), w.POINT(0, 0)
 
     trail: collections.deque[tuple[float, float]] = collections.deque(maxlen=14)
-    shown = False
+    shown, seen, drawn = False, time.monotonic(), None
     msg = w.MSG()
     while True:
         while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
@@ -119,8 +135,11 @@ def _loop() -> None:  # noqa: PLR0915
                 u32.ShowWindow(hwnd, 0)
                 shown = False
                 trail.clear()
+            if time.monotonic() - seen > REST_S and _over():
+                break
             time.sleep(0.05)
             continue
+        seen = time.monotonic()
 
         c, now = dc.CURSOR, time.time()
         x, y = c["x"], c["y"]
@@ -135,6 +154,15 @@ def _loop() -> None:  # noqa: PLR0915
             state = "idle"
         target = c["target"]
         lock = min(1.0, (now - c["target_t"]) / 0.25) if target else 0.0
+
+        moving = state in ("flying", "click", "thinking") or len(trail) > 1
+        caret = bool(c["typed"]) and (now * 2) % 1 < 0.6
+        look = (x, y, state, target, lock, c["label"], c["verb"], c["step"])
+        look += (c["typed"], caret)
+        if shown and look == drawn and not moving and state != "error":
+            time.sleep(1 / 20)  # the same picture is already there
+            continue
+        drawn = look
 
         ox, oy = x - tx, y - ty  # the window's top-left on screen
         img = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
@@ -154,12 +182,7 @@ def _loop() -> None:  # noqa: PLR0915
             step=c["step"],
             typed=c["typed"],
         )
-        a = np.asarray(img, dtype=np.uint16)
-        alpha = a[..., 3:4]
-        bgra = np.concatenate([a[..., 2::-1] * alpha // 255, alpha], axis=2).astype(
-            np.uint8
-        )
-        ctypes.memmove(bits, bgra.tobytes(), bw * bh * 4)
+        ctypes.memmove(bits, _pixels(img), bw * bh * 4)
         pos = w.POINT(round(ox), round(oy))
         u32.UpdateLayeredWindow(
             hwnd,
@@ -175,5 +198,8 @@ def _loop() -> None:  # noqa: PLR0915
         if not shown:
             u32.ShowWindow(hwnd, 8)  # SW_SHOWNA: show without taking focus
             shown = True
-        moving = state in ("flying", "click", "thinking") or len(trail) > 1
         time.sleep(1 / 60 if moving else 1 / 20)
+    u32.DestroyWindow(hwnd)
+    g32.DeleteDC(mem)
+    g32.DeleteObject(dib)
+    u32.ReleaseDC(None, screen)

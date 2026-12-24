@@ -16,10 +16,6 @@ class ImmediateExecutor(Executor):
         return f
 
 
-def test_constant():
-    assert PAUSE_SPECULATE_S == 0.35
-
-
 def test_reuses_speculation_when_no_more_speech():
     calls = []
     s = Speculative(
@@ -156,3 +152,48 @@ def test_tick_wiring():
     frames.append(np.full(50, 1000, np.int16))
     s.tick(False, 0.5, frames)
     assert calls == [100, 150]
+
+
+def test_only_the_part_with_sound_goes_to_the_encoder():
+    from ultron.stt_fast import WINDOW_MIN, fit_window
+
+    mel = np.zeros((80, 3000), np.float32)
+    mel[:, :1500] = 1.0  # 15 s of sound, then faster-whisper's zeros
+    out = fit_window(mel)
+    assert out.shape == (80, 1800)
+    assert (out[:, :1500] == 1).all()
+    assert (out[:, 1500:] == -1).all()  # real silence, not zeros: those repeat words
+    mel[:, 200:] = 0
+    assert fit_window(mel).shape == (80, WINDOW_MIN)
+    full = np.ones((80, 3000), np.float32)
+    assert fit_window(full).shape == (80, 3000)
+
+
+def test_no_second_tries_and_no_endless_text():
+    from ultron.stt_fast import decoding
+
+    short, long = decoding(3), decoding(40)
+    assert short["temperature"] == 0.0 and short["max_new_tokens"] == 51
+    assert short["without_timestamps"]
+    # Whisper reads long clips 30 s at a time and needs the timestamps to go on.
+    assert not long["without_timestamps"] and long["max_new_tokens"] <= 224
+
+
+def test_what_was_understood_is_there_before_the_silence_ends():
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(1)
+    spec = Speculative(lambda a: "ciao", executor=pool)
+    assert spec.ready is None
+    spec.tick(False, PAUSE_SPECULATE_S + 0.01, [np.zeros(1280, np.int16)])
+    pool.shutdown(wait=True)
+    assert spec.ready == "ciao"
+    spec.on_voice()
+    assert spec.ready is None
+
+
+def test_a_broken_voice_detector_does_not_make_ultron_deaf(monkeypatch):
+    from ultron import stt_fast
+
+    monkeypatch.setattr(stt_fast, "_voice_detector", lambda: 1 / 0)
+    assert stt_fast.is_speech(np.zeros(12800, np.float32))

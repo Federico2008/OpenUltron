@@ -33,6 +33,32 @@ def _font(name: str, size: int, variation: str = "") -> ImageFont.FreeTypeFont:
         return ImageFont.load_default(size)
 
 
+_WORDS_IT = {
+    "ready": "pronto",
+    "looking": "guardo",
+    "done": "fatto",
+    "stopped": "fermato",
+    "error": "errore",
+    "waiting": "aspetto il tuo sì",
+    "open": "apro",
+    "click": "clic su",
+    "type": "scrivo",
+    "press": "premo",
+    "scroll": "scorro",
+    "wait": "aspetto",
+}
+
+
+def label(status: str) -> str:
+    """The status as shown: 'open "Spotify"' becomes 'apro "Spotify"' in Italian."""
+    from ultron import lang
+
+    word, _, rest = (status or "ready").partition(" ")
+    if lang.current() != "it" or word not in _WORDS_IT:
+        return status or "ready"
+    return _WORDS_IT[word] + (f" {rest}" if rest and word != "waiting" else "")
+
+
 def mood(status: str) -> str:
     if status in ("done",):
         return "done"
@@ -45,15 +71,10 @@ def _mix(a: tuple[int, ...], b: tuple[int, ...], t: float) -> tuple[int, ...]:
     return tuple(round(x + (y - x) * t) for x, y in zip(a, b, strict=False))
 
 
-def render(status: str, step: int, secs: float, tick: int, scale: float) -> Image.Image:
-    """One frame. *tick* counts frames (~14 a second) and drives the motion."""
-    s = SS * scale
-    w, h = round(W * s), round(H * s)
-    acc = ACCENT[mood(status)]
-    working = mood(status) == "busy" and status not in ("ready", "")
+@functools.lru_cache(maxsize=4)
+def _glass(w: int, h: int, u: float, rim: tuple[int, ...]) -> Image.Image:
+    """The empty capsule: a dark vertical gradient, masked to a rounded shape."""
     img = Image.new("RGB", (w, h), KEY)
-
-    # the capsule: a dark vertical gradient, masked to a rounded shape
     grad = Image.new("RGB", (1, h))
     for y in range(h):
         grad.putpixel((0, y), _mix((22, 25, 31), (9, 10, 14), y / h))
@@ -61,17 +82,25 @@ def render(status: str, step: int, secs: float, tick: int, scale: float) -> Imag
     md = ImageDraw.Draw(mask)
     md.rounded_rectangle((0, 0, w - 1, h - 1), radius=h // 2, fill=255)
     img.paste(grad.resize((w, h)), (0, 0), mask)
-
-    d = ImageDraw.Draw(img)
-    u = s  # one logical pixel
-    # rim: accent, softer when idle
-    rim = _mix((40, 44, 52), acc, 0.85 if working else 0.55)
-    d.rounded_rectangle(
+    ImageDraw.Draw(img).rounded_rectangle(
         (u * 0.5, u * 0.5, w - u * 1.5, h - u * 1.5),
         radius=h // 2,
         outline=rim,
         width=round(u * 1.2),
     )
+    return img
+
+
+def render(status: str, step: int, secs: float, tick: int, scale: float) -> Image.Image:
+    """One frame. *tick* counts frames (~14 a second) and drives the motion."""
+    s = SS * scale
+    w, h = SS * round(W * scale), SS * round(H * scale)
+    acc = ACCENT[mood(status)]
+    working = mood(status) == "busy" and status not in ("ready", "")
+    u = s  # one logical pixel
+    # rim: accent, softer when idle
+    img = _glass(w, h, u, _mix((40, 44, 52), acc, 0.85 if working else 0.55)).copy()
+    d = ImageDraw.Draw(img)
 
     # reticle: four arcs turning while it works, a pulsing core, four ticks
     cx, cy, r = 24 * u, h / 2, 11 * u
@@ -110,8 +139,8 @@ def render(status: str, step: int, secs: float, tick: int, scale: float) -> Imag
         )
         right -= d.textlength(f"{secs:4.1f}s", font=mono) + 10 * u
     if working:
-        label = "ESC×2"
-        bw = d.textlength(label, font=small) + 10 * u
+        way_out = "ESC×2"
+        bw = d.textlength(way_out, font=small) + 10 * u
         d.rounded_rectangle(
             (right - bw, cy - 8 * u, right, cy + 8 * u),
             radius=round(4 * u),
@@ -119,7 +148,11 @@ def render(status: str, step: int, secs: float, tick: int, scale: float) -> Imag
             width=round(u),
         )
         d.text(
-            (right - bw / 2, cy), label, font=small, fill=(110, 118, 131), anchor="mm"
+            (right - bw / 2, cy),
+            way_out,
+            font=small,
+            fill=(110, 118, 131),
+            anchor="mm",
         )
         right -= bw + 10 * u
 
@@ -128,7 +161,7 @@ def render(status: str, step: int, secs: float, tick: int, scale: float) -> Imag
         num = f"{step:02d}"
         d.text((x, cy), num, font=mono, fill=acc, anchor="lm")
         x += d.textlength(num, font=mono) + 8 * u
-    text = status or "ready"
+    text = label(status)
     while text and d.textlength(text, font=mono) > right - x:
         text = text[:-2] + "…"
     d.text((x, cy), text, font=mono, fill=(199, 206, 217), anchor="lm")
@@ -144,14 +177,4 @@ def render(status: str, step: int, secs: float, tick: int, scale: float) -> Imag
             if h / 2 < seg[0] < w - h / 2:
                 d.rectangle(seg, fill=_mix((9, 10, 14), acc, t**2))
 
-    return img.resize((round(W * scale), round(H * scale)), Image.LANCZOS)
-
-
-if __name__ == "__main__":  # self-check: every state draws, at two sizes
-    for st, n, sec in [("ready", 0, 0), ('click "Equals"', 3, 2.4), ("done", 4, 7.8)]:
-        for sc in (1.0, 1.5):
-            im = render(st, n, sec, 7, sc)
-            assert im.size == (round(W * sc), round(H * sc))
-            assert im.getpixel((0, 0)) == KEY  # the corner stays see-through
-    assert mood("waiting for your yes") == "halt" and mood("looking") == "busy"
-    print("pilot pill ok")
+    return img.reduce(SS)

@@ -23,6 +23,8 @@ from typing import Any, NamedTuple
 
 import psutil
 
+from ultron.server.ultron_safety import RISKY_IT, SECRET_FIELD, SENDS_IT
+
 TOOLS = [
     {
         "type": "function",
@@ -117,8 +119,10 @@ NAMES = {t["function"]["name"] for t in TOOLS}
 
 _RISKY = re.compile(
     r"\b(delete|remove|erase|format|uninstall|install|send|post|publish|submit|buy|pay|purchase|order|"
-    r"transfer|empty recycle|reset|sign out|log ?out|shut ?down|restart|turn off|allow|grant|accept|agree)\b"
-    r"|^close( tab| window)?$",  # the browser's own Close shuts every tab
+    r"transfer|empty recycle|reset|sign out|log ?out|shut ?down|restart|turn off|allow|grant|accept|agree"
+    rf"|{RISKY_IT})\b"
+    r"|^(close( tab| window)?|chiudi( scheda| finestra)?)$"  # it shuts every tab
+    r"|^posta( tutto)?$",  # X's button in Italian
     re.I,
 )
 _TEXT_BOXES = {"Edit", "Document", "ComboBox"}
@@ -138,10 +142,13 @@ _RISKY_KEYS = {
 _SUBMIT_KEYS = {"enter", "return", "ctrl+enter", "ctrl+return"}
 _OUTBOUND = re.compile(
     r"\b(send|post|publish|submit|reply|tweet|comment|share|buy|pay|purchase|"
-    r"place order|checkout|check out|transfer)\b",
+    rf"place order|checkout|check out|transfer|{SENDS_IT})\b|^posta( tutto)?$",
     re.I,
 )
-_SEARCH_BOX = re.compile(r"search|address|find|filter|url|go to", re.I)
+_SEARCH_BOX = re.compile(
+    r"search|address|find|filter|url|go to|cerca|ricerca|indirizz|trova|filtr|vai a",
+    re.I,
+)
 
 
 # Spellings press() treats as the same key, so the approval check sees them too.
@@ -197,6 +204,14 @@ _kernel32 = ctypes.windll.kernel32
 # -- real input --------------------------------------------------------------------
 
 
+def _until(done: Any, seconds: float) -> bool:
+    """Wait for *done* to be true, looking every 10 ms, at most *seconds*."""
+    end = time.monotonic() + seconds
+    while not (ok := bool(done())) and time.monotonic() < end:
+        time.sleep(0.01)
+    return ok
+
+
 def focus(hwnd: int) -> bool:
     """Bring a window to the foreground reliably.
 
@@ -221,13 +236,19 @@ def focus(hwnd: int) -> bool:
     finally:
         for t in {fg_thread, target_thread} - {me}:
             _user32.AttachThreadInput(me, t, False)
-    time.sleep(0.15)
-    if _user32.GetForegroundWindow() != hwnd:  # last resort: the Alt-tap unlock
+
+    def in_front() -> bool:
+        return _user32.GetForegroundWindow() == hwnd
+
+    if not _until(in_front, 0.15):  # last resort: the Alt-tap unlock
         _user32.keybd_event(0x12, 0, 0, 0)
         _user32.keybd_event(0x12, 0, 2, 0)
         _user32.SetForegroundWindow(hwnd)
-        time.sleep(0.15)
-    return _user32.GetForegroundWindow() == hwnd
+        _until(in_front, 0.15)
+    if not in_front():
+        return False
+    time.sleep(0.03)  # let it take the keyboard before the first key arrives
+    return True
 
 
 def press(combo: str) -> None:
@@ -279,20 +300,21 @@ def aim(el: Any) -> None:
 
 
 def _glide(x: int, y: int) -> None:
-    """Fly the pointer and Pilot's cursor to (x, y) on a short arc: 250-450 ms."""
+    """Fly the pointer and Pilot's cursor to (x, y) on a short arc: 120-250 ms."""
     from ultron.cursor_render import flight
 
     pt = (ctypes.c_long * 2)()
     _user32.GetCursorPos(pt)
     p0 = (pt[0], pt[1])
-    ms = 250 + min(200, math.dist(p0, (x, y)) / 5)
+    seconds = 0.12 + min(0.13, math.dist(p0, (x, y)) / 8000)
     CURSOR["state"] = "flying"
-    steps = 30
-    for i in range(1, steps + 1):
-        px, py = flight(p0, (x, y), i / steps)
+    start, done = time.perf_counter(), 0.0
+    while done < 1:  # by the clock: a slow PC draws fewer steps, not a longer flight
+        done = min(1.0, (time.perf_counter() - start) / seconds)
+        px, py = flight(p0, (x, y), done)
         CURSOR.update(x=px, y=py)
         _user32.SetCursorPos(int(px), int(py))
-        time.sleep(ms / 1000 / steps)
+        time.sleep(0.008)
 
 
 def click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> None:
@@ -302,42 +324,102 @@ def click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> No
         _glide(int(x), int(y))
         CURSOR.update(x=x, y=y, state="click", click_t=time.time())
     _user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.05)
-    for _ in range(2 if double else 1):
+    time.sleep(0.03)  # a page notices the pointer before the button goes down
+    for again in range(2 if double else 1):
+        if again:
+            time.sleep(0.05)
         _user32.mouse_event(down, 0, 0, 0, 0)
         _user32.mouse_event(up, 0, 0, 0, 0)
-        time.sleep(0.05)
+
+
+class _Key(ctypes.Structure):  # KEYBDINPUT
+    _fields_ = [
+        ("wVk", w.WORD),
+        ("wScan", w.WORD),
+        ("dwFlags", w.DWORD),
+        ("time", w.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(w.ULONG)),
+    ]
+
+
+class _KeyOrMouse(ctypes.Union):
+    _fields_ = [("ki", _Key), ("pad", ctypes.c_byte * 32)]
+
+
+class _Input(ctypes.Structure):  # INPUT
+    _fields_ = [("type", w.DWORD), ("u", _KeyOrMouse)]
+
+
+class _Focus(ctypes.Structure):  # GUITHREADINFO
+    _fields_ = [
+        ("size", w.DWORD),
+        ("flags", w.DWORD),
+        ("active", w.HWND),
+        ("focus", w.HWND),
+        ("rest", w.HWND * 4),
+        ("caret", w.RECT),
+    ]
+
+
+def _plain_box() -> int:
+    """The classic Windows text box holding the keyboard (Notepad, WordPad), or 0. Only
+    one with several lines that can be written in."""
+    info = _Focus(size=ctypes.sizeof(_Focus))
+    thread = _user32.GetWindowThreadProcessId(_user32.GetForegroundWindow(), None)
+    if not _user32.GetGUIThreadInfo(thread, ctypes.byref(info)) or not info.focus:
+        return 0
+    kind = ctypes.create_unicode_buffer(64)
+    _user32.GetClassNameW(info.focus, kind, 64)
+    style = _user32.GetWindowLongW(info.focus, -16)
+    several_lines, read_only = style & 0x4, style & 0x800
+    if re.search(r"(^|\.)(rich)?edit", kind.value, re.I):
+        return info.focus if several_lines and not read_only else 0
+    return 0
+
+
+def _insert(box: int, piece: str) -> None:
+    """Put the text where the caret is, as a paste would (EM_REPLACESEL, can be undone).
+    Windows 11's Notepad reads its keys late: sent quickly, "così" became "ooooo"."""
+    done = ctypes.c_size_t()
+    _user32.SendMessageTimeoutW(
+        box, 0xC2, 1, ctypes.c_wchar_p(piece), 2, 2000, ctypes.byref(done)
+    )
+
+
+def _send_text(piece: str) -> None:
+    """All its key presses in one call: nothing can get in between, and no waiting."""
+    raw = piece.encode("utf-16-le")  # an emoji is two units, each a key of its own
+    units = [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
+    keys = [
+        _Input(type=1, u=_KeyOrMouse(ki=_Key(0, unit, flags, 0, None)))
+        for unit in units
+        for flags in (0x0004, 0x0004 | 0x0002)  # KEYEVENTF_UNICODE (+ KEYUP)
+    ]
+    _user32.SendInput(len(keys), (_Input * len(keys))(*keys), ctypes.sizeof(_Input))
 
 
 def type_text(text: str, newline: str = "enter") -> None:
     """Type any Unicode text with real key events (no clipboard involved).
     *newline* is the key a line break becomes: shift+enter where Enter would send."""
-
-    class KEYBDINPUT(ctypes.Structure):
-        _fields_ = [
-            ("wVk", w.WORD),
-            ("wScan", w.WORD),
-            ("dwFlags", w.DWORD),
-            ("time", w.DWORD),
-            ("dwExtraInfo", ctypes.POINTER(w.ULONG)),
-        ]
-
-    class _U(ctypes.Union):
-        _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
-
-    class INPUT(ctypes.Structure):
-        _fields_ = [("type", w.DWORD), ("u", _U)]
-
-    for ch in text:
-        if GLIDE:  # Pilot's chip shows the text as it goes in
-            CURSOR.update(state="typing", typed=CURSOR["typed"] + ch)
-        if ch == "\n":
+    size = 4 if GLIDE else 40  # Pilot's chip shows the text as it goes in
+    box = _plain_box()
+    if box:
+        time.sleep(0.05)  # a key pressed just before (Ctrl+End) comes first
+    for n, line in enumerate(text.replace("\r\n", "\n").split("\n")):
+        if n and box:
+            _insert(box, "\r\n")
+        elif n:
             press(newline)
-            continue
-        for flags in (0x0004, 0x0004 | 0x0002):  # KEYEVENTF_UNICODE (+ KEYUP)
-            inp = INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), flags, 0, None)))
-            _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
-        time.sleep(0.005)
+            time.sleep(0.02)
+        for i in range(0, len(line), size):
+            piece = line[i : i + size]
+            if GLIDE:
+                CURSOR.update(state="typing", typed=CURSOR["typed"] + piece)
+            if box:
+                _insert(box, piece)
+            else:
+                _send_text(piece)
+            time.sleep(0.01)  # an app reads its keys in turn: don't drown a slow one
 
 
 # -- UI Automation -----------------------------------------------------------------
@@ -351,6 +433,20 @@ def _edge_or_stand_in() -> str:
     return "brave" if "brave" in exe.lower() else "edge"
 
 
+def _called(app: str) -> set[str]:
+    """An app's names in English and in Italian: the model says "Settings" where the
+    window says "Impostazioni"."""
+    from ultron.server.pc_control import ITALIAN
+
+    english = ITALIAN.get(app, app)
+    return {app, english, *(it for it, en in ITALIAN.items() if en == english)}
+
+
+def _program(app: str) -> str:
+    """The process behind an app's name."""
+    return next((_APPS[n] for n in _called(app) if n in _APPS), app)
+
+
 def _window(app: str) -> Any:
     """Top-level window for *app* (process or title match), or the active one."""
     import uiautomation as auto
@@ -360,7 +456,7 @@ def _window(app: str) -> Any:
         return auto.ControlFromHandle(_front())
     if want in {"edge", "microsoft edge"}:
         want = _edge_or_stand_in()
-    hwnd = _find_hwnd(want, _APPS.get(want, want))
+    hwnd = _find_hwnd(want, _program(want))
     return auto.ControlFromHandle(hwnd) if hwnd else None
 
 
@@ -371,7 +467,17 @@ def _ours(hwnd: int) -> bool:
     _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     buf = ctypes.create_unicode_buffer(64)
     _user32.GetWindowTextW(hwnd, buf, 64)
-    return buf.value == "Ultron" or pid.value == _kernel32.GetCurrentProcessId()
+    # "tk": the orb, when the desktop app runs apart from the server.
+    ours = buf.value in ("Ultron", "tk")
+    return ours or pid.value == _kernel32.GetCurrentProcessId()
+
+
+def _cloaked(hwnd: int) -> bool:
+    """Does Windows keep this "visible" window off the screen? (its input panel, a
+    suspended app, another desktop)"""
+    hidden = ctypes.c_int(0)
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(hidden), 4)
+    return bool(hidden.value)
 
 
 def _front() -> int:
@@ -390,6 +496,7 @@ def _front() -> int:
             and _user32.GetWindowTextLengthW(hwnd)
             and not _user32.GetWindowLongW(hwnd, -20) & 0x80  # WS_EX_TOOLWINDOW
             and not _ours(hwnd)
+            and not _cloaked(hwnd)
         ):
             found.append(hwnd)
             return False
@@ -399,11 +506,72 @@ def _front() -> int:
     return found[0] if found else fg
 
 
+def _program_of(hwnd: int) -> str:
+    """The process a window belongs to, e.g. "chrome"."""
+    pid = w.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    try:
+        return psutil.Process(pid.value).name().lower().removesuffix(".exe")
+    except psutil.Error:
+        return ""
+
+
+def shown() -> dict[int, str]:
+    """The windows on the screen or in the taskbar, not Ultron's: handle -> title."""
+    out: dict[int, str] = {}
+
+    @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    def each(hwnd: int, _lp: int) -> bool:
+        size = _user32.GetWindowTextLengthW(hwnd)
+        if (
+            size
+            and _user32.IsWindowVisible(hwnd)
+            and not _user32.GetWindowLongW(hwnd, -20) & 0x80  # WS_EX_TOOLWINDOW
+            and not _ours(hwnd)
+            and not _cloaked(hwnd)
+        ):
+            title = ctypes.create_unicode_buffer(size + 1)
+            _user32.GetWindowTextW(hwnd, title, size + 1)
+            out[hwnd] = title.value
+        return True
+
+    _user32.EnumWindows(each, 0)
+    return out
+
+
+def bring_new(
+    before: dict[int, str], tab: bool = False, name: str = "", seconds: float = 8
+) -> None:
+    """Wait for a window that wasn't there *before*, or for one that was and now shows
+    something else: a browser with *tab*, any program with *name* in its title. Bring
+    it in front. It stops if the window in front changes: the new one came by itself,
+    or the user went elsewhere."""
+    start, begin = _user32.GetForegroundWindow(), time.monotonic()
+    while (waited := time.monotonic() - begin) < seconds:
+        now = shown()
+        if _user32.GetForegroundWindow() != start:
+            return
+        found = [h for h in now if h not in before] or [
+            h
+            for h, title in now.items()
+            if (tab and title != before[h] and _program_of(h) in _BROWSERS)
+            or (
+                name
+                and name.lower() in title.lower()
+                and (title != before[h] or waited > 0.7)  # it was showing it already
+            )
+        ]
+        if found:
+            focus(found[0])
+            return
+        time.sleep(0.1)
+
+
 def app_window(app: str) -> int | None:
     """The app's own window if it is already open (never a browser tab that only
     mentions it), so "open Calculator" can reuse it instead of starting another."""
     want = app.lower().strip().removesuffix(".exe")
-    return _find_hwnd(want, _APPS.get(want, want), min_rank=2) if want else None
+    return _find_hwnd(want, _program(want), min_rank=2) if want else None
 
 
 _BROWSERS = {"msedge", "chrome", "firefox", "brave", "opera", "vivaldi"}
@@ -466,14 +634,11 @@ def _windows(exes: set[str]) -> list[int]:
             _user32.IsWindowVisible(hwnd)
             and not _user32.IsIconic(hwnd)
             and _user32.GetWindowTextLengthW(hwnd)
+            and not _cloaked(hwnd)
         ):
             pid = w.DWORD()
             _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            try:
-                exe = psutil.Process(pid.value).name().lower().removesuffix(".exe")
-            except psutil.Error:
-                return True
-            if exe in exes and not _automated(pid.value):
+            if _program_of(hwnd) in exes and not _automated(pid.value):
                 out.append(hwnd)
         return True
 
@@ -485,14 +650,14 @@ def _find_hwnd(want: str, alias: str, min_rank: int = 1) -> int | None:
     cached = _HWNDS.get(want) if min_rank == 1 else None
     if cached and _user32.IsWindow(cached) and _user32.IsWindowVisible(cached):
         return cached
-    fg = _user32.GetForegroundWindow()
+    fg, names = _user32.GetForegroundWindow(), _called(want)
     exes: dict[int, str] = {}
     best: list[tuple[int, int]] = []  # (rank, hwnd)
 
     @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
     def each(hwnd: int, _lp: int) -> bool:
         n = _user32.GetWindowTextLengthW(hwnd)
-        if not n or not _user32.IsWindowVisible(hwnd):
+        if not n or not _user32.IsWindowVisible(hwnd) or _cloaked(hwnd):
             return True
         buf = ctypes.create_unicode_buffer(n + 1)
         _user32.GetWindowTextW(hwnd, buf, n + 1)
@@ -517,15 +682,16 @@ def _find_hwnd(want: str, alias: str, min_rank: int = 1) -> int | None:
         # 2: the process only, 1: only the title mentions it.
         title = buf.value.lower()
         exe_hit = exe == alias or bool(alias and alias in exe)
+        mentioned = any(name in title for name in names)
         rank = (
             4
-            if exe_hit and want in title
+            if exe_hit and mentioned
             else 3
-            if title == want
+            if title in names
             else 2
             if exe_hit
             else 1
-            if want in title
+            if mentioned
             else 0
         )
         if rank >= min_rank and (
@@ -574,9 +740,13 @@ class _El(NamedTuple):
 # ponytail: positions can go stale if the window moves within those 15 s; a name
 # that isn't found, or a numbered item that moved, triggers a fresh read.
 _CACHE: dict[int, tuple[float, list[_El]]] = {}
+_SAID: dict[int, list[str]] = {}  # window -> the short texts seen in the same read
 _TTL_S = 15
 # Name, ControlType, BoundingRectangle, IsOffscreen, IsPassword, LocalizedControlType
 _PROPS = (30005, 30003, 30001, 30022, 30019, 30004)
+
+
+_HEADINGS = {"heading", "intestazione", "titolo"}  # as the page's language calls it
 
 
 def _snapshot(win: Any, fresh: bool = False, unnamed: bool = False) -> list[_El]:
@@ -603,6 +773,7 @@ def _snapshot(win: Any, fresh: bool = False, unnamed: bool = False) -> list[_El]
     # there, and as item #1 a small model took it for "the first result".
     browser = win.ClassName == "Chrome_WidgetWin_1"
     els: list[_El] = []
+    said: list[str] = []
     web: list[_El] = []  # a browser's web page: its links come before tabs and toolbars
     try:  # a window closing mid-read raises a COM error: keep what was read
         stack = [(win.Element.BuildUpdatedCache(req), False)]
@@ -627,7 +798,16 @@ def _snapshot(win: Any, fresh: bool = False, unnamed: bool = False) -> list[_El]
                 name = local[:1].upper() + local[1:]
             # Headings mark the page's sections ("Results", "Comments"), so "the first
             # result" means the first link after the Results heading, not above it.
-            heading = kind == "TextControl" and local == "heading"
+            heading = kind == "TextControl" and local in _HEADINGS
+            text = name.strip()
+            if (
+                kind == "TextControl"
+                and on_screen
+                and len(text) <= 120
+                and any(ch.isalnum() for ch in text)  # not an icon glyph
+                and text not in said
+            ):
+                said.append(text)
             into = web if in_page else els
             if (
                 (name or (unnamed and kind in _CLICKABLE))
@@ -661,6 +841,7 @@ def _snapshot(win: Any, fresh: bool = False, unnamed: bool = False) -> list[_El]
     els = web + els
     if not unnamed:
         _CACHE[hwnd] = (now, els)
+        _SAID[hwnd] = said
     return els
 
 
@@ -697,28 +878,21 @@ def window_shot():  # noqa: ANN201 - a Path, or None
 
 
 def _texts(win: Any, limit: int = 15) -> list[str]:
-    """Short text the window shows (Calculator's "Display is 42", a dialog's message):
-    the controls list only has things to click, so results would be invisible."""
-    import uiautomation as auto
-
-    if (
-        win.ClassName == "Chrome_WidgetWin_1"
-    ):  # a browser page: the browser tools read it
+    """Short text the window showed when its controls were read (Calculator's "Display is
+    42", a dialog's message): that list only has things to click, so results would be
+    invisible. A browser page is left out: the browser tools read it."""
+    if win.ClassName == "Chrome_WidgetWin_1":
         return []
-    out: list[str] = []
-    # ponytail: an uncached walk, capped at 400 controls; cache it if big windows lag
-    for n, (c, _depth) in enumerate(auto.WalkControl(win, maxDepth=15)):
-        if n > 400 or len(out) >= limit:
-            break
-        name = (c.Name or "").strip()
-        if (
-            c.ControlTypeName == "TextControl"
-            and len(name) <= 120
-            and any(ch.isalnum() for ch in name)  # not an icon glyph
-            and name not in out
-        ):
-            out.append(name)
-    return out
+    return _SAID.get(win.NativeWindowHandle, [])[:limit]
+
+
+def _look(win: Any, fresh: bool = False) -> tuple[list[str], list[str]]:
+    """What the window shows now, to tell whether a click did something: its controls,
+    and its texts (in Calculator only the display changes).
+    ponytail: a clock ticking in the window counts as a change."""
+    browser = win.ClassName == "Chrome_WidgetWin_1"  # its texts aren't kept, see _texts
+    names = [e.name for e in _snapshot(win, fresh=fresh or not browser)]
+    return names, list(_texts(win, limit=40))
 
 
 def _elements(win: Any, limit: int = 120) -> list[_El]:
@@ -784,7 +958,7 @@ def _locate(win: Any, target: str) -> tuple[int, int] | None:
         win.NativeWindowHandle
     )  # the picture is of the screen: another app may cover it
     CURSOR["hidden"] = True  # Pilot's cursor must not be in the picture
-    time.sleep(0.3)
+    time.sleep(0.15)
     try:
         img = ImageGrab.grab(bbox=box).convert("RGB")
     finally:
@@ -851,16 +1025,6 @@ def _dialogs(win: Any) -> set[str]:
         }
     except Exception:  # noqa: BLE001 - the window is closing
         return set()
-
-
-def shown_name(app: str, n: Any) -> str:
-    """The name of item #n as last listed for *app* (for logs and tests)."""
-    import uiautomation as auto
-
-    with auto.UIAutomationInitializerInThread():
-        win = _window(app)
-        shown = _SHOWN.get(win.NativeWindowHandle, []) if win else []
-    return shown[n - 1].name if isinstance(n, int) and 1 <= n <= len(shown) else ""
 
 
 def _find(win: Any, name: str) -> _El | None:
@@ -995,7 +1159,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 str(args.get("text", ""))[:2000],
                 str(args.get("field", "") or "").strip(),
             )
-            if re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", field, re.I):
+            if SECRET_FIELD.search(field):
                 return "I don't type passwords, PINs, codes or card numbers. Please type that yourself."
             if args.get("id") is not None:
                 ctrl, why = _numbered(win, args["id"])
@@ -1063,7 +1227,7 @@ def execute(action: str, args: dict[str, Any]) -> str:
                 return f"“{args['name']}” is no longer there."
             # Pilot mode (GLIDE) reads the screen again itself: no checking here,
             # which took ~0.8 s a click.
-            before = [] if GLIDE else [e.name for e in _snapshot(win)]
+            before = ([], []) if GLIDE else _look(win)
             dialogs = _dialogs(win)
             focus(win.NativeWindowHandle)
             click_at(
@@ -1073,15 +1237,18 @@ def execute(action: str, args: dict[str, Any]) -> str:
                 right=args.get("right", False),
             )
             # Say whether it worked, so the brain doesn't report "done" on a click
-            # that did nothing. Look a few times: GitHub swaps pages after ~1-2 s.
+            # that did nothing. Look again and again: most pages change at once, GitHub
+            # swaps them after ~1-2 s.
             # ponytail: a page slower than 2.5 s reads as unchanged.
-            changed = False
-            for _ in range(0 if GLIDE else 5):
-                time.sleep(0.5)
-                changed = [e.name for e in _snapshot(win, fresh=True)] != before
-                if changed:
+            changed, new = False, set()
+            for pause in () if GLIDE else (0.1, 0.15, 0.25, 0.4, 0.6, 1.0):
+                time.sleep(pause)
+                changed = _look(win, fresh=True) != before
+                new = _dialogs(win) - dialogs
+                if changed or new:
                     break
-            new = _dialogs(win) - dialogs
+            if GLIDE:
+                new = _dialogs(win) - dialogs
             if new:  # e.g. Facebook's "Reel" opens Windows' file picker over the page
                 return (
                     f"Clicked “{ctrl.name}”; a window “{sorted(new)[0]}” opened over the page. If "
@@ -1095,18 +1262,3 @@ def execute(action: str, args: dict[str, Any]) -> str:
                 else ", but nothing on the page changed."
             )
     return f"Unknown desktop action {action}"
-
-
-if __name__ == "__main__":  # read-only self-check: what's in the active window?
-    import uiautomation as auto
-
-    with auto.UIAutomationInitializerInThread():
-        win = _window("")
-        print("active window:", win.Name if win else None)
-        print([e.name for e in _elements(win, 15)] if win else [])
-        print(
-            "press parse:",
-            [k for k in ("f12", "ctrl+shift+i", "alt+f4")],
-            "risky alt+f4:",
-            "alt+f4" in _RISKY_KEYS,
-        )

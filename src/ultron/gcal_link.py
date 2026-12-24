@@ -16,8 +16,10 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -27,6 +29,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import httpx
 
+from ultron import net
 from ultron.core.paths import get_config_dir
 
 logger = logging.getLogger(__name__)
@@ -173,7 +176,7 @@ def consent_url(client_id: str, redirect_uri: str, challenge: str, state: str) -
 
 
 def exchange_code(
-    code: str, verifier: str, redirect_uri: str, http: Any = httpx
+    code: str, verifier: str, redirect_uri: str, http: Any = net.web
 ) -> dict[str, Any]:
     c = _client()
     data = {
@@ -259,7 +262,7 @@ def _wait_for_code(server: HTTPServer, state: str, timeout: float) -> str | None
 
 def connect(
     open_browser: Callable[[str], Any] = webbrowser.open,
-    http: Any = httpx,
+    http: Any = net.web,
     timeout: float = 180,
     receiver: Callable[[HTTPServer, str, float], str | None] = _wait_for_code,
 ) -> None:
@@ -281,10 +284,22 @@ def connect(
 # -- chiamate API --------------------------------------------------------------------
 
 
-def _refresh(http: Any) -> str:
-    t = _load_token()
-    if not t or not t.get("refresh_token"):
-        raise GcalError(EXPIRED_TEXT)
+_renewing = threading.Lock()
+
+
+def _refresh(http: Any, old: str = "") -> str:
+    """Un permesso nuovo al posto di ``old``. Uno alla volta: chi arriva mentre un
+    altro lo rinnova prende il suo."""
+    with _renewing:
+        t = _load_token()
+        if not t or not t.get("refresh_token"):
+            raise GcalError(EXPIRED_TEXT)
+        if t.get("access_token") != old and t.get("expires_at", 0) > time.time():
+            return t["access_token"]
+        return _renew(t, http)
+
+
+def _renew(t: dict[str, Any], http: Any) -> str:
     c = _client()  # se manca o non è valido, errore suo e il token resta
     data = {
         "grant_type": "refresh_token",
@@ -325,7 +340,7 @@ def _access(http: Any) -> str:
         raise GcalError(f"{RECONNECT_TEXT}. {CONNECT_HINT}")
     if t.get("access_token") and t.get("expires_at", 0) > time.time():
         return t["access_token"]
-    return _refresh(http)
+    return _refresh(http, t.get("access_token", ""))
 
 
 def _call(
@@ -355,7 +370,7 @@ def _call(
             # Google ha appena accettato il rinnovo: il permesso vale ancora,
             # quindi il token non si tocca (solo invalid_grant lo cancella).
             raise GcalError("Google Calendar ha rifiutato l'accesso. Riprova tra poco.")
-        token = _refresh(http)
+        token = _refresh(http, token)
     if r.status_code >= 400:
         err = GcalError(f"Google Calendar ha risposto con errore {r.status_code}.")
         err.status = r.status_code
@@ -417,26 +432,26 @@ def unreadable() -> list[int]:
     return list(_unreadable)
 
 
-def list_events(start: datetime, end: datetime, http: Any = httpx) -> list[Event]:
+def list_events(start: datetime, end: datetime, http: Any = net.web) -> list[Event]:
     """Eventi di tutti i calendari. Un calendario extra sbagliato o non condiviso
     (404/403) si salta: gli altri devono continuare a funzionare."""
     global _unreadable
     out: list[Event] = []
     skipped: list[int] = []
-    for position, cal in enumerate(calendars()):  # 0: primary
+    params = {
+        "timeMin": _aware(start).isoformat(),
+        "timeMax": _aware(end).isoformat(),
+        "singleEvents": "true",
+        "orderBy": "startTime",
+        "maxResults": 250,
+    }
+    cals = calendars()  # il primo è primary
+    _access(http)  # un rinnovo solo, prima di chiedere tutti i calendari insieme
+    with ThreadPoolExecutor(min(8, len(cals))) as pool:
+        asked = [pool.submit(_call, "GET", _cal_path(c), http, params) for c in cals]
+    for position, (cal, answer) in enumerate(zip(cals, asked, strict=True)):
         try:
-            data = _call(
-                "GET",
-                _cal_path(cal),
-                http,
-                params={
-                    "timeMin": _aware(start).isoformat(),
-                    "timeMax": _aware(end).isoformat(),
-                    "singleEvents": "true",
-                    "orderBy": "startTime",
-                    "maxResults": 250,
-                },
-            )
+            data = answer.result()
         except GcalError as e:
             if position == 0 or e.status not in (403, 404):
                 raise
@@ -454,7 +469,9 @@ def list_events(start: datetime, end: datetime, http: Any = httpx) -> list[Event
     return out
 
 
-def get_event(event_id: str, calendar_id: str = "primary", http: Any = httpx) -> Event:
+def get_event(
+    event_id: str, calendar_id: str = "primary", http: Any = net.web
+) -> Event:
     item = _call("GET", f"{_cal_path(calendar_id)}/{quote(event_id, safe='')}", http)
     return _parse(item, calendar_id)
 
@@ -464,7 +481,7 @@ def create_event(
     start: datetime,
     minutes: int = 60,
     location: str = "",
-    http: Any = httpx,
+    http: Any = net.web,
 ) -> Event:
     start = _aware(start)
     body: dict[str, Any] = {
@@ -484,7 +501,7 @@ def update_event(
     start: datetime | None = None,
     minutes: int | None = None,
     calendar_id: str = "primary",
-    http: Any = httpx,
+    http: Any = net.web,
 ) -> Event:
     body: dict[str, Any] = {}
     if title is not None:
@@ -519,7 +536,7 @@ def update_event(
 
 
 def delete_event(
-    event_id: str, calendar_id: str = "primary", http: Any = httpx
+    event_id: str, calendar_id: str = "primary", http: Any = net.web
 ) -> None:
     try:
         _call("DELETE", f"{_cal_path(calendar_id)}/{quote(event_id, safe='')}", http)

@@ -13,7 +13,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 from ultron import lang  # noqa: E402
-from ultron.server import instant_it, self_dev, ultron_brain  # noqa: E402
+from ultron.server import instant_it, pc_control, quick_it, ultron_brain  # noqa: E402
 
 SERVER = pathlib.Path(ultron_brain.__file__).parent
 
@@ -26,7 +26,7 @@ def it(monkeypatch):
 
 @pytest.fixture
 def stubs(monkeypatch):
-    """Helpers return a tag, tools record (name, args); self-dev looks busy and waiting."""
+    """Helpers return a tag, tools record (name, args)."""
     calls: list[tuple[str, dict]] = []
 
     def run_tool(conv, name, args, said=""):
@@ -34,12 +34,21 @@ def stubs(monkeypatch):
         return f"tool:{name}"
 
     monkeypatch.setattr(ultron_brain, "_run_tool", run_tool)
+    monkeypatch.setattr(pc_control, "_match_processes", lambda name: ["one"])
     for name in ("_pilot", "_vision"):
         monkeypatch.setattr(ultron_brain, name, lambda on, n=name: f"helper:{n}({on})")
     for name in ("_forget_voice", "_voice_setup", "_restart"):
         monkeypatch.setattr(ultron_brain, name, lambda n=name: f"helper:{n}()")
-    monkeypatch.setattr(self_dev, "activity", lambda: "busy")
-    monkeypatch.setattr(self_dev, "waiting", lambda: True)
+    for name in (
+        "weather",
+        "agenda",
+        "reminders",
+        "timer",
+        "remind_in",
+        "remind_at",
+        "wake",
+    ):
+        monkeypatch.setattr(quick_it, name, lambda *a, n=name: f"quick:{n}")
     return calls
 
 
@@ -81,7 +90,23 @@ TABLE = [
     ("muto", ("media_control", {"action": "mute"})),
     ("togli l'audio", ("media_control", {"action": "mute"})),
     ("togli l’audio", ("media_control", {"action": "mute"})),
-    ("riattiva l'audio", ("media_control", {"action": "mute"})),
+    ("riattiva l'audio", ("media_control", {"action": "unmute"})),
+    ("togli il muto", ("media_control", {"action": "unmute"})),
+    ("attiva l'audio", ("media_control", {"action": "unmute"})),
+    ("metti il muto", ("media_control", {"action": "mute"})),
+    ("volume a zero", ("media_control", {"action": "set_volume", "level": 0})),
+    (
+        "metti il volume a metà",
+        ("media_control", {"action": "set_volume", "level": 50}),
+    ),
+    (
+        "alza il volume al massimo",
+        ("media_control", {"action": "set_volume", "level": 100}),
+    ),
+    (
+        "abbassa il volume al 20",
+        ("media_control", {"action": "set_volume", "level": 20}),
+    ),
     # media
     ("pausa", ("media_control", {"action": "play_pause"})),
     ("metti in pausa", ("media_control", {"action": "play_pause"})),
@@ -113,8 +138,9 @@ TABLE = [
     ("blocca il PC", ("lock_pc", {})),
     ("blocca il computer", ("lock_pc", {})),
     ("apri Chrome", ("open_app", {"name": "chrome"})),
-    ("apri la calcolatrice", ("open_app", {"name": "calc"})),
+    ("apri la calcolatrice", ("open_app", {"name": "calculator"})),
     ("apri il blocco note", ("open_app", {"name": "notepad"})),
+    ("chiudi la calcolatrice", ("close_app", {"name": "calculator"})),
     (
         "cosa c'è sullo schermo",
         ("read_screen", {"question": "Che cosa c'è su questo schermo?"}),
@@ -139,32 +165,37 @@ TABLE = [
     ("impara la mia voce", "helper:_voice_setup()"),
     ("dimentica la mia voce", "helper:_forget_voice()"),
     ("riavviati", "helper:_restart()"),
-    # self-dev (busy and waiting under the stubs)
-    ("quali test eseguiresti su te stesso?", ("self_dev", {"action": "list"})),
-    ("controlla il mio PC", ("self_dev", {"action": "syscheck"})),
-    ("controllo del sistema per favore", ("self_dev", {"action": "syscheck"})),
-    ("a che punto siamo?", ("self_dev", {"action": "status"})),
-    ("mostrami il rapporto", ("self_dev", {"action": "report"})),
-    ("esegui un test su te stesso", ("self_dev", {"action": "test"})),
-    ("sì, vai col codice", ("self_dev", {"action": "go"})),
-    ("costruiscilo", ("self_dev", {"action": "go"})),
-    ("inizia a programmare", ("self_dev", {"action": "go"})),
-    ("applicalo", ("self_dev", {"action": "apply"})),
-    ("ferma la programmazione", ("self_dev", {"action": "stop"})),
-    ("come va la programmazione?", ("self_dev", {"action": "status"})),
+    # health and memory
+    ("controlla il mio PC", ("system_check", {})),
+    ("controllo del sistema per favore", ("system_check", {})),
+    ("cosa occupa la RAM?", ("ram_report", {})),
+    ("cosa sta occupando la memoria", ("ram_report", {})),
+    ("quanta RAM stai usando?", ("ram_report", {})),
+    ("quanta memoria è occupata?", ("ram_report", {})),
+    ("quali programmi usano la RAM?", ("ram_report", {})),
+    ("rapporto della memoria", ("ram_report", {})),
+    # answers that need no model (quick_it)
+    ("che tempo fa domani a Verona?", "quick:weather"),
+    ("domani piove?", "quick:weather"),
+    ("meteo Roma", "quick:weather"),
+    ("che impegni ho domani?", "quick:agenda"),
+    ("cosa ho in calendario", "quick:agenda"),
+    ("che promemoria ho?", "quick:reminders"),
+    ("imposta un timer di dieci minuti", "quick:timer"),
+    ("ricordami tra mezz'ora di chiamare Marco", "quick:remind_in"),
+    ("ricordami di chiamare Marco tra 20 minuti", "quick:remind_in"),
+    ("ricordami domani alle 8 di prendere il libro", "quick:remind_at"),
+    ("ricordami di prendere il libro alle 18:30", "quick:remind_at"),
+    ("svegliami alle sette e mezza", "quick:wake"),
+    ("metti una sveglia per le 7", "quick:wake"),
+    # sites, when no app has the name
+    ("apri YouTube", ("open_website", {"url_or_search": "youtube.com"})),
 ]
 
 
 @pytest.mark.parametrize("said,expected", TABLE)
 def test_italian_instant_routes(it, stubs, said, expected):
     assert route_of(stubs, said) == expected
-
-
-def test_self_dev_start_carries_the_request(it, stubs):
-    said = "voglio questa funzione dentro di te: note vocali"
-    name, args = route_of(stubs, said)
-    assert name == "self_dev" and args["action"] == "start"
-    assert "note vocali" in args["request"]
 
 
 def test_time_and_date_replies_are_italian(it, stubs):
@@ -289,20 +320,16 @@ def test_questions_about_the_humanoid_go_to_the_model(it, stubs):
 
 EN_SAMPLES = [
     "exit pilot mode", "pilot mode", "exit vision mode", "vision mode",
-    "forget my voice", "learn my voice", "restart yourself",
-    "what tests would you run on yourself", "system check please",
-    "what's the progress", "run a regression test on yourself",
-    "I want this feature inside of you: voice notes", "go", "apply it",
-    "stop coding", "how's the coding going", "what time is it",
-    "what's the date", "set volume to 40%", "volume up", "volume down", "mute",
-    "pause", "scroll down", "scroll up", "next tab", "previous tab", "go back",
+    "forget my voice", "learn my voice", "restart yourself", "system check please",
+    "what's using my RAM", "what time is it", "what's the date",
+    "set volume to 40%", "volume up", "volume down", "mute", "pause",
+    "scroll down", "scroll up", "next tab", "previous tab", "go back",
     "go forward", "next song", "previous song", "brightness 70", "lock my pc",
     "what's on my screen", "humanoid mode", "back to the orb", "open notepad",
-    "show me the report",
 ]  # fmt: skip
 
 # Constant (name, args) pairs only: the variable parts of an action are not compared.
-_VARIABLE = {"level", "name", "request", "question"}
+_VARIABLE = {"level", "name", "question"}
 
 
 def action_id(patterns, said):
@@ -340,9 +367,7 @@ def test_every_english_pattern_has_an_italian_twin(it, stubs):
     en_actions = {a for _, a in en}
 
     rules = instant_it.patterns(ultron_brain)
-    extra = [  # routes whose answer is not a constant tool call
-        "che ore sono", "che giorno è oggi", "voglio questa funzione dentro di te: note",
-    ]  # fmt: skip
+    extra = ["che ore sono", "che giorno è oggi"]  # answers, not tool calls
     it_ids = [action_id(rules, said) for said in [s for s, _ in TABLE] + extra]
     assert all(i >= 0 for i, _ in it_ids)
     it_actions = {a for _, a in it_ids}
@@ -356,7 +381,10 @@ def test_every_english_pattern_has_an_italian_twin(it, stubs):
 def test_plain_text_rules_change_nothing_on_the_pc(it, stubs):
     """A rule that answers with bare text skips the WhatsApp yes: it may only tell the
     time or the date, or turn something off. Anything else must be a tool or _Local."""
-    free = {"helper:_pilot(False)", "helper:_vision(False)"}
+    free = {
+        *("helper:_pilot(False)", "helper:_vision(False)"),
+        *("quick:weather", "quick:agenda", "quick:reminders"),  # they only read
+    }
     clock = ("It's", "Today is", "Sono le", "È ", "Oggi è")
     for rules, samples in (
         (ultron_brain._INSTANT, EN_SAMPLES),
@@ -380,10 +408,13 @@ TOOL_RESULT_SAMPLES = {
     "It's 12:05 AM.": "È mezzanotte e 5.",
     "Today is Monday, 21 December 2026.": "Oggi è lunedì 21 dicembre 2026.",
     "Today is Sunday, 05 July 2026.": "Oggi è domenica 5 luglio 2026.",
-    "Volume set to about 40%.": "Volume impostato a circa il 40%.",
+    "Volume set to about 40%.": "Volume impostato al 40%.",
+    "Volume set to about 0%.": "Volume impostato allo 0%.",
+    "Volume set to about 80%.": "Volume impostato all'80%.",
     "Volume up 10%.": "Volume alzato del 10%.",
     "Volume down 10%.": "Volume abbassato del 10%.",
-    "Done: mute.": "Fatto: muto.",
+    "Done: mute.": "Fatto: audio disattivato.",
+    "Done: unmute.": "Fatto: audio riattivato.",
     "Done: play pause.": "Fatto: riproduzione o pausa.",
     "Done: next.": "Fatto: brano successivo.",
     "Done: previous.": "Fatto: brano precedente.",
@@ -395,7 +426,7 @@ TOOL_RESULT_SAMPLES = {
     "I can't see a window for Edge. Is it open?": "Non vedo nessuna finestra per Edge. È aperta?",
     "Opened calc.": "Ho aperto la calcolatrice.",
     "Opened Spotify.": "Ho aperto Spotify.",
-    "chrome was already open; I brought it to the front.": "chrome era già aperto: l'ho portato in primo piano.",
+    "chrome was already open; I brought it to the front.": "Avevi già aperto chrome: ora in primo piano.",
     "I couldn't find an app called foo on this PC.": "Non trovo nessuna app chiamata foo su questo PC.",
     "I couldn't make out the screen.": "Non sono riuscito a leggere lo schermo.",
     "Switching to my humanoid form.": "Passo alla mia forma umanoide.",
@@ -408,9 +439,7 @@ TOOL_RESULT_SAMPLES = {
     "Done. I'll answer any voice again.": "Fatto. Risponderò di nuovo a qualsiasi voce.",
     "I haven't learned your voice yet, so there's nothing to forget.": "Non ho ancora imparato la tua voce, quindi non c'è nulla da dimenticare.",
     "Opening the voice setup. Read each sentence on screen when you're ready.": "Apro la configurazione della voce. Leggi ogni frase sullo schermo quando sei pronto.",
-    "Restarting now. I'll be back in about thirty seconds.": "Mi riavvio ora. Torno tra circa trenta secondi.",
-    "Owner lock is on: only you can restart me. Turn it off in Settings to allow this.": "Il blocco proprietario è attivo: solo tu puoi riavviarmi. Disattivalo nelle Impostazioni per permetterlo.",
-    "Owner lock is on: only you can change me. Turn it off in Settings to allow this.": "Il blocco proprietario è attivo: solo tu puoi modificarmi. Disattivalo nelle Impostazioni per permetterlo.",
+    "Restarting now. I'll be back in a few seconds.": "Mi riavvio ora. Torno tra pochi secondi.",
 }  # fmt: skip
 
 
@@ -493,13 +522,6 @@ def test_every_fixed_result_of_the_instant_tools_has_a_sample():
         rx for rx in found if not any(re.fullmatch(rx, s) for s in TOOL_RESULT_SAMPLES)
     ]
     assert not missing, missing
-
-
-@pytest.mark.parametrize(
-    "said", ["vai", "sì, vai", "procedi", "sì, procedi", "vai pure"]
-)
-def test_plain_yes_does_not_start_self_dev_coding(it, stubs, said):
-    assert route_of(stubs, said) != ("self_dev", {"action": "go"})
 
 
 def test_italian_patterns_are_built_once():

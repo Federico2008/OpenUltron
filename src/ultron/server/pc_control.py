@@ -11,25 +11,61 @@ browser to leak data to an attacker's URL.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, NamedTuple
 from urllib.parse import quote_plus, urlparse
 
 import psutil
 
 from ultron.core.utils import open_path
 
+logger = logging.getLogger(__name__)
+
 _MAC = sys.platform == "darwin"
 
 # site -> when open_website last opened it. ponytail: time only; a tab closed
 # within 3 minutes is "still open" until then.
 _OPENED: dict[str, float] = {}
+
+
+def in_front(
+    opener: Callable[[str], Any], target: str, tab: bool = False, name: str = ""
+) -> None:
+    """Open something and, without waiting, bring its window in front: Windows leaves
+    what a program in the background opens behind the window in use. It may open in a
+    window that is there already: a browser's (*tab*), or one with *name* in the title."""
+    try:
+        from ultron.server.desktop_control import bring_new, shown
+    except Exception:  # not on Windows
+        opener(target)
+        return
+    before = shown()
+    opener(target)
+    threading.Thread(
+        target=bring_new, args=(before,), kwargs={"tab": tab, "name": name}, daemon=True
+    ).start()
+
+
+def named_by_user(host: str, said: str) -> bool:
+    """Did the user name this site? Only then it opens without a yes. What counts is
+    the name its owner registered: "wikipedia" for it.wikipedia.org, but "evil" for
+    wikipedia.evil.com."""
+    base, said = host.lower().removeprefix("www."), said.lower()
+    parts = base.split(".")
+    shared = {"co", "com", "org", "net", "gov", "gob", "ac", "edu"}  # as in .co.uk
+    at = -3 if len(parts) > 2 and parts[-2] in shared else -2
+    name = parts[at] if len(parts) > 1 else base
+    if len(name) < 4:
+        return bool(re.search(rf"\b{re.escape(name)}\b", said)) if name else False
+    return base in said or name in said.replace(" ", "")
 
 
 def _running(app: str) -> int | None:
@@ -196,6 +232,23 @@ _ALIASES = {
     "control panel": "control",
 }
 
+# Italian names of the apps above (and of processes to close).
+ITALIAN = {
+    "calcolatrice": "calculator",
+    "blocco note": "notepad",
+    "blocconote": "notepad",
+    "esplora file": "explorer",
+    "esplora risorse": "explorer",
+    "gestione risorse": "explorer",
+    "impostazioni": "settings",
+    "gestione attività": "task manager",
+    "gestione attivita": "task manager",
+    "terminale": "terminal",
+    "prompt dei comandi": "cmd",
+    "pannello di controllo": "control panel",
+    "disegno": "paint",
+}
+
 
 # -- helpers -------------------------------------------------------------------
 
@@ -210,7 +263,110 @@ def _app_dirs() -> list[Path]:
     ]
 
 
-def _start_menu_shortcuts() -> dict[str, Path]:
+# Well-known sites, opened without asking the model when no app has that name.
+SITES = {  # name -> address
+    "youtube": "youtube.com",
+    "gmail": "mail.google.com",
+    "google": "google.com",
+    "google maps": "google.com/maps",
+    "instagram": "instagram.com",
+    "facebook": "facebook.com",
+    "tiktok": "tiktok.com",
+    "tik tok": "tiktok.com",
+    "twitter": "twitter.com",
+    "reddit": "reddit.com",
+    "netflix": "netflix.com",
+    "twitch": "twitch.tv",
+    "spotify": "spotify.com",
+    "amazon": "amazon.it",
+    "wikipedia": "it.wikipedia.org",
+    "github": "github.com",
+    "chatgpt": "chatgpt.com",
+    "whatsapp web": "web.whatsapp.com",
+}
+_APPS: dict[str, Any] = {"at": -1e9, "found": {}}  # the last look at the Start Menu
+_STORE: dict[str, Any] = {"at": -1e9, "found": {}}  # and at the Store's apps
+
+
+def _start_menu_shortcuts(newer_than: float = 300) -> dict[str, Path]:
+    """What `_find_shortcuts` found in the last *newer_than* seconds, or finds now."""
+    if time.monotonic() - _APPS["at"] > newer_than:
+        _APPS.update(at=time.monotonic(), found=_find_shortcuts())
+    return _APPS["found"]
+
+
+class _StoreApp(NamedTuple):
+    """An app from the Microsoft Store: it has a name and an address, not a file."""
+
+    stem: str
+    target: str
+
+    def __str__(self) -> str:
+        return self.target
+
+
+def _store_apps(newer_than: float = 1e8) -> dict[str, _StoreApp]:
+    """The Store's apps by name. The look is slow, so it is kept until a name is
+    missing."""
+    if _MAC:
+        return {}
+    if time.monotonic() - _STORE["at"] > newer_than:
+        from ultron import win
+
+        try:
+            found = {n.lower(): _StoreApp(n, t) for n, t in win.store_apps().items()}
+        except Exception as exc:  # Windows won't tell: the Start Menu is enough
+            logger.info("Store apps not readable: %s", type(exc).__name__)
+            found = {}
+        _STORE.update(at=time.monotonic(), found=found)
+    return _STORE["found"]
+
+
+def _store_app(key: str) -> _StoreApp | None:
+    """The Store app of that name, or whose name contains it (the shortest)."""
+    for age in (1e8, 30):
+        apps = _store_apps(age)
+        named = [n for n in apps if re.search(rf"\b{re.escape(key)}\b", n)]
+        if named:
+            return apps.get(key) or apps[min(named, key=len)]
+    return None
+
+
+def _shortcut(key: str) -> Path | None:
+    """The app of that name, or whose name contains it. One installed just now counts:
+    when it isn't there, or isn't there any more, look again."""
+    for age in (300, 3):
+        lnks = _start_menu_shortcuts(age)
+        if key in lnks and not lnks[key].exists():
+            continue
+        if key in lnks:
+            return lnks[key]
+        partial = [p for n, p in lnks.items() if key in n]
+        if (
+            _MAC
+        ):  # whole words first, then the shortest name: "codex" -> Codex, not CodexBar
+            partial.sort(
+                key=lambda p: (
+                    not re.search(rf"\b{re.escape(key)}\b", p.stem.lower()),
+                    len(p.stem),
+                )
+            )
+        if partial:
+            return partial[0]
+    return None
+
+
+def known_app(key: str) -> bool:
+    """Is it surely an app of this PC? "open photoshop" names Adobe Photoshop 2026; a
+    word that several apps share, or a site, is no sure answer."""
+    apps = {**_store_apps(), **_start_menu_shortcuts()}
+    if key in _ALIASES or key in apps:
+        return True
+    named = [n for n in apps if re.search(rf"\b{re.escape(key)}\b", n)]
+    return len(named) == 1 and len(key) >= 4 and key not in SITES
+
+
+def _find_shortcuts() -> dict[str, Path]:
     """App name -> what opens it: Start Menu shortcuts on Windows, installed apps on macOS."""
     if _MAC:
         # One level only: an .app bundle nests its own helper apps.
@@ -232,13 +388,29 @@ def _start_menu_shortcuts() -> dict[str, Path]:
     return found
 
 
+def _program_of_window(app: str) -> str:
+    """The program behind the open window called *app*, or ""."""
+    hwnd = _running(app)
+    if not hwnd:
+        return ""
+    from ultron.server.desktop_control import _program_of
+
+    program = _program_of(hwnd)
+    # Older Store apps share one program that draws their windows: it isn't theirs.
+    return "" if program == "applicationframehost" else program
+
+
 def _match_processes(name: str) -> list[psutil.Process]:
     """Running user apps whose exe or friendly name matches *name*."""
     from ultron.server.app_tracker import _NAMES
 
     want = name.lower().strip().removesuffix(".exe")
+    want = ITALIAN.get(want, want)
     exe_targets = {k for k, v in _NAMES.items() if want in v.lower() or want == k}
     exe_targets.add(_ALIASES.get(want, want))
+    # An app whose program has another name: "Foto" is Photos.exe. Its window tells.
+    if program := _program_of_window(want):
+        exe_targets.add(program)
     procs = []
     for p in psutil.process_iter(["name", "username"]):
         exe = (p.info["name"] or "").lower().removesuffix(".exe")
@@ -315,10 +487,14 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         target = str(args.get("name", "")).strip()
         # "the Edge browser", "Calculator app" -> "edge", "calculator"
         key = re.sub(
-            r"^(the|my)\s+|\s+(browser|app|application|program)$", "", target.lower()
+            r"^(the|my|il|lo|la|l['’]|app|applicazione|programma)\s*\b"
+            r"|\s+(browser|app|application|program|applicazione|programma)$",
+            "",
+            target.lower(),
         ).strip()
+        key = ITALIAN.get(key, key)
         # Already open? Bring it forward rather than start one more copy each time.
-        if not re.search(r"\bnew\b|\banother\b", said, re.I) and (
+        if not re.search(r"\b(new|another|nuov[ao]|un'?altr[ao])\b", said, re.I) and (
             hwnd := _running(key)
         ):
             from ultron.server.desktop_control import focus
@@ -326,22 +502,10 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             focus(hwnd)
             return f"{target} was already open; I brought it to the front."
         if key in _ALIASES and not _MAC:  # the list holds Windows targets
-            open_path(_ALIASES[key])  # a fixed allow-list target
+            in_front(open_path, _ALIASES[key])  # a fixed allow-list target
             return f"Opened {target}."
-        lnks = _start_menu_shortcuts()
-        hit = lnks.get(key)
-        if hit is None:
-            partial = [p for n, p in lnks.items() if key in n]
-            if _MAC:  # whole words first, then the shortest name: "codex" -> Codex, not CodexBar
-                partial.sort(
-                    key=lambda p: (
-                        not re.search(rf"\b{re.escape(key)}\b", p.stem.lower()),
-                        len(p.stem),
-                    )
-                )
-            hit = partial[0] if partial else None
-        if hit:
-            open_path(str(hit))  # noqa: S606 -- a Start Menu shortcut / installed app
+        if hit := _shortcut(key) or _store_app(key):
+            in_front(open_path, str(hit))  # noqa: S606 -- a Start Menu shortcut / installed app
             return f"Opened {hit.stem}."
         return f"I couldn't find an app called {target} on this PC."
 
@@ -351,7 +515,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             return "Nothing to open."
         looks_url = "." in raw.split()[0] and " " not in raw
         if not looks_url:
-            webbrowser.open(f"https://www.google.com/search?q={quote_plus(raw)}")
+            url = f"https://www.google.com/search?q={quote_plus(raw)}"
+            in_front(webbrowser.open, url, tab=True)
             return f"Searching Google for {raw}."
         url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
         host = (urlparse(url).hostname or "").lower()
@@ -369,8 +534,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 f"{host} is already open in the user's browser. Use desktop_elements and "
                 "desktop_click with app 'Edge' to read or click on it."
             )
-        if base.split(".")[0] in said.lower() or base in said.lower():
-            webbrowser.open(url)
+        if named_by_user(host, said):
+            in_front(webbrowser.open, url, tab=True)
             _OPENED[base] = time.monotonic()
             return f"Opened {host}."
         # Not named by the user: could be injected (data exfiltration via URL).
@@ -457,7 +622,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 def execute(action: str, args: dict[str, Any]) -> str:
     """Run a user-approved action prepared by run()."""
     if action == "open_url":
-        webbrowser.open(args["url"])
+        in_front(webbrowser.open, args["url"], tab=True)
         return f"Opened {urlparse(args['url']).hostname}."
 
     if action == "close_app":
@@ -500,22 +665,3 @@ def execute(action: str, args: dict[str, Any]) -> str:
         return f"{args['name']} will {'now' if args['enabled'] else 'no longer'} start with Windows."
 
     return f"Unknown action {action}"
-
-
-if __name__ == "__main__":  # read-only self-check
-    import json
-
-    print(json.dumps(run("system_status", {}, ""), indent=1)[:600])
-    print(run("startup_apps", {}, ""))
-    print(
-        "chrome procs:",
-        len(_match_processes("chrome")),
-        "| explorer protected:",
-        _match_processes("explorer") == [],
-    )
-    print(
-        "unnamed site:",
-        run(
-            "open_website", {"url_or_search": "evil.example/steal?x=1"}, "open my mail"
-        )["action"],
-    )

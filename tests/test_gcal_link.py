@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -136,12 +137,12 @@ def test_list_events_each_calendar_and_all_day(monkeypatch):
         ]
     }
     http = Fake(Resp(200, items))
-    evs = g.list_events(
+    evs = g.list_events(  # the calendars are asked together: no first and last
         datetime(2026, 12, 22, tzinfo=TZ), datetime(2026, 12, 23, tzinfo=TZ), http
     )
     assert g.calendars() == ["primary", "work@x.it"]
     assert len(http.calls) == 2
-    assert "work%40x.it" in http.calls[1][1]
+    assert sum("work%40x.it" in url for _method, url, _kw in http.calls) == 1
     p = http.calls[0][2]["params"]
     assert p["singleEvents"] == "true" and p["orderBy"] == "startTime"
     assert http.calls[0][2]["headers"]["Authorization"] == "Bearer AT"
@@ -524,3 +525,33 @@ def test_primary_or_passing_errors_still_raise(monkeypatch, status):
     monkeypatch.setenv("ULTRON_CALENDARS", "extra")
     with pytest.raises(g.GcalError, match=str(list(status.values())[0])):
         g.list_events(*DAY, by_calendar(status))
+
+
+def test_calendars_are_asked_together(monkeypatch):
+    token()
+    monkeypatch.setenv("ULTRON_CALENDARS", "a, b, c")
+    together = threading.Barrier(4)
+
+    class Http:
+        def request(self, method, url, **kw):
+            together.wait(5)  # breaks if they come one after the other
+            return Resp(200, {"items": []})
+
+    assert g.list_events(*DAY, Http()) == []
+
+
+def test_calendars_together_renew_the_permission_once(monkeypatch):
+    token()
+    monkeypatch.setenv("ULTRON_CALENDARS", "a, b, c")
+    renewals = []
+
+    class Http:
+        def request(self, method, url, **kw):
+            if "token" in url:
+                renewals.append(1)
+                return Resp(200, {"access_token": "NEW", "expires_in": 3600})
+            ok = kw["headers"]["Authorization"] == "Bearer NEW"
+            return Resp(200, {"items": []}) if ok else Resp(401, {})
+
+    assert g.list_events(*DAY, Http()) == []
+    assert renewals == [1]

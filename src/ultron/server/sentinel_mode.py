@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import time
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from ultron.core.paths import get_config_dir
@@ -36,10 +38,18 @@ _FILE = get_config_dir() / "ultron-look.json"
 _presence = {"state": "idle", "at": 0.0}
 
 
+@lru_cache(maxsize=1)
+def _read(file: Path, changed: int) -> str:
+    try:
+        return json.loads(file.read_text())["look"]
+    except Exception:
+        return "orb"
+
+
 def look() -> str:
     try:
-        return json.loads(_FILE.read_text())["look"]
-    except Exception:
+        return _read(_FILE, _FILE.stat().st_mtime_ns)
+    except OSError:
         return "orb"
 
 

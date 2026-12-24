@@ -7,12 +7,13 @@ import ast
 import json
 import pathlib
 
+import httpx
 import pytest
 
 pytest.importorskip("fastapi")
 
 from ultron import lang, ultron_voice, voice_id  # noqa: E402
-from ultron.server import assistant_tools, ultron_brain  # noqa: E402
+from ultron.server import assistant_tools, llm, ultron_brain  # noqa: E402
 
 SERVER = pathlib.Path(ultron_brain.__file__).parent
 
@@ -38,8 +39,6 @@ CONFIRM_SAMPLES = [
     "I'm about to shut down the PC. Unsaved work may be lost. Say yes to shut down, or cancel.",
     # assistant_tools.py, calendar (1)
     "I'm about to delete the calendar event “Dentista” (domani alle 10:00). Say yes to delete it, or cancel.",
-    # bugbounty.py (1)
-    "A deep scan of app.example.com sends many active requests (sensitive-path probes and nuclei). It's in scope. Say yes to run it, or cancel.",
 ]
 
 
@@ -104,9 +103,6 @@ def test_confirm_keeps_variable_parts(it):
     assert "chrome.exe" in out and "3 processi" in out
     out = lang.localize(CONFIRM_SAMPLES[2])
     assert "enter" in out and "Slack" in out and "“Message”" in out
-    assert "nuclei" in lang.localize(CONFIRM_SAMPLES[-1])
-    no_nuclei = CONFIRM_SAMPLES[-1].replace(" and nuclei", "")
-    assert lang.localize(no_nuclei) != no_nuclei
 
 
 def test_confirm_untouched_in_english(monkeypatch):
@@ -203,37 +199,16 @@ def test_guard_prompt_english_unchanged(monkeypatch):
 
 
 def capture_cloud_requests(monkeypatch, reply_text):
-    """Replace the brain's streamed HTTP call; record every JSON body sent."""
+    """Every provider answers *reply_text*; returns each JSON body sent to one."""
     sent: list[dict] = []
+    chunk = {"choices": [{"delta": {"content": reply_text}}]}
 
-    def fake_stream(self_or_method, url=None, **kw):
-        raise AssertionError("unused")
+    def answer(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n")
 
-    class FakeResp:
-        def raise_for_status(self):
-            pass
-
-        def iter_lines(self):
-            chunk = {"choices": [{"delta": {"content": reply_text}}]}
-            yield "data: " + json.dumps(chunk)
-            yield "data: [DONE]"
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    def stream(method, url, json=None, **kw):
-        sent.append(json)
-        return FakeResp()
-
-    monkeypatch.setattr(ultron_brain.httpx, "stream", stream)
-    monkeypatch.setattr(
-        ultron_brain.httpx,
-        "post",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no post")),
-    )
+    client = httpx.Client(transport=httpx.MockTransport(answer))
+    monkeypatch.setattr(llm.net, "client", lambda: client)
     return sent
 
 
@@ -277,9 +252,11 @@ def test_time_in_prompt_is_italian(it, monkeypatch):
     monkeypatch.setattr(assistant_tools, "memory_facts", lambda: [])
     sent = capture_cloud_requests(monkeypatch, reply_text="Ok.")
     ultron_brain.reply("t2", [{"role": "user", "content": "ciao"}])
-    sys_text = sent[0]["messages"][0]["content"]
-    assert "Current local time:" in sys_text
-    assert any(d in sys_text for d in lang._DAYS)
+    first, *_, last = (m["content"] for m in sent[0]["messages"])
+    assert "Current local time:" in last
+    assert any(d in last for d in lang._DAYS)
+    # What comes first never changes, so a provider can keep it ready.
+    assert first == ultron_brain._guard_prompt()
 
 
 def test_approved_texts_italian(it, monkeypatch):
@@ -372,12 +349,7 @@ def test_pilot_stream_masks(it, monkeypatch):
 
     monkeypatch.setenv("ULTRON_CREATOR", "Federico")
     monkeypatch.setenv("OPENROUTER_API_KEY", "x")
-    sent = []
-    monkeypatch.setattr(
-        pilot_mode,
-        "_post",
-        lambda httpx, url, body, headers: sent.append(body) or iter(()),
-    )
+    sent = capture_cloud_requests(monkeypatch, reply_text="done")
     list(pilot_mode._stream([{"role": "user", "content": "scrivi a Federico"}]))
     assert sent and "Federico" not in json.dumps(sent)
 
@@ -414,14 +386,11 @@ def test_placeholder_filled_in_outgoing_email(it, monkeypatch):
 def test_run_tool_fills_text_args(it, monkeypatch):
     from types import SimpleNamespace
 
-    from ultron import owner_lock
-
     monkeypatch.setenv("ULTRON_CREATOR", "Federico")
     seen = {}
     mod = SimpleNamespace(
         NAMES={"type_text"}, run=lambda n, a, said: seen.update(a) or "ok", TOOLS=[]
     )
-    monkeypatch.setattr(owner_lock, "allowed", lambda name: True)
     monkeypatch.setattr(ultron_brain, "_modules", lambda: (mod,))
     ultron_brain._run_tool_raw(
         "c", "type_text", {"text": "Ciao NOMEUTENTE", "app": "NOMEUTENTE"}
@@ -447,14 +416,11 @@ def test_mask_name_particles_and_capitals(it, monkeypatch):
 def test_query_arg_never_gets_name(it, monkeypatch):
     from types import SimpleNamespace
 
-    from ultron import owner_lock
-
     monkeypatch.setenv("ULTRON_CREATOR", "Federico")
     seen = {}
     mod = SimpleNamespace(
         NAMES={"web_search"}, run=lambda n, a, said: seen.update(a) or "ok", TOOLS=[]
     )
-    monkeypatch.setattr(owner_lock, "allowed", lambda name: True)
     monkeypatch.setattr(ultron_brain, "_modules", lambda: (mod,))
     ultron_brain._run_tool_raw("c", "web_search", {"query": "meteo, NOMEUTENTE"})
     assert seen == {"query": "meteo"}
@@ -574,7 +540,7 @@ def test_vision_look_gets_masked_question(it, monkeypatch):
         vision_mode, "look", lambda image, q: asked.append(q) or "una scrivania"
     )
     monkeypatch.setattr(
-        ultron_brain, "reply_events", lambda conv, messages: iter(["Ok."])
+        ultron_brain, "reply_events", lambda conv, messages, typed=False: iter(["Ok."])
     )
     app = FastAPI()
     app.include_router(ultron_brain.ultron_router)
@@ -589,35 +555,10 @@ def test_vision_look_gets_masked_question(it, monkeypatch):
     assert asked and "Federico" not in asked[0] and "NOMEUTENTE" in asked[0]
 
 
-def test_self_dev_request_is_masked(it, monkeypatch):
-    from types import SimpleNamespace
-
-    from ultron import owner_lock
-
-    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
-    monkeypatch.setenv("ULTRON_SELF_DEV", "1")
-    seen = {}
-    mod = SimpleNamespace(
-        NAMES={"self_dev"},
-        run=lambda n, a, said: seen.update(a=a, said=said) or "ok",
-        TOOLS=[],
-    )
-    monkeypatch.setattr(owner_lock, "allowed", lambda name: True)
-    monkeypatch.setattr(ultron_brain, "_modules", lambda: (mod,))
-    ultron_brain._run_tool_raw(
-        "c",
-        "self_dev",
-        {"action": "start", "request": "aggiungi un saluto per Federico"},
-        "aggiungi un saluto per Federico",
-    )
-    assert "Federico" not in str(seen)
-    assert "NOMEUTENTE" in seen["a"]["request"]
-
-
 # -- final review: results after a confirmation are Italian too -----------------------
 
 EXECUTE_MODULES = (
-    "pc_control", "desktop_control", "browser_control", "bugbounty", "assistant_tools",
+    "pc_control", "desktop_control", "browser_control", "assistant_tools",
 )  # fmt: skip
 # Fillers that matter for the shape of a result (anything else is the digit 3).
 _FILL = {"args['action']": ["restart", "shut down"]}
@@ -693,9 +634,6 @@ def test_execute_results_sound_right(it):
         "Ho chiesto a Chrome di chiudersi; 1 processo è ancora in esecuzione."
     )
     assert lang.localize("Unknown action foo") == "Azione sconosciuta: foo"
-    assert lang.localize("Refused: x is explicitly OUT of scope (*.x).").startswith(
-        "Rifiutato"
-    )
 
 
 def test_failed_approved_action_is_italian(it, monkeypatch):
@@ -710,21 +648,6 @@ def test_failed_approved_action_is_italian(it, monkeypatch):
     draft = {"kind": "pc", "mod": "m", "action": "x", "args": {}, "say": "x"}
     out = ultron_brain._approved("c", draft, "sì")
     assert out == "Non ha funzionato: accesso negato"
-
-
-def test_telegram_brief_gets_name_filled_locally(it, monkeypatch, tmp_path):
-    monkeypatch.setenv("ULTRON_CREATOR", "Federico")
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
-    (tmp_path / "config.toml").write_text(
-        '[channel.telegram]\nallowed_chat_ids = "42"\n', encoding="utf-8"
-    )
-    monkeypatch.setattr(assistant_tools, "get_config_dir", lambda: tmp_path)
-    sent = []
-    monkeypatch.setattr(
-        assistant_tools.httpx, "post", lambda url, json=None, **k: sent.append(json)
-    )
-    assistant_tools._telegram("☀️ Buongiorno NOMEUTENTE, oggi piove.")
-    assert sent == [{"chat_id": "42", "text": "☀️ Buongiorno Federico, oggi piove."}]
 
 
 def test_yes_regex_no_catastrophic_backtracking():

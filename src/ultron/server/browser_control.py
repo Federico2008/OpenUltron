@@ -23,6 +23,8 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from ultron.core.paths import get_config_dir
+from ultron.server.pc_control import named_by_user
+from ultron.server.ultron_safety import RISKY_IT, SECRET_FIELD
 
 PROFILE_DIR = get_config_dir() / "ultron-edge-profile"
 
@@ -121,7 +123,8 @@ NAMES = {t["function"]["name"] for t in TOOLS}
 
 _RISKY_CLICK = re.compile(
     r"\b(buy|pay|purchase|order|checkout|place order|book|donate|subscribe|send|post|publish|submit|"
-    r"delete|remove|transfer|confirm|accept|agree|sign out|log ?out|unsubscribe|withdraw|deposit)\b",
+    r"delete|remove|transfer|confirm|accept|agree|sign out|log ?out|unsubscribe|withdraw|deposit"
+    rf"|{RISKY_IT}|iscriviti|prenota|dona|preleva|deposita)\b|^posta( tutto)?$",
     re.I,
 )
 _KEYS = {
@@ -140,6 +143,9 @@ _KEYS = {
     "space",
     "f5",
 }
+
+
+IDLE_S = 120  # how often an unused browser is checked for having been closed
 
 
 class _Worker:
@@ -206,9 +212,29 @@ class _Worker:
             active = self._active = pages[-1] if pages else self._ctx.new_page()
         return active
 
+    def _release_if_closed(self) -> None:
+        """Stop Playwright's own Node process (~100 MB) once the user closed the browser."""
+        try:
+            self._ctx.cookies("http://localhost")  # any round trip: fails when closed
+            return
+        except Exception:
+            pass
+        try:
+            self._pw.stop()
+        except Exception:
+            pass
+        del self._pw
+        self._ctx = self._active = None
+
     def _loop(self) -> None:
         while True:
-            fn, done = self._jobs.get()
+            try:
+                fn, done = self._jobs.get(
+                    timeout=IDLE_S if hasattr(self, "_pw") else None
+                )
+            except queue.Empty:
+                self._release_if_closed()
+                continue
             try:
                 done.put((True, fn(self)))
             except Exception as exc:  # report back, keep the worker alive
@@ -288,25 +314,45 @@ def _confirm_f12_prompt() -> None:
     from ultron.server import desktop_control as d
 
     with auto.UIAutomationInitializerInThread():
-        for _ in range(10):  # the prompt takes a moment to appear
-            time.sleep(0.2)
+        for _ in range(20):  # the prompt takes a moment to appear
+            time.sleep(0.1)
             win = auto.ControlFromHandle(d._user32.GetForegroundWindow())
             els = (
                 {e.name.lower(): e for e in d._snapshot(win, fresh=True)} if win else {}
             )
-            if "open devtools" in els:
-                if "remember my decision" in els:
-                    d.click_at(
-                        els["remember my decision"].x, els["remember my decision"].y
-                    )
+            open_it = _either(els, "open devtools", "apri devtools", "apri strumenti")
+            if open_it:
+                always = _either(
+                    els, "remember my decision", "ricorda la mia", "ricorda"
+                )
+                if always:
+                    d.click_at(always.x, always.y)
                     time.sleep(0.15)
-                d.click_at(els["open devtools"].x, els["open devtools"].y)
+                d.click_at(open_it.x, open_it.y)
                 return
+            if any("devtools" in name for name in els) or len(els) > 60:
+                return  # they are open already: no question this time
 
 
-def _named_by_user(host: str, said: str) -> bool:
-    base = host.lower().removeprefix("www.")
-    return bool(base) and (base in said.lower() or base.split(".")[0] in said.lower())
+def _either(els: dict[str, Any], *names: str) -> Any:
+    """The control whose name starts with one of these (Edge in English or Italian)."""
+    return next(
+        (e for n in names for name, e in els.items() if name.startswith(n)), None
+    )
+
+
+# Where text can go: a search box's frame often has the same label as the box.
+_WRITABLE = (
+    "textarea, select, [contenteditable], input:not([type=hidden], [type=submit], "
+    "[type=button], [type=reset], [type=image], [type=checkbox], [type=radio])"
+)
+
+
+def _on_screen(found: Any) -> Any:
+    """The first of these that can be seen, or None: pages keep hidden copies too, and
+    Playwright would wait 30 s for one of them to appear."""
+    shown = found.filter(visible=True)
+    return shown.first if shown.count() else None
 
 
 def _locate(page: Any, text: str) -> Any:
@@ -318,8 +364,8 @@ def _locate(page: Any, text: str) -> Any:
         page.get_by_role("tab", name=pat),
         page.get_by_text(pat),
     ):
-        if loc.count():
-            return loc.first
+        if shown := _on_screen(loc):
+            return shown
     return None
 
 
@@ -333,7 +379,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         host = urlparse(url).hostname or ""
         if urlparse(url).scheme not in ("http", "https") or not host:
             return "That isn't a web address I can open."
-        if not _named_by_user(host, said):
+        if not named_by_user(host, said):
             return {
                 "confirm": f"I'd like to open {host} in the Ultron browser. Say yes to open it, or cancel.",
                 "action": "browser_goto",
@@ -383,7 +429,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             str(args.get("field", "")).strip()[:100],
             str(args.get("text", ""))[:2000],
         )
-        if re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", field, re.I):
+        if SECRET_FIELD.search(field):
             return "I don't type passwords, PINs, codes or card numbers. Please type that yourself in the Ultron browser."
 
         def type_(w: _Worker) -> str:
@@ -397,16 +443,13 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 page.get_by_role("searchbox", name=pat),
                 page.get_by_role("combobox", name=pat),
             ):
-                if cand.count():
-                    loc = cand.first
+                if loc := _on_screen(cand.and_(page.locator(_WRITABLE))):
                     break
             if loc is None:
                 return f"I couldn't find a field called {field} on this page."
-            if (loc.get_attribute("type") or "").lower() == "password" or re.search(
-                r"pass(word|code)|\bpin\b|otp|cvv", field, re.I
-            ):
+            if (loc.get_attribute("type") or "").lower() == "password":
                 return "I don't type passwords, PINs or codes. Please type that one yourself in the Ultron browser."
-            loc.fill(text)
+            loc.fill(text, timeout=8000)
             if args.get("press_enter"):
                 loc.press("Enter")
             return f"Typed into {field}."

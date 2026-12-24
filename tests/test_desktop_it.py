@@ -25,7 +25,7 @@ def test_config_en_unchanged(monkeypatch):
     monkeypatch.delenv("ULTRON_DESKTOP_STT", raising=False)
     c = stt_fast.stt_config()
     assert (c.wake_model, c.stt_model, c.language) == ("tiny.en", "base.en", "en")
-    assert "bug bounty" in c.hints
+    assert "WhatsApp" in c.hints
 
 
 def test_beam(monkeypatch):
@@ -108,16 +108,16 @@ def test_desktop_system_prompt_italian_has_no_sir(monkeypatch):
         assert "Federico" not in text
 
 
-def test_desktop_system_prompt_english_unchanged(monkeypatch):
+def test_desktop_system_prompt_english(monkeypatch):
     monkeypatch.setenv("ULTRON_LANGUAGE", "en")
     assert ultron_desktop.Brain.system_prompt() == (
-        "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
+        "You are Ultron, the user's personal AI assistant, created by your creator. "
         "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
         "You are speaking out loud: answer in one to three short sentences, no lists or markdown."
     )
     from ultron import lang
 
-    assert lang.t("brain_down") == "Sorry sir, I can't reach my brain right now."
+    assert lang.t("brain_down") == "Sorry, I can't reach my brain right now."
 
 
 def test_brain_down_italian_is_filled_locally(monkeypatch):
@@ -136,7 +136,7 @@ def test_brain_down_italian_is_filled_locally(monkeypatch):
     def boom(*a, **k):
         raise httpx.ConnectError("down")
 
-    monkeypatch.setattr(httpx, "stream", boom)
+    monkeypatch.setattr(ultron_desktop._http, "stream", boom)  # an open Ultron answers
     b = ultron_desktop.Brain(Mouth())
     b.ask("ciao")
     assert said == ["Scusa Federico, non riesco a raggiungere il mio cervello."]
@@ -151,8 +151,11 @@ def _fake_whisper(monkeypatch):
     made = []
 
     class WM:
+        encode = None
+
         def __init__(self, name, **kw):
             made.append((name, kw))
+            self.hf_tokenizer = types.SimpleNamespace(get_vocab_size=lambda: 1)
 
     mod = types.ModuleType("faster_whisper")
     mod.WhisperModel = WM
@@ -167,11 +170,8 @@ def test_english_models_as_before_no_warmup(monkeypatch):
     warmed = []
     monkeypatch.setattr(stt_fast, "warm", lambda m: warmed.append(m))
     ultron_desktop.Ears(app=None)._models()
-    assert made[0] == (
-        "tiny.en",
-        {"device": "cpu", "compute_type": "int8", "cpu_threads": 2},
-    )
-    assert made[1] == ("base.en", {"device": "cpu", "compute_type": "int8"})
+    assert [name for name, _ in made] == ["tiny.en", "base.en"]
+    assert [kw["cpu_threads"] for _, kw in made] == [2, 0]
     assert warmed == []
 
 

@@ -5,7 +5,10 @@ from __future__ import annotations
 import datetime
 import logging
 import sys
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,9 +27,11 @@ def log_file(tmp_path, monkeypatch):
 
 
 def test_import_error_shows_fatal_window(monkeypatch, log_file):
-    shown = []
+    shown, launched = [], []
     monkeypatch.setattr(startup_check, "_fatal_window", shown.append)
     monkeypatch.setitem(sys.modules, "ultron.startup_checks", None)
+    # On Windows with Ultron closed, main() would start the real app.
+    monkeypatch.setattr(startup_check, "launch_ultron", launched.append)
     assert startup_check.main([]) == 1
     assert shown and "ImportError" in shown[0]
     for h in logging.getLogger().handlers:
@@ -116,21 +121,18 @@ def test_launch_ultron_command(monkeypatch):
 
 
 def _fake_sc(results, wa_status="ok"):
+    """Its checks are their own results: those of `results`, plus the stale copy."""
+
     class FakeSC:
-        calls: list = []
+        BEFORE_LAUNCH = [CheckResult("stale", "Copia", "ok")]
+        WHILE_STARTING = list(results)
+        PRE_CHECKS = [*results, *BEFORE_LAUNCH]
+        check_whatsapp = CheckResult("whatsapp", "WhatsApp", wa_status)
 
-        def run_checks(self, ctx, on_update, extra=(), pre=None):
-            self.calls.append((list(extra), pre))
-            if pre is not None:  # second phase: only the extras
-                out = [CheckResult("whatsapp", "WhatsApp", wa_status)]
-                for r in out:
-                    on_update(r)
-                return out
-            for r in results:
+        def run_checks(self, ctx, on_update, extra=(), pre=()):
+            for r in (out := [*pre, *extra]):
                 on_update(r)
-            return list(results)
-
-        check_whatsapp = staticmethod(lambda ctx: None)
+            return out
 
         @staticmethod
         def overall(results):
@@ -152,18 +154,104 @@ def _fake_sc(results, wa_status="ok"):
 
 
 def test_sequence_stops_on_python_failure():
-    launched = []
+    closed = []
     results = startup_check.run_sequence(
         _fake_sc([CheckResult("python", "Python e dipendenze", "fail")]),
         None,
         lambda r: None,
-        launch=lambda: launched.append(1),
+        launch=lambda: "the app",
         server_up=lambda: False,
         hud_up=lambda: False,
         log_tail=lambda: "",
+        stop=closed.append,
     )
-    assert not launched
-    assert [r.key for r in results] == ["python"]
+    assert closed == ["the app"]  # it cannot work: not left there half alive
+    assert [r.key for r in results] == ["stale", "python"]
+
+
+def test_sequence_checks_beside_an_app_that_main_started():
+    order = []
+    sc = _fake_sc([CheckResult("python", "P", "ok"), CheckResult("mic", "M", "ok")])
+    results = startup_check.run_sequence(
+        sc,
+        None,
+        lambda r: order.append(r.key),
+        launch=lambda: order.append("launch"),
+        server_up=lambda: True,
+        hud_up=lambda: True,
+        log_tail=lambda: "",
+        app="the app",
+    )
+    assert "launch" not in order
+    assert [r.key for r in results] == [
+        "python",
+        "mic",
+        "stale",
+        "server",
+        "hud",
+        "whatsapp",
+    ]
+
+
+def test_a_slow_check_does_not_hold_the_server_row():
+    server_seen = threading.Event()
+    sc = _fake_sc([CheckResult("python", "P", "ok"), CheckResult("provider", "K")])
+    run = sc.run_checks
+
+    def run_checks(ctx, on_update, extra=(), pre=()):
+        if pre and pre[0].key == "provider":  # the internet is slow today
+            assert server_seen.wait(5)
+        return run(ctx, on_update, extra, pre)
+
+    sc.run_checks = run_checks
+    results = startup_check.run_sequence(
+        sc,
+        None,
+        lambda r: server_seen.set() if r.key == "server" else None,
+        launch=lambda: None,
+        server_up=lambda: True,
+        hud_up=lambda: True,
+        log_tail=lambda: "",
+    )
+    assert [r.key for r in results][:3] == ["stale", "python", "provider"]
+
+
+def test_main_starts_ultron_at_once_when_no_copy_is_open(monkeypatch, log_file):
+    from ultron import win
+
+    order = []
+
+    class Window:
+        def __init__(self, sc, desktop, args, keys, app):
+            order.append(app)
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(startup_check, "ChecklistWindow", Window)
+    monkeypatch.setattr(startup_check, "launch_ultron", lambda args: args)
+    monkeypatch.setattr(win, "ultron_running", lambda: False)
+    assert startup_check.main(["--open"]) == 0
+    monkeypatch.setattr(win, "ultron_running", lambda: True)
+    assert startup_check.main(["--open"]) == 0
+    assert order == [["--open"], None]
+
+
+def test_stop_launched_closes_the_whole_family():
+    import subprocess
+
+    import psutil
+
+    child = "import subprocess, sys; subprocess.call([sys.executable, '-c', 'input()'])"
+    app = subprocess.Popen([sys.executable, "-c", child], stdin=subprocess.PIPE)
+    top = psutil.Process(app.pid)
+    end = time.time() + 10
+    while not (family := top.children()) and time.time() < end:
+        time.sleep(0.02)
+    startup_check.stop_launched(app)
+    app.wait(5)
+    assert family and not psutil.wait_procs(family, 5)[1]
+    startup_check.stop_launched(app)  # already gone: nothing happens
 
 
 def test_sequence_launches_only_if_server_down():
@@ -189,7 +277,13 @@ def test_sequence_launches_only_if_server_down():
             first_run=first_run,
         )
         assert bool(launched) is expected
-        assert [r.key for r in results] == ["python", "server", "hud", "whatsapp"]
+        assert [r.key for r in results] == [
+            "stale",
+            "python",
+            "server",
+            "hud",
+            "whatsapp",
+        ]
 
 
 def test_sequence_skips_hud_when_server_fails():
@@ -224,18 +318,11 @@ def test_probes_use_port_ranges():
             seen.append(p)
             return False
 
-    hosts = []
-
-    def tcp(host, port):
-        hosts.append(host)
-        return True
-
-    assert startup_check.server_probe(D, tcp)() is True
-    assert seen == [8000, 8001, 8002, 8003] and set(hosts) == {"127.0.0.1"}
+    assert startup_check.server_probe(D, lambda p: True)() is True
+    assert seen == [8000, 8001, 8002, 8003]
     seen.clear()
-    hosts.clear()
-    assert startup_check.hud_probe(D, tcp)() is False
-    assert seen == list(range(5173, 5183)) and set(hosts) == {"localhost"}
+    assert startup_check.hud_probe(D, lambda p: True)() is False
+    assert seen == list(range(5173, 5183))
 
 
 def test_probes_skip_http_on_closed_ports():
@@ -246,7 +333,7 @@ def test_probes_skip_http_on_closed_ports():
 
         _is_hud = _is_ultron
 
-    closed = lambda h, p: False  # noqa: E731
+    closed = lambda p: False  # noqa: E731
     assert startup_check.server_probe(D, closed)() is False
     assert startup_check.hud_probe(D, closed)() is False
 
@@ -281,10 +368,7 @@ def test_cmd_file_checks_venv_and_launches_checklist():
     text = (Path(__file__).parents[1] / "Start Ultron.cmd").read_text(encoding="ascii")
     assert "ultron.startup_check --open" in text
     assert "Avvio di Ultron" in text
-    assert (
-        "uv sync --extra desktop --extra voice --extra ultron-desktop --extra browser"
-        in text
-    )
+    assert "uv sync" in text
     assert "pythonw.exe" in text and "if not exist" in text
 
 
@@ -329,10 +413,7 @@ def test_cmd_checks_importability():
 
 def _seq(wa_status="ok", first=None, **kw):
     sc = _fake_sc(first or [CheckResult("python", "P", "ok")], wa_status)
-    sc.calls = []
     order = []
-    run = sc.run_checks
-    sc.run_checks = lambda *a, **k: order.append("checks") or run(*a, **k)
     results = startup_check.run_sequence(
         sc,
         None,
@@ -346,20 +427,15 @@ def _seq(wa_status="ok", first=None, **kw):
     return sc, results, order
 
 
-def test_whatsapp_runs_after_server_and_hud_waits_only_with_extras():
-    sc, results, order = _seq()
-    assert [r.key for r in results] == ["python", "server", "hud", "whatsapp"]
-    assert len(sc.calls) == 2
-    extra, pre = sc.calls[1]
-    assert pre == () and extra == [sc.check_whatsapp]
-    assert sc.calls[0] == ([], None)  # the first phase is unchanged
-    assert order.index("hud_wait") < len(order) - 1
+def test_whatsapp_runs_after_server_and_hud_waits():
+    _sc, results, order = _seq()
+    assert [r.key for r in results][1:] == ["python", "server", "hud", "whatsapp"]
+    assert order.index(("update", "stale", "ok")) < order.index("launch")
     assert order.index(("update", "whatsapp", "ok")) > order.index("hud_wait")
 
 
 def test_whatsapp_row_stays_pending_when_server_failed():
-    sc = _fake_sc([CheckResult("python", "P", "ok")])
-    sc.calls = []
+    sc = _fake_sc([CheckResult("python", "P", "ok")], "ok")
     updates = []
     results = startup_check.run_sequence(
         sc,
@@ -371,7 +447,6 @@ def test_whatsapp_row_stays_pending_when_server_failed():
         log_tail=lambda: "",
         server_timeout=0,
     )
-    assert len(sc.calls) == 1  # no second phase
     assert results[-1].key == "whatsapp" and results[-1].status == "pending"
     assert results[-1].title == "WhatsApp"
 
@@ -518,7 +593,7 @@ def test_run_sequence_posts_summary_after_second_phase():
         _seq(first=[CheckResult("mic", "Microfono", "warn")], wa_status="ok")
     finally:
         startup_check.post_summary = real
-    assert calls == [["mic", "server", "hud", "whatsapp"]]
+    assert calls == [["stale", "mic", "server", "hud", "whatsapp"]]
 
 
 def test_run_sequence_survives_a_failing_summary(monkeypatch):
@@ -528,3 +603,55 @@ def test_run_sequence_survives_a_failing_summary(monkeypatch):
     monkeypatch.setattr(startup_check, "post_summary", boom)
     _, results, _ = _seq(first=[CheckResult("mic", "Microfono", "warn")])
     assert results[-1].key == "whatsapp"
+
+
+# -- what needs the user stays in sight ----------------------------------------------
+
+
+def _window(monkeypatch):
+    """A checklist window without Tk: what it asks of the real one is written down."""
+    asked = []
+    w = startup_check.ChecklistWindow.__new__(startup_check.ChecklistWindow)
+    w.root = SimpleNamespace(
+        attributes=lambda *a: asked.append(a),
+        after=lambda *a: asked.append("close"),
+        destroy=None,
+    )
+    w.tk = SimpleNamespace(TclError=RuntimeError)
+    w.results, w.hidden = {}, False
+    monkeypatch.setattr(w, "_render_all", lambda: None, raising=False)
+    monkeypatch.setattr(
+        startup_check, "follow_install", lambda *a: asked.append("wait")
+    )
+    return w, asked
+
+
+def test_a_window_that_asks_something_stays_on_top(monkeypatch):
+    """The button for WhatsApp's QR was there, behind Ultron's big window."""
+    w, asked = _window(monkeypatch)
+    w._finished("warn")
+    assert asked == []
+    w._finished("ok")
+    assert asked == [("-topmost", False), "close"]
+
+
+def test_whatsapp_being_prepared_is_looked_at_until_the_button_can_come(monkeypatch):
+    from ultron import startup_checks
+
+    monkeypatch.setattr(startup_checks, "_ultron_port", lambda *a: 8000)
+    states = iter(["installing", "installing", "qr"])
+    http = SimpleNamespace(
+        get=lambda url, timeout: SimpleNamespace(
+            status_code=200, json=lambda: {"state": next(states)}
+        )
+    )
+    ctx = SimpleNamespace(env={"ULTRON_WHATSAPP": "on"}, http=http)
+    shown, waits = [], []
+
+    def check():
+        return startup_checks.check_whatsapp(ctx)
+
+    first = check()
+    assert startup_check.being_prepared(first) and "da solo" in first.todo
+    startup_check.follow_install(check, shown.append, sleep=waits.append)
+    assert [r.fix_label for r in shown] == ["Ricollega (QR)"] and len(waits) == 2

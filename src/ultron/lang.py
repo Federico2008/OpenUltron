@@ -16,7 +16,7 @@ from typing import Literal
 PLACEHOLDER = "NOMEUTENTE"
 
 _PHRASES: dict[str, dict[str, str]] = {
-    "yes_name": {"it": f"Sì, {PLACEHOLDER}?", "en": "Yes, sir?"},
+    "yes_name": {"it": f"Sì, {PLACEHOLDER}?", "en": "Yes?"},
     "online": {"it": "Ultron è attivo.", "en": "Ultron online."},
     "cancelled": {"it": "Va bene, annullato.", "en": "Okay, cancelled."},
     "draft_discarded": {
@@ -29,7 +29,7 @@ _PHRASES: dict[str, dict[str, str]] = {
     "who_am_i": {
         "it": f"Sono Ultron, {PLACEHOLDER}, un'intelligenza artificiale "
         "creata dal tuo creatore.",
-        "en": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
+        "en": "I am Ultron, an Artificial Intelligence created by your creator.",
     },
     "desktop_system": {
         "it": "Sei Ultron, l'assistente personale dell'utente, creato dal tuo creatore. "
@@ -37,13 +37,21 @@ _PHRASES: dict[str, dict[str, str]] = {
         "Il tuo modo di fare è calmo, sicuro, preciso e un po' drammatico, ma sempre leale e utile. "
         "Parli ad alta voce: rispondi in una-tre frasi brevi, senza elenchi né markdown. "
         "Rispondi sempre in italiano.",
-        "en": "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
+        "en": "You are Ultron, the user's personal AI assistant, created by your creator. "
         "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
         "You are speaking out loud: answer in one to three short sentences, no lists or markdown.",
     },
     "brain_down": {
         "it": f"Scusa {PLACEHOLDER}, non riesco a raggiungere il mio cervello.",
-        "en": "Sorry sir, I can't reach my brain right now.",
+        "en": "Sorry, I can't reach my brain right now.",
+    },
+    "went_wrong": {
+        "it": "Scusa, qualcosa è andato storto.",
+        "en": "Sorry, something went wrong there.",
+    },
+    "out_of_steps": {
+        "it": "Non sono riuscito a finire in tempo. Dimmi di continuare e riprendo.",
+        "en": "I ran out of steps before finishing that. Ask me to continue.",
     },
     "action_disabled": {
         "it": "Quell'azione è disattivata.",
@@ -210,18 +218,6 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
             f"perso. Dimmi sì per {_POWER_IT[m['a']][1]}, oppure annulla."
         ),
     ),
-    (
-        re.compile(
-            r"A deep scan of (?P<h>.+?) sends many active requests "
-            r"\(sensitive-path probes(?P<nu> and nuclei)?\)\. It's in scope\. "
-            r"Say yes to run it, or cancel\."
-        ),
-        lambda m: (
-            f"Una scansione approfondita di {m['h']} invia molte richieste attive "
-            f"(sonde su percorsi sensibili{' e nuclei' if m['nu'] else ''}). "
-            "È nel perimetro autorizzato. Dimmi sì per eseguirla, oppure annulla."
-        ),
-    ),
     # -- results of instant commands (and the tools they call) ----------------------
     (
         re.compile(r"It's (?P<h>\d{1,2}):(?P<m>\d\d) (?P<ap>AM|PM)\."),
@@ -238,7 +234,7 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     ),
     (
         re.compile(r"Volume set to about (?P<n>\d+)%\."),
-        lambda m: f"Volume impostato a circa il {m['n']}%.",
+        lambda m: f"Volume impostato {_to(m['n'])}%.",
     ),
     (
         re.compile(r"Volume (?P<d>up|down) 10%\."),
@@ -254,7 +250,7 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     ),
     (
         re.compile(r"Brightness set to (?P<n>\d+)%\."),
-        lambda m: f"Luminosità impostata al {m['n']}%.",
+        lambda m: f"Luminosità impostata {_to(m['n'])}%.",
     ),
     (
         re.compile(r"I can't see a window for (?P<a>.+)\. Is it open\?"),
@@ -262,8 +258,13 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     ),
     (
         re.compile(r"(?P<a>.+) was already open; I brought it to the front\."),
-        lambda m: f"{_app_it(m['a'])} era già aperto: l'ho portato in primo piano.",
+        lambda m: f"Avevi già aperto {_app_it(m['a'])}: ora in primo piano.",
     ),
+    (
+        re.compile(r"(?P<h>\S+) was already open; I switched to its tab\."),
+        lambda m: f"{m['h']} era già aperto: ho cambiato scheda.",
+    ),
+    (re.compile(r"(?P<h>\S+) is already open\."), lambda m: f"{m['h']} è già aperto."),
     (
         re.compile(r"Opened (?P<t>.+) in the Ultron browser\."),
         lambda m: f"Ho aperto {m['t']} nel browser di Ultron.",
@@ -272,8 +273,8 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         re.compile(r"Opened (?P<a>.+)\."),
         lambda m: f"Ho aperto {_app_it(m['a'])}.",
     ),
-    # -- results of actions the user approved (pc, desktop, browser, bug bounty, files) --
-    (re.compile(r"Closed (?P<a>.+)\."), lambda m: f"Ho chiuso {m['a']}."),
+    # -- results of actions the user approved (pc, desktop, browser, files) --
+    (re.compile(r"Closed (?P<a>.+)\."), lambda m: f"Ho chiuso {_app_it(m['a'])}."),
     (
         re.compile(
             r"Asked (?P<a>.+) to close; (?P<n>\d+) process\(es\) are still running\."
@@ -359,25 +360,6 @@ _LOCALIZE: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         lambda m: f"Non ho trovato {m['t']} in questa pagina.",
     ),
     (
-        re.compile(
-            r"Deep scan of (?P<h>.+?) done\. (?P<n>\d+) finding\(s\) recorded\. "
-            r"Ask me for the findings or a report\."
-        ),
-        lambda m: (
-            f"Scansione approfondita di {m['h']} completata. "
-            + (
-                "1 risultato registrato. "
-                if m["n"] == "1"
-                else f"{m['n']} risultati registrati. "
-            )
-            + "Chiedimi i risultati o un rapporto."
-        ),
-    ),
-    (
-        re.compile(r"Refused: (?P<why>.+)\."),
-        lambda m: f"Rifiutato: {_scope_why_it(m['why'])}.",
-    ),
-    (
         re.compile(r"Moved (?P<f>.+?) to (?P<d>.+)\."),
         lambda m: f"Ho spostato {m['f']} in {m['d']}.",
     ),
@@ -417,7 +399,8 @@ _EN_MONTHS = dict(
     )
 )
 _MEDIA_IT = {
-    "mute": "muto",
+    "mute": "audio disattivato",
+    "unmute": "audio riattivato",
     "play pause": "riproduzione o pausa",
     "next": "brano successivo",
     "previous": "brano precedente",
@@ -426,6 +409,7 @@ _MEDIA_IT = {
 # open_app aliases (what pc_control opens) -> how to say them in Italian.
 _APP_IT = {
     "calc": "la calcolatrice",
+    "calculator": "la calcolatrice",
     "notepad": "il blocco note",
     "explorer": "Esplora file",
     "settings": "le Impostazioni",
@@ -437,18 +421,15 @@ _APP_IT = {
 }
 
 
+def _to(n: str) -> str:
+    """ "al 40", "all'80", "allo 0": how a percentage is read aloud."""
+    if n.startswith("8") or n == "11":
+        return f"all'{n}"
+    return f"{'allo' if n == '0' else 'al'} {n}"
+
+
 def _app_it(name: str) -> str:
     return _APP_IT.get(name.lower(), name)
-
-
-def _scope_why_it(why: str) -> str:
-    if why == "no host given":
-        return "nessun host indicato"
-    if m := re.fullmatch(r"(.+) is explicitly OUT of scope \((.*)\)", why):
-        return f"{m[1]} è esplicitamente FUORI dal perimetro ({m[2]})"
-    if m := re.fullmatch(r"(.+) is not in the in-scope list for '(.*)'", why):
-        return f"{m[1]} non è nell'elenco del perimetro per '{m[2]}'"
-    return why
 
 
 # Fixed one-liners of the tools instant commands reach (exact text -> Italian).
@@ -463,7 +444,6 @@ _FIXED_IT = {
     "Pilot mode needs desktop control, which is off or not on Windows here.": "La modalità pilota richiede il controllo del desktop, che qui è disattivato o non è su Windows.",
     "Vision mode on. Show me anything and ask.": "Modalità visione attiva. Mostrami qualcosa e fammi una domanda.",
     "Vision mode off.": "Modalità visione disattivata.",
-    "No active bug-bounty session.": "Nessuna sessione bug bounty attiva.",
     "That window is gone.": "Quella finestra non c'è più.",
     "Developer tools are already open in the Ultron browser.": "Gli strumenti per sviluppatori sono già aperti nel browser di Ultron.",
     "Developer tools are open in the Ultron browser.": "Gli strumenti per sviluppatori sono aperti nel browser di Ultron.",
@@ -479,9 +459,13 @@ _FIXED_IT = {
     "Done. I'll answer any voice again.": "Fatto. Risponderò di nuovo a qualsiasi voce.",
     "I haven't learned your voice yet, so there's nothing to forget.": "Non ho ancora imparato la tua voce, quindi non c'è nulla da dimenticare.",
     "Opening the voice setup. Read each sentence on screen when you're ready.": "Apro la configurazione della voce. Leggi ogni frase sullo schermo quando sei pronto.",
-    "Restarting now. I'll be back in about thirty seconds.": "Mi riavvio ora. Torno tra circa trenta secondi.",
-    "Owner lock is on: only you can restart me. Turn it off in Settings to allow this.": "Il blocco proprietario è attivo: solo tu puoi riavviarmi. Disattivalo nelle Impostazioni per permetterlo.",
-    "Owner lock is on: only you can change me. Turn it off in Settings to allow this.": "Il blocco proprietario è attivo: solo tu puoi modificarmi. Disattivalo nelle Impostazioni per permetterlo.",
+    "Gmail is not linked. Add GMAIL_ADDRESS and GMAIL_APP_PASSWORD to cloud-keys.env, "
+    "then restart me.": "Gmail non è collegato. Aggiungi GMAIL_ADDRESS e "
+    "GMAIL_APP_PASSWORD al file cloud-keys.env, poi riavviami.",
+    "Gmail refused the password. It wants an app password, made in your Google "
+    "account, not your usual one.": "Gmail ha rifiutato la password. Ne serve una "
+    '"password per le app", creata nel tuo account Google, non quella solita.',
+    "Restarting now. I'll be back in a few seconds.": "Mi riavvio ora. Torno tra pochi secondi.",
 }
 
 
