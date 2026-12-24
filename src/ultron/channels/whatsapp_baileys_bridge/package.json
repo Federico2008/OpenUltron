@@ -5,7 +5,7 @@
   "main": "dist/bridge.js",
   "scripts": {
     "build": "tsc",
-    "test": "tsc -p tsconfig.test.json && node --test dist/filter.test.js dist/reconnect.test.js",
+    "test": "tsc -p tsconfig.test.json && node --test dist/filter.test.js dist/reconnect.test.js dist/version.test.js",
     "start": "node dist/bridge.js"
   },
   "dependencies": {

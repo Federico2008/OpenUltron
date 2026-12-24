@@ -17,6 +17,8 @@
 import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   normalizeMessageContent,
   useMultiFileAuthState,
   WASocket,
@@ -27,6 +29,7 @@ import * as os from "os";
 import * as path from "path";
 import { isForwarded, isSelfChat, normalizeJid, recipientAllowed } from "./filter";
 import { Reconnector } from "./reconnect";
+import { newestVersion, REFUSED, Version } from "./version";
 
 // Self-chat mode (opt-in): only the user's own chat is read, and Ultron only
 // ever writes to the user's own ids (or ULTRON_TARGET_JID).
@@ -93,11 +96,22 @@ async function main(): Promise<void> {
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
   let sock: WASocket | null = null;
-  const reconnector = new Reconnector(startSocket);
+  let version: Version | undefined;
+  const reconnector = new Reconnector(connect);
+
+  async function connect(): Promise<void> {
+    const soon = () => ({ signal: AbortSignal.timeout(5000) });
+    version ??= await newestVersion([
+      () => fetchLatestWaWebVersion(soon()),
+      () => fetchLatestBaileysVersion(soon()),
+    ]);
+    startSocket();
+  }
 
   function startSocket(): void {
     sock = makeWASocket({
       auth: state,
+      ...(version ? { version } : {}),
       printQRInTerminal: false,
       logger: quiet,
       syncFullHistory: false, // years of chats that nobody here reads
@@ -134,6 +148,7 @@ async function main(): Promise<void> {
           emit({ type: "error", message: "Logged out from WhatsApp" });
         } else {
           // Attempt reconnect for transient failures.
+          if (statusCode === REFUSED) version = undefined; // too old: ask again
           emit({ type: "status", status: "disconnected" });
           reconnector.schedule();
         }
@@ -221,7 +236,7 @@ async function main(): Promise<void> {
     });
   }
 
-  startSocket();
+  void connect(); // the commands below are read meanwhile
 
   // -----------------------------------------------------------------------
   // Stdin command processing

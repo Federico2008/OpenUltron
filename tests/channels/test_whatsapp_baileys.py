@@ -118,6 +118,7 @@ def say(obj):
 for text in ("SÌ", "🤖 ciao", "⏰ bere", "👍 ☁️ ⏳ ⚠️"):
     say({"type": "message", "text": text})
 out.write(b'{"type": "message", "text": "rotto \xff"}\n')
+out.flush()
 for line in inp:
     cmd = json.loads(line.decode("utf-8"))
     if cmd["type"] == "disconnect":
