@@ -540,7 +540,7 @@ def test_vision_look_gets_masked_question(it, monkeypatch):
         vision_mode, "look", lambda image, q: asked.append(q) or "una scrivania"
     )
     monkeypatch.setattr(
-        ultron_brain, "reply_events", lambda conv, messages: iter(["Ok."])
+        ultron_brain, "reply_events", lambda conv, messages, typed=False: iter(["Ok."])
     )
     app = FastAPI()
     app.include_router(ultron_brain.ultron_router)

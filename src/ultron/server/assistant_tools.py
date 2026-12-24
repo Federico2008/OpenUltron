@@ -735,21 +735,10 @@ def _brief(city: str) -> dict[str, Any]:
 
     from ultron.server import ultron_brain as brain
 
-    def news() -> list[dict[str, Any]]:
-        from ddgs import DDGS
-
-        it = lang.current() == "it"
-        found = DDGS().news(
-            "ultime notizie Italia" if it else "top news today",
-            region="it-it" if it else "us-en",
-            max_results=4,
-        )
-        return [{"title": n.get("title"), "source": n.get("source")} for n in found]
-
     parts: dict[str, Any] = {
         "email": lambda: brain.check_email(3),
         "calendar": lambda: calendar_events("today"),
-        "news": news,
+        "news": lambda: brain.news(limit=4) or "unavailable",
     }
     brief: dict[str, Any] = {"date": f"{datetime.now():%A %d %B}"}
     if city := city or brain.home_city():
@@ -990,9 +979,11 @@ def _calendar_write(name: str, args: dict[str, Any]) -> Any:
     from ultron import gcal_link
 
     if gcal_link.expired_at() is not None:
-        return gcal_link.EXPIRED_TEXT
+        return {"final": gcal_link.EXPIRED_TEXT}
     if not gcal_link.connected():
-        return f"Google Calendar non è collegato. {gcal_link.CONNECT_HINT}"
+        # Said as it is: a small model went on to look for another way, opening pages
+        # and pressing keys.
+        return {"final": f"Google Calendar non è collegato. {gcal_link.CONNECT_HINT}"}
     try:
         if name == "add_calendar_event":
             title = str(args.get("title", "")).strip()[:150]

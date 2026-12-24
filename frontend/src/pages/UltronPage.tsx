@@ -444,7 +444,7 @@ export function UltronPage() {
   const visionMini = useRef<(() => void) | null>(null);
 
   const respond = useCallback(
-    async (text: string) => {
+    async (text: string, typed = false) => {
       const run = ++runRef.current;
       const abort = new AbortController();
       abortRef.current = abort;
@@ -519,7 +519,7 @@ export function UltronPage() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           // events: status frames (effort, tool use) for the orb, mixed into the text
-          body: JSON.stringify({ conversation_id: 'voice', messages, events: true, image: (visionRef.current && visionFrame.grab()) || undefined }),
+          body: JSON.stringify({ conversation_id: 'voice', messages, events: true, typed, image: (visionRef.current && visionFrame.grab()) || undefined }),
           signal: abort.signal,
         });
         if (!r.ok || !r.body) throw new Error(`server ${r.status}`);
@@ -717,7 +717,7 @@ export function UltronPage() {
     interrupt();
     dropWords();
     recogRef.current?.abort(); // it starts again by itself, without the words it was hearing
-    void respond(t);
+    void respond(t, true); // written: the server must not take it for an echo
   };
 
   useEffect(() => {

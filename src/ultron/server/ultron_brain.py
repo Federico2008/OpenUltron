@@ -419,43 +419,89 @@ def get_weather(location: str) -> dict[str, Any]:
 # Each free engine fails often (rate limits, empty pages), so ask several at once
 # and keep the first one that answers. ponytail: no ranking or merging; add a paid
 # search API (Brave/Tavily key) if even this misses too much.
-_SEARCH_ENGINES = ("yandex", "yahoo", "google", "bing", "auto")
+# Only names ddgs knows: for any other it asks all of them, and too many requests make
+# the engines refuse the next ones.
+_SEARCH_ENGINES = ("yahoo", "startpage", "brave", "duckduckgo", "mojeek")
+
+_NEWS_Q = re.compile(r"\b(notizi[ae]|news|headlines?|ultim['’]ora)\b", re.I)
+# What is left of a question about the news without these words is its subject.
+_NEWS_FILLER = re.compile(
+    r"\b(che|quali|cosa|ci|sono|c['’]è|le|ultim[ae]|principali|notizi[ae]|news|headlines?"
+    r"|ultim['’]ora|oggi|stamattina|stasera|di|del|della|dello|delle|dei|su|sul|sulla"
+    r"|sullo|sulle|sui|sugli|(?:in |d)?['’]?italia|in|what|are|is|the|latest|today['’]?s?"
+    r"|top|on|about|of)\b|[^\w\s]",
+    re.I,
+)
+
+
+def news(about: str = "", limit: int = 5) -> list[dict[str, str]]:
+    """Headlines from the newspapers (Google News, no key): the day's, or *about* a
+    subject. [] when they can't be read."""
+    import xml.etree.ElementTree as ET
+    from urllib.parse import quote_plus
+
+    lang_, land = ("it", "IT") if lang.current() == "it" else ("en", "US")
+    page = f"/search?q={quote_plus(about)}&" if about else "?"
+    url = f"https://news.google.com/rss{page}hl={lang_}&gl={land}&ceid={land}:{lang_}"
+    try:
+        got = net.web.get(url, timeout=6, follow_redirects=True)
+        got.raise_for_status()
+        items = ET.fromstring(got.content).findall(".//item")[:limit]
+    except Exception as exc:
+        logger.info("News not readable: %s", type(exc).__name__)
+        return []
+    out = []
+    for item in items:
+        source = item.findtext("source") or ""
+        title = (item.findtext("title") or "").removesuffix(f" - {source}")
+        date = (item.findtext("pubDate") or "")[:16]
+        out.append({"title": title, "source": source, "date": date})
+    return out
 
 
 def web_search(query: str) -> list[dict[str, str]]:
+    query = str(query or "").strip()[:200]
+    if not query:
+        return []
+    if _NEWS_Q.search(query):
+        about = " ".join(_NEWS_FILLER.sub(" ", query).split())
+        if found := news(about):
+            return found
+    return _ask_engines(query) or _ask_engines(query)  # they often answer the 2nd time
+
+
+def _ask_engines(query: str) -> list[dict[str, str]]:
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from concurrent.futures import TimeoutError as Timeout
 
     from ddgs import DDGS
 
-    query = str(query or "").strip()[:200]
-    if not query:
-        return []
+    region = "it-it" if lang.current() == "it" else "us-en"
     pool = ThreadPoolExecutor(len(_SEARCH_ENGINES))
     jobs = [
-        pool.submit(DDGS().text, query, max_results=5, backend=be)
+        pool.submit(DDGS().text, query, max_results=5, backend=be, region=region)
         for be in _SEARCH_ENGINES
     ]
     try:
-        for job in as_completed(jobs, timeout=12):
+        for job in as_completed(jobs, timeout=7):
             try:
                 hits = job.result()
             except Exception:  # this engine failed; another may answer
                 continue
             if hits:
-                return [
-                    {
-                        "title": r.get("title", ""),
-                        "link": r.get("href", ""),
-                        "snippet": (r.get("body") or "")[:300],
-                    }
-                    for r in hits
-                ]
+                return [_hit(r) for r in hits]
     except Timeout:
         pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     return []
+
+
+def _hit(r: dict[str, Any]) -> dict[str, str]:
+    out = {"title": r.get("title", "")}
+    if (link := r.get("href", "")).startswith("http"):  # Brave gives half an address
+        out["link"] = link
+    return {**out, "snippet": (r.get("body") or "")[:300]}
 
 
 _GUARD_INTRO = (
@@ -1575,13 +1621,14 @@ def _mask_name(text: str) -> str:
     return lang.mask_name(text)
 
 
-def reply_events(conv: str, messages: list[dict[str, Any]]):
+def reply_events(conv: str, messages: list[dict[str, Any]], typed: bool = False):
     """Like reply_stream, but also yields small status dicts for the HUD orb.
 
     Text comes as str. Status comes as dicts:
     {"type": "effort", "level": "easy" | "normal" | "hard", "round": n} as the
     work grows (no tools = easy, 1-2 tool rounds = normal, 3+ = hard), and
     {"type": "tool", "name": ..., "phase": "start" | "end"} around each tool.
+    *typed*: the user wrote it, so it can't be Ultron's own voice coming back.
     """
     messages = [
         {**m, "content": _fix_heard(m["content"])}
@@ -1603,7 +1650,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
 
     remote = remote_guard.is_remote(conv)
     # The mic caught Ultron (either app). Text from WhatsApp never went by a mic.
-    if not remote and assistant_tools.is_own_echo(last):
+    if not remote and not typed and assistant_tools.is_own_echo(last):
         logger.info("Ignored Ultron's own voice: %s", last[:80])
         return
     draft = _DRAFTS.pop(conv, None)
@@ -1912,6 +1959,8 @@ class _ReplyRequest(BaseModel):
     messages: list[dict[str, Any]]
     # The HUD asks for status frames (effort, tool use) mixed into the stream.
     events: bool = False
+    # Written in the window, not heard: never taken for Ultron's own voice.
+    typed: bool = False
     # Vision mode: one webcam frame (JPEG data URL) to answer about. Never stored.
     image: str | None = Field(None, max_length=3_000_000)
 
@@ -2024,7 +2073,7 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
                 messages = vision_mode.with_view(
                     messages, seen or "(the picture could not be read: say so)"
                 )
-            for item in reply_events(req.conversation_id, messages):
+            for item in reply_events(req.conversation_id, messages, req.typed):
                 if isinstance(item, str):
                     said += item
                     if re.search(r"[.!?]\s*$", said):
